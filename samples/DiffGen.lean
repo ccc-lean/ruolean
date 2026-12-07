@@ -8,10 +8,10 @@ import Samples
 -/
 
 def esc (s : String) : String :=
-  (s.replace "\\" "\\\\").replace "\t" "\\t" |>.replace "\n" "\\n"
+  ((s.replace "\\" "\\\\").replace "\t" "\\t" |>.replace "\n" "\\n").replace "\r" "\\r"
 
 def emit (id fn rk exp : String) (args : List String) : IO Unit :=
-  IO.println ("\t".intercalate ([id, fn, rk, esc exp] ++ args))
+  IO.println ("\t".intercalate ([id, fn, rk, esc exp] ++ args.map esc))
 
 def csv (xs : List Nat) : String := ",".intercalate (xs.map toString)
 
@@ -68,3 +68,40 @@ def main : IO Unit := pure ()
   emit "bigShl_1" "bigShl" "nat" (toString (bigShl 1)) ["n:1"]
   emit "bigRepr_2_128" "bigRepr" "str" (toString (bigRepr 340282366920938463463374607431768211456))
     ["n:340282366920938463463374607431768211456"]
+
+-- v0.2.2：核心 List / String 函式（經由 Samples 的包裝函式呼叫 Init 的 extern）
+#eval show IO Unit from do
+  let lists : List (List Nat) := [[], [7], [1, 2, 3], [0, 5, 6, 7, 8, 9, 10], (List.range 12).map (· * 3)]
+  for xs in lists do
+    emit s!"mapAdd1L_{xs.length}_{xs.foldl (· + ·) 0}" "mapAdd1L" "listnat" (toString (mapAdd1L xs)) [s!"l:{csv xs}"]
+    emit s!"filterOddL_{xs.length}_{xs.foldl (· + ·) 0}" "filterOddL" "listnat" (toString (filterOddL xs)) [s!"l:{csv xs}"]
+    emit s!"foldSumL_{xs.length}_{xs.foldl (· + ·) 0}" "foldSumL" "nat" (toString (foldSumL xs)) [s!"l:{csv xs}"]
+    emit s!"lengthL_{xs.length}_{xs.foldl (· + ·) 0}" "lengthL" "nat" (toString (lengthL xs)) [s!"l:{csv xs}"]
+    emit s!"showNatList_{xs.length}_{xs.foldl (· + ·) 0}" "showNatList" "str" (showNatList xs) [s!"l:{csv xs}"]
+    for ys in lists do
+      emit s!"appendL_{xs.length}_{ys.length}" "appendL" "listnat" (toString (appendL xs ys))
+        [s!"l:{csv xs}", s!"l:{csv ys}"]
+      emit s!"zipSumL_{xs.length}_{ys.length}" "zipSumL" "listnat" (toString (zipSumL xs ys))
+        [s!"l:{csv xs}", s!"l:{csv ys}"]
+  for n in [0, 1, 5, 12, 20] do
+    emit s!"rangeL_{n}" "rangeL" "listnat" (toString (rangeL n)) [s!"n:{n}"]
+    emit s!"digitsStr_{n}" "digitsStr" "str" (digitsStr n) [s!"n:{n}"]
+  let strs : List String := ["", "a", "a,b,,c", "x", "hello,world", "one,two,three"]
+  for s in strs do
+    emit s!"splitComma_{s.length}" "splitComma" "liststr" (toString (splitComma s)) [s!"s:{s}"]
+    emit s!"upperStr_{s.length}" "upperStr" "str" (upperStr s) [s!"s:{s}"]
+    emit s!"trimStr_{s.length}" "trimStr" "str" (trimStr s) [s!"s:{s}"]
+    emit s!"charsOf_{s.length}" "charsOf" "charlist" (toString (charsOf s)) [s!"s:{s}"]
+  for ss in [[], ["a"], ["a", "b", "c"], ["", "x"]] do
+    emit s!"joinWords_{ss.length}" "joinWords" "str" (joinWords ss) [s!"ls:{",".intercalate ss}"]
+    emit s!"concatAll_{ss.length}" "concatAll" "str" (concatAll ss) [s!"ls:{",".intercalate ss}"]
+    emit s!"showStrList_{ss.length}" "showStrList" "str" (showStrList ss) [s!"ls:{",".intercalate ss}"]
+  emit "trimStr_ws" "trimStr" "str" (trimStr " \t hi\r\n") ["s: \t hi\r\n"]
+
+-- v0.2.2：splitOn 的邊界情況（多字元分隔符會觸發部分匹配的回退）
+#eval show IO Unit from do
+  for (s, sep) in [("aaa", "aa"), ("abcab", "ab"), ("xyz", "q"), ("", ","), ("a,b", ""),
+                   ("aaaa", "aa"), ("ababab", "aba"), ("x,,,y", ","), ("héllo wörld", "ö"), (",", ",")] do
+    emit s!"splitBy_{s.length}_{sep.length}" "splitBy" "liststr" (toString (splitBy s sep))
+      [s!"s:{s}", s!"s:{sep}"]
+

@@ -18,6 +18,39 @@ use std::cell::RefCell;
 thread_local! {
     /// 目前待處理的執行期錯誤（同一執行緒內，第一個錯誤優先）。
     static PENDING: RefCell<Option<String>> = RefCell::new(None);
+    /// 標準輸出的擷取緩衝區（測試用；None 表示直接輸出）。
+    static STDOUT_CAPTURE: RefCell<Option<String>> = RefCell::new(None);
+}
+
+/// 開始擷取標準輸出（測試用）。
+pub fn begin_stdout_capture() {
+    STDOUT_CAPTURE.with(|c| *c.borrow_mut() = Some(String::new()));
+}
+
+/// 結束擷取，回傳擷取到的內容。
+pub fn end_stdout_capture() -> String {
+    STDOUT_CAPTURE.with(|c| c.borrow_mut().take().unwrap_or_default())
+}
+
+/// 寫入標準輸出（若有擷取則寫入緩衝區）。
+pub fn write_stdout(text: &str) {
+    let captured = STDOUT_CAPTURE.with(|c| {
+        if let Some(buf) = c.borrow_mut().as_mut() {
+            buf.push_str(text);
+            true
+        } else {
+            false
+        }
+    });
+    if !captured {
+        print!("{text}");
+    }
+}
+
+/// 把待處理的錯誤具體化成 Lean 的 IO 錯誤結果，並清除旗標（供 try/catch 攔截）。
+pub extern "C" fn rt_take_io_error() -> u64 {
+    let msg = take_error().unwrap_or_else(|| "未知的執行期錯誤".to_string());
+    io_error_result(&msg, box_nat(0))
 }
 
 /// 設定執行期錯誤。之後生成的程式碼會在每次呼叫後檢查旗標並逐層回傳。
@@ -33,6 +66,11 @@ pub fn raise(msg: impl Into<String>) {
 /// 取出並清除待處理的錯誤。
 pub fn take_error() -> Option<String> {
     PENDING.with(|p| p.borrow_mut().take())
+}
+
+/// 是否有待處理的錯誤（不取出）。
+pub fn has_error() -> bool {
+    PENDING.with(|p| p.borrow().is_some())
 }
 
 /// 旗標是否已設定（生成的程式碼呼叫）。

@@ -451,3 +451,92 @@ fn new_natives_have_correct_structure() {
         let _ = nat_obj(num_bigint::BigUint::from(0u32));
     });
 }
+
+// ───────────────────── v0.3：try/catch 攔截執行期錯誤 ─────────────────────
+
+#[test]
+fn try_catch_intercepts_pure_runtime_error() {
+    use ruolean::rt::{begin_stdout_capture, end_stdout_capture, take_error};
+    let Some(prog) = program() else { return };
+    big(move || {
+        // tryThenContinue 2^40：Nat.pow 出錯，被 try/catch 攔截，之後的 IO 繼續執行
+        let c = compile_one(&prog, "tryThenContinue");
+        let f: extern "C" fn(u64, u64) -> u64 = fnptr(&c, "tryThenContinue");
+        begin_stdout_capture();
+        let r = f(box_nat(1u64 << 40), box_nat(0));
+        let out = end_stdout_capture();
+        assert_eq!(unsafe { ruolean::rt::tag_of(r) }, 0, "應回到正常路徑（EStateM.Result.ok）");
+        assert_eq!(out, "caught: Nat.pow：指數過大，無法計算\nafter\n");
+        assert!(take_error().is_none(), "錯誤已被攔截，不應殘留");
+    });
+}
+
+#[test]
+fn try_catch_normal_path_is_unchanged() {
+    use ruolean::rt::{begin_stdout_capture, end_stdout_capture};
+    let Some(prog) = program() else { return };
+    big(move || {
+        let c = compile_one(&prog, "tryPow");
+        let f: extern "C" fn(u64, u64) -> u64 = fnptr(&c, "tryPow");
+        begin_stdout_capture();
+        let r = f(box_nat(10), box_nat(0));
+        let out = end_stdout_capture();
+        assert_eq!(unsafe { ruolean::rt::tag_of(r) }, 0);
+        assert_eq!(out, "1024\n");
+    });
+}
+
+#[test]
+fn uncaught_runtime_error_is_still_an_io_error() {
+    use ruolean::rt::{finish_io, take_error};
+    let Some(prog) = program() else { return };
+    big(move || {
+        // powIO 沒有 try：錯誤在 IO 入口轉成 EStateM.Result.error
+        let c = compile_one(&prog, "powIO");
+        let f: extern "C" fn(u64, u64) -> u64 = fnptr(&c, "powIO");
+        let r = finish_io(f(box_nat(1u64 << 40), box_nat(0)), box_nat(0));
+        assert_eq!(unsafe { ruolean::rt::tag_of(r) }, 1);
+        assert!(take_error().is_none());
+    });
+}
+
+// ───────────────────── v0.3：攔截的 fallback 路徑 ─────────────────────
+
+#[test]
+fn try_catch_falls_back_when_handler_uses_skipped_values() {
+    use ruolean::rt::{begin_stdout_capture, end_stdout_capture, finish_io, take_error};
+    let Some(prog) = program() else { return };
+    big(move || {
+        // tryFallback 2^40：handler 使用了被跳過的 s，攔截必須放棄（不得進入 handler，也不得讀到未定義的值）
+        let c = compile_one(&prog, "tryFallback");
+        let f: extern "C" fn(u64, u64) -> u64 = fnptr(&c, "tryFallback");
+        begin_stdout_capture();
+        let r = f(box_nat(1u64 << 40), box_nat(0));
+        let out = end_stdout_capture();
+        assert_eq!(out, "", "fallback 不應執行被跳過的 IO 呼叫，也不應進入 handler");
+        // 錯誤應仍待處理（未被攔截）；在 IO 入口轉成 IO 錯誤（finish_io 會取出錯誤）
+        assert!(ruolean::rt::has_error(), "錯誤應向上傳播（未被攔截）");
+        let io = finish_io(r, box_nat(0));
+        assert_eq!(unsafe { ruolean::rt::tag_of(io) }, 1, "應為 EStateM.Result.error");
+        let msg = ruolean::rt::io_error_message(io);
+        assert!(msg.contains("Nat.pow"), "{msg}");
+        assert!(take_error().is_none());
+    });
+}
+
+#[test]
+fn fallback_shape_normal_path_still_works() {
+    use ruolean::rt::{begin_stdout_capture, end_stdout_capture, take_error};
+    let Some(prog) = program() else { return };
+    big(move || {
+        // 同一個函式、正常的輸入：走正常路徑，印出結果，沒有殘留錯誤
+        let c = compile_one(&prog, "tryFallback");
+        let f: extern "C" fn(u64, u64) -> u64 = fnptr(&c, "tryFallback");
+        begin_stdout_capture();
+        let r = f(box_nat(10), box_nat(0));
+        let out = end_stdout_capture();
+        assert_eq!(out, "1024\n");
+        assert_eq!(unsafe { ruolean::rt::tag_of(r) }, 0);
+        assert!(take_error().is_none());
+    });
+}

@@ -75,10 +75,28 @@ cargo build && ./target/debug/ruolean ir-check "$LEAN_LIB/Init" 2>&1 | head -5
 
 ## 版本紀錄
 
+- **v0.3（完成）：try/catch 攔截執行期錯誤**
+  - 執行期錯誤（例如 `Nat.pow` 指數過大）原本只設定旗標並向上傳播，不經過 Lean 的 `case`，所以 `try/catch` 攔不到。
+  - 新作法：呼叫之後若有待處理的錯誤，且從該呼叫到下一個 `case[EStateM.Result]` 之間只有直線程式碼，就跳到那個 case，並把錯誤具體化為 `EStateM.Result.error (IO.Error.userError msg)`。被跳過的指令不執行（包括 IO 呼叫）。
+  - 安全條件：若該 case 的分支使用了路徑上定義的變數，就不攔截，改用原本的向上傳播（避免讀到未定義的值）。
+  - 沒有 `try` 的錯誤仍在 IO 入口轉成 IO 錯誤（`run` 以代碼 1 結束）。
+  - `IO.Error.toString` 補上原生實作（攔截處理器需要）。
+  - 測試：`tryThenContinue` 攔截後繼續執行、正常路徑不變、未攔截的錯誤仍為 IO 錯誤（`tests/run.rs`）。標準輸出擷取用於比對精確輸出。
+  - fallback 測試（`tryFallback`）：handler 使用了被跳過的變數時，攔截放棄、錯誤向上傳播，handler 不執行、不讀取未定義的值；正常輸入的路徑不受影響。
+  - 限制：攔截只發生在 IO 函式內、且 `case[EStateM.Result]` 位於同一函式中；跨越更多非 IO 呼叫或分支的錯誤仍會向上傳播。
+
+- **v0.2.2（完成）：核心 List / String 原生實作與差分擴充**
+  - 新增原生實作（對應 Lean runtime 的 extern）：`List.append/appendTR/length/map/foldl/filter/zip/range/toString`、`String.splitOn/splitOnAux/extract/map/toList/intercalate/join/trim`、`Nat.toDigits`、`Char.toUpper`。
+  - `List.zip`、`String.trim`、`String.map` 內聯後產生的 `_at_` 特化（`zipWith`、`Substring.takeWhileAux`、`mapAux`）各自以原生實作替代；特化的語意以 golden 測試驗證。
+  - 差分案例 227 個（含 `splitOn` 的多字元分隔符與部分匹配案例）。
+  - 修正：`splitOnAux` 的順序錯誤，以及對借用參數 `@&` 的錯誤釋放（造成堆積損壞）。
+  - 檢查方法：比對每個 `rt_dec` 與 IR 借用標記是否一致。
+  - 包裝函式（Samples）使用 `@[noinline]` 的高階輔助函式，避免編譯器內聯與特化；這是因為 golden 的參數格式無法表示閉包。
+
 - **v0.2.1（完成）：差分測試框架**
   - 期望值由 Lean 官方執行環境產生：`samples/DiffGen.lean` 對每個案例求值，輸出 `tests/golden/samples.tsv`。
   - `tests/diff.rs` 讀取 golden 檔，用 JIT 執行同一函式，比對結果。測試時不需要 Lean。
-  - 目前 95 個案例（Nat、大數、UInt、Float、String、List、Array、Pt 純量欄位、閉包）。
+  - 案例涵蓋 Nat、大數、UInt、Float、String、List、Array、Pt 純量欄位、閉包。
   - 重新產生期望值：`cd samples && ./gen-golden.sh`（使用 `lean-toolchain` 指定的版本）。
 - **v0.2.0（完成）：名稱雜湊與 Lean 一致**
   - `String.hash` 為 MurmurHash64A，種子 11（`src/hash.rs`）。
@@ -88,8 +106,7 @@ cargo build && ./target/debug/ruolean ir-check "$LEAN_LIB/Init" 2>&1 | head -5
 
 ## 未完成的項目
 
-- 差分案例目前只涵蓋 Samples；核心 Init 函式（List/String/Array）尚未加入。
+- 核心 Init 函式的覆蓋仍有限（List/String/Array 的常用函式已涵蓋，`Float32` 與其餘 Init 函式尚未）。
 
-- 錯誤不能被 Lean 的 `try/catch` 攔截（只在 IO 邊界轉成 IO 錯誤）。
 - `Float32` 的外部函式只做了部分，`Struct`/`Union` 尚未支援（Lean 4.22 的 olean 中沒有出現）。
 - 核心 `List`、`String`、`Array` 函式在 IR 中多為 `extern`，差分測試覆蓋仍然有限。

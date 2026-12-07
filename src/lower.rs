@@ -165,6 +165,7 @@ fn rt_helpers() -> Vec<RtHelper> {
         h("mark_persistent", rt::rt_mark_persistent as *const () as usize, vec![i], None),
         h("mk_big", crate::ext::rt_mk_big as *const () as usize, vec![i, i], Some(i)),
         h("pending", rt::rt_pending as *const () as usize, vec![], Some(i)),
+        h("take_io_error", rt::rt_take_io_error as *const () as usize, vec![], Some(i)),
         h("fail", rt::rt_fail as *const () as usize, vec![i, i], None),
     ]
 }
@@ -280,6 +281,7 @@ struct Lower<'a, 'b> {
     header: Block,
     refs: HashMap<FuncId, FuncRef>,
     jps: HashMap<u64, (Block, Vec<Type>)>,
+    case_blocks: HashMap<usize, Block>,
 }
 
 impl<'a, 'b> Lower<'a, 'b> {
@@ -320,16 +322,46 @@ impl<'a, 'b> Lower<'a, 'b> {
         zero_of(&mut self.fb, ty)
     }
 
-    /// 呼叫後檢查錯誤旗標：有錯誤就立即回傳預設值，否則繼續。
-    fn check_pending(&mut self) {
+    /// 呼叫之後檢查錯誤旗標。
+    /// 有錯誤時：若從這裡到下一個 `case[EStateM.Result]` 的路徑只有直線程式碼，就跳到那個 case，
+    /// 並以具體化的 IO 錯誤作為 scrutinee（讓 try/catch 能攔截）；否則立即回傳預設值（向上傳播）。
+    fn check_call(&mut self, v: Value, b: &FnBody) -> Value {
+        let target = find_error_target(b);
+        let ty = self.fb.func.dfg.value_type(v);
         let p = self.rt_val("pending", &[]);
         let errb = self.fb.create_block();
-        let cont = self.fb.create_block();
-        self.fb.ins().brif(p, errb, &[], cont, &[]);
+        let okb = self.fb.create_block();
+        let join = self.fb.create_block();
+        self.fb.append_block_param(join, ty);
+        self.fb.ins().brif(p, errb, &[], okb, &[]);
         self.fb.switch_to_block(errb);
-        let d = self.default_ret();
-        self.fb.ins().return_(&[d]);
-        self.fb.switch_to_block(cont);
+        match target {
+            Some(node) => {
+                let blk = self.case_block(node);
+                let e = self.rt_val("take_io_error", &[]);
+                self.fb.ins().jump(blk, &[e]);
+            }
+            None => {
+                let d = self.default_ret();
+                self.fb.ins().return_(&[d]);
+            }
+        }
+        self.fb.switch_to_block(okb);
+        self.fb.ins().jump(join, &[v]);
+        self.fb.switch_to_block(join);
+        self.fb.block_params(join)[0]
+    }
+
+    /// `case[EStateM.Result]` 節點的分派區塊（參數為 scrutinee）。正常路徑與錯誤路徑都會跳到這裡。
+    fn case_block(&mut self, node: &FnBody) -> Block {
+        let key = node as *const FnBody as usize;
+        if let Some(b) = self.case_blocks.get(&key) {
+            return *b;
+        }
+        let blk = self.fb.create_block();
+        self.fb.append_block_param(blk, types::I64);
+        self.case_blocks.insert(key, blk);
+        blk
     }
 
     /// 執行期發現的錯誤（例如不可達的分支）：設定旗標並回傳。
@@ -454,7 +486,10 @@ impl<'a, 'b> Lower<'a, 'b> {
                         return Ok(());
                     }
                 }
-                let v = self.lower_expr(e, ty)?;
+                let mut v = self.lower_expr(e, ty)?;
+                if matches!(e, Expr::Fap(..) | Expr::Ap(..)) {
+                    v = self.check_call(v, b);
+                }
                 self.fb.def_var(var(*x), v);
                 self.lower_body(b)
             }
@@ -513,6 +548,15 @@ impl<'a, 'b> Lower<'a, 'b> {
                 self.lower_body(b)
             }
             FnBody::MData { b } => self.lower_body(b),
+            FnBody::Case { tid, x, xty, alts } if tid.to_string() == "EStateM.Result" => {
+                let blk = self.case_block(body);
+                let cur = self.use_var(*x);
+                self.fb.ins().jump(blk, &[cur]);
+                self.fb.switch_to_block(blk);
+                let scrut = self.fb.block_params(blk)[0];
+                self.fb.def_var(var(*x), scrut);
+                self.lower_case(*x, xty, alts)
+            }
             FnBody::Case { x, xty, alts, .. } => self.lower_case(*x, xty, alts),
             FnBody::Ret(a) => {
                 let v = self.arg(a);
@@ -642,9 +686,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                     .get(c)
                     .ok_or_else(|| format!("未編譯的宣告: {c}"))?;
                 // 常數（無參數）呼叫的是取值函式，參數為空，正好符合
-                let r = self.call_id(id, &vals).ok_or_else(|| format!("{c}: 沒有回傳值"))?;
-                self.check_pending();
-                r
+                self.call_id(id, &vals).ok_or_else(|| format!("{c}: 沒有回傳值"))?
             }
             Expr::Pap(c, args) => {
                 let id = *self
@@ -681,9 +723,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                     self.store_at(*v, base, 8 * k as u64);
                 }
                 let cnt = self.fb.ins().iconst(i, vals.len() as i64);
-                let r = self.rt_val("apply", &[f, cnt, base]);
-                self.check_pending();
-                r
+                self.rt_val("apply", &[f, cnt, base])
             }
             Expr::Box(src, x) => {
                 let v = self.use_var(*x);
@@ -770,6 +810,7 @@ fn define_body(
             header: Block::from_u32(0),
             refs: HashMap::new(),
             jps: HashMap::new(),
+            case_blocks: HashMap::new(),
         };
         l.run(body).map_err(|e| format!("{name}: {e}"))?;
         l.fb.finalize();
@@ -1067,4 +1108,129 @@ fn define_stub(
         .map_err(|e| format!("stub 編譯失敗: {e:?}"))?;
     module.clear_context(ctx);
     Ok(())
+}
+
+/// 收集一段 IR 的變數使用（用於判斷錯誤路徑是否安全）。
+fn uses_in_expr(e: &Expr, out: &mut HashSet<VarId>) {
+    let arg = |a: &Arg, out: &mut HashSet<VarId>| {
+        if let Arg::Var(x) = a {
+            out.insert(*x);
+        }
+    };
+    match e {
+        Expr::Ctor(_, ys) | Expr::Fap(_, ys) | Expr::Pap(_, ys) => ys.iter().for_each(|a| arg(a, out)),
+        Expr::Reuse { x, args, .. } => {
+            out.insert(*x);
+            args.iter().for_each(|a| arg(a, out));
+        }
+        Expr::Ap(x, ys) => {
+            out.insert(*x);
+            ys.iter().for_each(|a| arg(a, out));
+        }
+        Expr::Reset(_, x) | Expr::Proj(_, x) | Expr::UProj(_, x) | Expr::SProj(_, _, x) => {
+            out.insert(*x);
+        }
+        Expr::Box(_, x) | Expr::Unbox(x) | Expr::IsShared(x) => {
+            out.insert(*x);
+        }
+        Expr::Lit(_) => {}
+    }
+}
+
+fn uses_in_body(body: &FnBody, out: &mut HashSet<VarId>) {
+    let mut cur = body;
+    loop {
+        match cur {
+            FnBody::VDecl { e, b, .. } => {
+                uses_in_expr(e, out);
+                cur = b;
+            }
+            FnBody::JDecl { v, b, .. } => {
+                uses_in_body(v, out);
+                cur = b;
+            }
+            FnBody::Set { x, y, b, .. } => {
+                out.insert(*x);
+                if let Arg::Var(y) = y {
+                    out.insert(*y);
+                }
+                cur = b;
+            }
+            FnBody::SetTag { x, b, .. } | FnBody::Inc { x, b, .. } | FnBody::Dec { x, b, .. } | FnBody::Del { x, b } => {
+                out.insert(*x);
+                cur = b;
+            }
+            FnBody::USet { x, y, b, .. } | FnBody::SSet { x, y, b, .. } => {
+                out.insert(*x);
+                out.insert(*y);
+                cur = b;
+            }
+            FnBody::MData { b } => cur = b,
+            FnBody::Case { x, alts, .. } => {
+                out.insert(*x);
+                for a in alts {
+                    match a {
+                        Alt::Ctor(_, b) | Alt::Default(b) => uses_in_body(b, out),
+                    }
+                }
+                return;
+            }
+            FnBody::Ret(a) => {
+                if let Arg::Var(x) = a {
+                    out.insert(*x);
+                }
+                return;
+            }
+            FnBody::Jmp(_, ys) => {
+                for a in ys {
+                    if let Arg::Var(x) = a {
+                        out.insert(*x);
+                    }
+                }
+                return;
+            }
+            FnBody::Unreachable => return,
+        }
+    }
+}
+
+/// 從呼叫之後的程式碼 `b` 找出錯誤的目標：下一個 `case[EStateM.Result]`。
+/// 路徑上只允許直線程式碼；若 case 的分支使用了路徑上定義的變數，回傳 None（不攔截）。
+fn find_error_target(b: &FnBody) -> Option<&FnBody> {
+    let mut defined: HashSet<VarId> = HashSet::new();
+    let mut cur = b;
+    loop {
+        match cur {
+            FnBody::VDecl { x, b: nb, .. } => {
+                defined.insert(*x);
+                cur = nb;
+            }
+            FnBody::Inc { b: nb, .. }
+            | FnBody::Dec { b: nb, .. }
+            | FnBody::MData { b: nb }
+            | FnBody::Del { b: nb, .. }
+            | FnBody::Set { b: nb, .. }
+            | FnBody::SetTag { b: nb, .. }
+            | FnBody::USet { b: nb, .. }
+            | FnBody::SSet { b: nb, .. } => cur = nb,
+            FnBody::Case { tid, x, alts, .. } => {
+                if tid.to_string() != "EStateM.Result" {
+                    return None;
+                }
+                // scrutinee 由錯誤路徑重新提供，不算「被跳過的定義」
+                defined.remove(x);
+                let mut used = HashSet::new();
+                for a in alts {
+                    match a {
+                        Alt::Ctor(_, body) | Alt::Default(body) => uses_in_body(body, &mut used),
+                    }
+                }
+                if used.iter().any(|u| defined.contains(u)) {
+                    return None;
+                }
+                return Some(cur);
+            }
+            _ => return None,
+        }
+    }
 }

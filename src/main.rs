@@ -271,7 +271,12 @@ fn check_roots(args: &[String]) -> AnyResult {
         println!("OK（逐一編譯）");
         return Ok(());
     }
-    match ruolean::lower::compile_lenient(&prog, &roots) {
+    let r = if std::env::var("RUOLEAN_STRICT").is_ok() {
+        ruolean::lower::compile(&prog, &roots)
+    } else {
+        ruolean::lower::compile_lenient(&prog, &roots)
+    };
+    match r {
         Ok(_) => println!("OK: {}", args[i..].join(" ")),
         Err(e) => println!("失敗: {e}"),
     }

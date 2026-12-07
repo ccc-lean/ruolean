@@ -32,6 +32,7 @@ fn unescape(s: &str) -> String {
             match it.next() {
                 Some('t') => out.push('\t'),
                 Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
                 Some(d) => out.push(d),
                 None => {}
             }
@@ -72,6 +73,14 @@ fn make_arg(spec: &str) -> Av {
         }
         "u" => Av::U(body.parse::<u64>().expect("UInt")),
         "b" => Av::U(body.parse::<u64>().expect("Bool")),
+        "ls" => {
+            let items: Vec<u64> = if body.is_empty() {
+                Vec::new()
+            } else {
+                body.split(',').map(|x| unsafe { alloc_string(x) }).collect()
+            };
+            Av::U(unsafe { build_list(&items, ruolean::rt::box_nat(0)) })
+        }
         "f" => Av::F(body.parse::<f64>().expect("Float")),
         other => panic!("未知的參數種類 {other}"),
     }
@@ -124,6 +133,17 @@ unsafe fn render(kind: &str, r: Result<u64, f64>) -> String {
         ("uint", Ok(v)) => v.to_string(),
         ("bool", Ok(v)) => if v & 0xff != 0 { "true" } else { "false" }.to_string(),
         ("str", Ok(o)) => string_of(o).to_string(),
+        ("liststr", Ok(o)) => {
+            let xs: Vec<String> = list_elems(o).into_iter().map(|e| string_of(e).to_string()).collect();
+            format!("[{}]", xs.join(", "))
+        }
+        ("charlist", Ok(o)) => {
+            let xs: Vec<String> = list_elems(o)
+                .into_iter()
+                .map(|e| char::from_u32(unbox(e) as u32).unwrap_or('?').to_string())
+                .collect();
+            format!("[{}]", xs.join(", "))
+        }
         ("listnat", Ok(o)) => {
             let xs: Vec<String> = list_elems(o).into_iter().map(|e| nat_text(e)).collect();
             format!("[{}]", xs.join(", "))
@@ -202,6 +222,9 @@ fn samples_match_lean_golden() {
             let mut failures = Vec::new();
             let mut passed = 0usize;
             for c in &cases {
+                if std::env::var("RUOLEAN_TRACE").is_ok() {
+                    eprintln!("CASE {}", c.id);
+                }
                 let p = compiled.entry(&parse_name(&c.func)).expect("入口");
                 let args: Vec<Av> = c.args.iter().map(|s| make_arg(s)).collect();
                 let ret_float = c.kind == "float";

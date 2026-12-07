@@ -638,7 +638,7 @@ unsafe fn mk_stream(put: u64, get_line: u64) -> u64 {
 }
 
 extern "C" fn rust_stdout_put(s: u64, w: u64) -> u64 {
-    print!("{}", unsafe { string_of(s) });
+    write_stdout(unsafe { string_of(s) });
     rt_dec(s);
     unsafe { io_ok(box_nat(0), w) }
 }
@@ -766,6 +766,334 @@ extern "C" fn str_to_substring(s: u64) -> u64 {
     }
 }
 
+
+// ───────────────────── 核心 List / String 函式（v0.2.2，對應 Lean runtime 的原生實作） ─────────────────────
+
+/// 以 owned 方式呼叫閉包一次：閉包本身保留（先增加計數），參數交給被呼叫者。
+fn apply1(f: u64, x: u64) -> u64 {
+    rt_inc(f, 1);
+    apply_vec(f, &[x])
+}
+
+fn apply2(f: u64, a: u64, b: u64) -> u64 {
+    rt_inc(f, 1);
+    apply_vec(f, &[a, b])
+}
+
+/// 增加一批值的計數後回傳（用於把借用的元素放進新結構）。
+fn inc_all(es: &[u64]) {
+    for &e in es {
+        rt_inc(e, 1);
+    }
+}
+
+extern "C" fn list_append(_t: u64, xs: u64, ys: u64) -> u64 {
+    let mut elems = list_elems(xs);
+    let rest = list_elems(ys);
+    inc_all(&elems);
+    inc_all(&rest);
+    rt_dec(xs);
+    elems.extend(rest);
+    unsafe { build_list(&elems, box_nat(0)) }
+}
+
+extern "C" fn list_length_fn(_t: u64, xs: u64) -> u64 {
+    box_nat(list_elems(xs).len() as u64)
+}
+
+extern "C" fn list_map(_a: u64, _b: u64, f: u64, xs: u64) -> u64 {
+    let elems = list_elems(xs);
+    let out: Vec<u64> = elems
+        .iter()
+        .map(|&e| {
+            rt_inc(e, 1);
+            apply1(f, e)
+        })
+        .collect();
+    rt_dec(xs);
+    rt_dec(f);
+    unsafe { build_list(&out, box_nat(0)) }
+}
+
+extern "C" fn list_foldl(_a: u64, _b: u64, f: u64, init: u64, xs: u64) -> u64 {
+    let elems = list_elems(xs);
+    let mut acc = init;
+    for &e in &elems {
+        rt_inc(e, 1);
+        acc = apply2(f, acc, e);
+    }
+    rt_dec(xs);
+    rt_dec(f);
+    acc
+}
+
+extern "C" fn list_filter(_a: u64, f: u64, xs: u64) -> u64 {
+    let mut keep = Vec::new();
+    for e in list_elems(xs) {
+        rt_inc(e, 1);
+        let r = apply1(f, e);
+        if unbox(r) != 0 {
+            rt_inc(e, 1);
+            keep.push(e);
+        }
+        rt_dec(r);
+    }
+    rt_dec(xs);
+    rt_dec(f);
+    unsafe { build_list(&keep, box_nat(0)) }
+}
+
+extern "C" fn list_zip(_a: u64, _b: u64, xs: u64, ys: u64) -> u64 {
+    let (ex, ey) = (list_elems(xs), list_elems(ys));
+    let mut out = Vec::new();
+    for (&a, &b) in ex.iter().zip(ey.iter()) {
+        rt_inc(a, 1);
+        rt_inc(b, 1);
+        let p = unsafe { alloc_ctor(0, 2, 0) };
+        unsafe {
+            wr(p, 8, a);
+            wr(p, 16, b);
+        }
+        out.push(p);
+    }
+    rt_dec(xs);
+    rt_dec(ys);
+    unsafe { build_list(&out, box_nat(0)) }
+}
+
+extern "C" fn list_range(n: u64) -> u64 {
+    let k = nat_sat(n);
+    let elems: Vec<u64> = (0..k).map(box_nat).collect();
+    unsafe { build_list(&elems, box_nat(0)) }
+}
+
+extern "C" fn str_split_on(s: u64, sep: u64) -> u64 {
+    let (text, pat) = unsafe { (string_of(s), string_of(sep)) };
+    let parts: Vec<String> = if pat.is_empty() {
+        vec![text.to_string()]
+    } else {
+        text.split(pat).map(|x| x.to_string()).collect()
+    };
+    rt_dec(s);
+    let objs: Vec<u64> = parts.iter().map(|p| unsafe { alloc_string(p) }).collect();
+    unsafe { build_list(&objs, box_nat(0)) }
+}
+
+extern "C" fn str_map(f: u64, s: u64) -> u64 {
+    let text = unsafe { string_of(s).to_string() };
+    let mut out = String::new();
+    for c in text.chars() {
+        let r = apply1(f, box_nat(c as u64));
+        out.push(char::from_u32(unbox(r) as u32).unwrap_or('?'));
+    }
+    rt_dec(f);
+    rt_dec(s);
+    unsafe { alloc_string(&out) }
+}
+
+extern "C" fn str_intercalate(sep: u64, xs: u64) -> u64 {
+    let sepv = unsafe { string_of(sep).to_string() };
+    let parts: Vec<String> = list_elems(xs).into_iter().map(|e| unsafe { string_of(e).to_string() }).collect();
+    rt_dec(xs);
+    unsafe { alloc_string(&parts.join(&sepv)) }
+}
+
+extern "C" fn str_join(xs: u64) -> u64 {
+    let s: String = list_elems(xs).into_iter().map(|e| unsafe { string_of(e) }).collect();
+    rt_dec(xs);
+    unsafe { alloc_string(&s) }
+}
+
+/// `Char.isWhitespace`：空白、Tab、CR、LF（Lean 的定義，不是 Unicode 的空白）。
+fn lean_is_ws(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\r' | '\n')
+}
+
+extern "C" fn str_trim(s: u64) -> u64 {
+    let t = unsafe { string_of(s) }.trim_matches(lean_is_ws).to_string();
+    unsafe { alloc_string(&t) }
+}
+
+/// `Nat.toDigits base n`：字元列表（digitChar：0-9、a-f，之後為 '*'）。
+extern "C" fn nat_to_digits(base: u64, n: u64) -> u64 {
+    let b = nat_sat(base).max(2);
+    let mut v = nat_big(n);
+    let bb = num_bigint::BigUint::from(b);
+    let mut digits: Vec<u64> = Vec::new();
+    loop {
+        let d = (&v % &bb).to_u64_digits().first().copied().unwrap_or(0);
+        let c = match d {
+            0..=9 => (b'0' + d as u8) as char,
+            10..=15 => (b'a' + (d as u8 - 10)) as char,
+            _ => '*',
+        };
+        digits.push(box_nat(c as u64));
+        v /= &bb;
+        if v.bits() == 0 {
+            break;
+        }
+    }
+    digits.reverse();
+    rt_dec(n);
+    unsafe { build_list(&digits, box_nat(0)) }
+}
+
+/// `List.toString inst xs`：`[` ++ 以 ", " 連接每個元素的字串 ++ `]`。
+extern "C" fn list_to_string(_a: u64, inst: u64, xs: u64) -> u64 {
+    let mut parts = Vec::new();
+    for e in list_elems(xs) {
+        rt_inc(e, 1);
+        let r = apply1(inst, e);
+        parts.push(unsafe { string_of(r).to_string() });
+    }
+    rt_dec(xs);
+    rt_dec(inst);
+    unsafe { alloc_string(&format!("[{}]", parts.join(", "))) }
+}
+
+
+
+/// `List.appendTR._redArg xs ys`（兩個參數都是 owned）。
+extern "C" fn list_append_tr(xs: u64, ys: u64) -> u64 {
+    let mut elems = list_elems(xs);
+    let rest = list_elems(ys);
+    inc_all(&elems);
+    inc_all(&rest);
+    rt_dec(xs);
+    rt_dec(ys);
+    elems.extend(rest);
+    unsafe { build_list(&elems, box_nat(0)) }
+}
+
+/// `String.extract s b e`：位元組位置 [b, e) 的子字串；b ≥ e 時為空字串。
+extern "C" fn str_extract(s: u64, b: u64, e: u64) -> u64 {
+    let (st, bi, ei) = (unsafe { string_of(s) }, nat_sat(b) as usize, nat_sat(e) as usize);
+    let out = if bi >= ei { "" } else { st.get(bi..ei.min(st.len())).unwrap_or("") };
+    unsafe { alloc_string(out) }
+}
+
+/// `String.splitOnAux s sep b i j r`：Lean 4.22 的定義（位置以位元組計）：
+///   若 i 到達結尾：r 加入 extract b i，反轉後回傳；
+///   若 s[i] == sep[j]：前進 i、j；sep 到達結尾時切出 extract b (i-j)，從新的 b = i 重新開始；
+///   否則：i 移到 (i-j) 之後的字元，j 歸零。
+extern "C" fn str_split_on_aux(s: u64, sep: u64, b: u64, i: u64, j: u64, r: u64) -> u64 {
+    let (text, pat) = unsafe { (string_of(s), string_of(sep)) };
+    let mut bb = nat_sat(b) as usize;
+    let mut ii = nat_sat(i) as usize;
+    let mut jj = nat_sat(j) as usize;
+    // 以 Vec 模擬列表：最後一個元素是列表的頭（最新加入的）。
+    // list_elems 是頭在前，所以要反轉成 Vec 的約定。
+    let mut acc: Vec<u64> = list_elems(r);
+    acc.reverse();
+    inc_all(&acc);
+    rt_dec(r);
+    let next = |st: &str, pos: usize| -> usize {
+        match st.get(pos..).and_then(|t| t.chars().next()) {
+            Some(c) => pos + c.len_utf8(),
+            None => pos + 1,
+        }
+    };
+    let char_at = |st: &str, pos: usize| st.get(pos..).and_then(|t| t.chars().next());
+    loop {
+        if ii >= text.len() {
+            let piece = text.get(bb..ii).unwrap_or("");
+            acc.push(unsafe { alloc_string(piece) });
+            break;
+        }
+        if char_at(text, ii) == char_at(pat, jj) {
+            ii = next(text, ii);
+            jj = next(pat, jj);
+            if jj >= pat.len() {
+                let piece = text.get(bb..ii - jj).unwrap_or("");
+                acc.push(unsafe { alloc_string(piece) });
+                bb = ii;
+                jj = 0;
+            }
+        } else {
+            ii = next(text, ii - jj);
+            jj = 0;
+        }
+    }
+    // Lean 的最後一步是 r.reverse：Vec（頭在最後）的順序就是答案的順序。
+    // s 與 sep 是借用參數（@&），不可釋放；r 已在上面釋放。
+    unsafe { build_list(&acc, box_nat(0)) }
+}
+
+
+/// `List.zipWith._at_.List.zip.spec_0._redArg xs ys`：`List.zip` 內聯後的特化，語意即 zip（兩者 owned）。
+extern "C" fn list_zip_redarg(xs: u64, ys: u64) -> u64 {
+    list_zip(0, 0, xs, ys)
+}
+
+/// `Char.toUpper`：只轉換 a-z（Lean 的定義）。
+extern "C" fn char_to_upper(c: u32) -> u32 {
+    if (b'a' as u32..=b'z' as u32).contains(&c) {
+        c - 32
+    } else {
+        c
+    }
+}
+
+/// `Char.toUpper._boxed`：閉包用的版本，參數與回傳值都是裝箱的 Char。
+extern "C" fn char_to_upper_boxed(c: u64) -> u64 {
+    box_nat(char_to_upper(unbox(c) as u32) as u64)
+}
+
+
+/// `Substring.takeWhileAux` 的特化（`String.trim` 內聯後的左側掃描）：從位置 i 往右跳過空白，
+/// 到達 stop 或遇到非空白時回傳位置。參數：s@&, stop@&, i（owned）。
+extern "C" fn sub_take_while_ws(s: u64, stop: u64, i: u64) -> u64 {
+    let (text, end) = (unsafe { string_of(s) }, nat_sat(stop) as usize);
+    let mut pos = nat_sat(i) as usize;
+    while pos < end {
+        match text.get(pos..).and_then(|t| t.chars().next()) {
+            Some(c) if lean_is_ws(c) => pos += c.len_utf8(),
+            _ => break,
+        }
+    }
+    box_nat(pos as u64)
+}
+
+/// `Substring.takeRightWhileAux` 的特化：從位置 i 往左跳過空白，到達 begin 時停止。
+extern "C" fn sub_take_right_while_ws(s: u64, begin: u64, i: u64) -> u64 {
+    let (text, b) = (unsafe { string_of(s) }, nat_sat(begin) as usize);
+    let mut pos = nat_sat(i) as usize;
+    while pos > b {
+        let prev = text.get(..pos).and_then(|t| t.chars().next_back());
+        match prev {
+            Some(c) if lean_is_ws(c) => pos -= c.len_utf8(),
+            _ => break,
+        }
+    }
+    box_nat(pos as u64)
+}
+
+
+/// `IO.Error.toString e`（e 為 owned）：userError 回傳訊息；其他錯誤顯示建構子與欄位。
+extern "C" fn io_error_to_string(e: u64) -> u64 {
+    let text = unsafe {
+        if tag_of(e) == 18 && other_of(e) == 1 {
+            string_of(rd(e, 8)).to_string()
+        } else {
+            let fields: Vec<String> = (0..other_of(e) as u64)
+                .map(|i| {
+                    let f = rd(e, 8 + 8 * i);
+                    if is_scalar(f) {
+                        unbox(f).to_string()
+                    } else if tag_of(f) == TAG_STRING {
+                        string_of(f).to_string()
+                    } else {
+                        "_".to_string()
+                    }
+                })
+                .collect();
+            format!("<IO 錯誤 tag={}>({})", tag_of(e), fields.join(", "))
+        }
+    };
+    rt_dec(e);
+    unsafe { alloc_string(&text) }
+}
+
 // ───────────────────── 查表 ─────────────────────
 
 /// 依 Lean 宣告名稱查找實作；找不到回傳 None。
@@ -853,6 +1181,30 @@ pub fn lookup(name: &str) -> Option<usize> {
         "Lean.Name.mkStr4" => name_mk_str4 as *const () as usize,
         "Lean.Name.mkStr5" => name_mk_str5 as *const () as usize,
         "String.toSubstring'" => str_to_substring as *const () as usize,
+        "IO.Error.toString" => io_error_to_string as *const () as usize,
+        "List.append" => list_append as *const () as usize,
+        "List.length" => list_length_fn as *const () as usize,
+        "List.map" => list_map as *const () as usize,
+        "List.foldl" => list_foldl as *const () as usize,
+        "List.filter" => list_filter as *const () as usize,
+        "List.zip" => list_zip as *const () as usize,
+        "List.range" => list_range as *const () as usize,
+        "List.toString" => list_to_string as *const () as usize,
+        "String.splitOn" => str_split_on as *const () as usize,
+        "String.map" => str_map as *const () as usize,
+        "String.toList" => str_data as *const () as usize,
+        "String.intercalate" => str_intercalate as *const () as usize,
+        "String.join" => str_join as *const () as usize,
+        "String.trim" => str_trim as *const () as usize,
+        "Nat.toDigits" => nat_to_digits as *const () as usize,
+        "List.appendTR._redArg" => list_append_tr as *const () as usize,
+        "String.extract" => str_extract as *const () as usize,
+        "String.splitOnAux" => str_split_on_aux as *const () as usize,
+        "List.zipWith._at_.List.zip.spec_0._redArg" => list_zip_redarg as *const () as usize,
+        "Char.toUpper" => char_to_upper as *const () as usize,
+        "Char.toUpper._boxed" => char_to_upper_boxed as *const () as usize,
+        "Substring.takeWhileAux._at_.Lean.Syntax.decodeStringGap.spec_0" => sub_take_while_ws as *const () as usize,
+        "Substring.takeRightWhileAux._at_.Lean.Syntax.isToken.spec_0" => sub_take_right_while_ws as *const () as usize,
         _ => return None,
     })
 }

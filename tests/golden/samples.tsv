@@ -93,3 +93,135 @@ bigDiv_2_64_3	bigDiv	nat	6148914691236517205	n:18446744073709551616	n:3
 bigMod_2_64p1_10	bigMod	nat	7	n:18446744073709551617	n:10
 bigShl_1	bigShl	nat	1180591620717411303424	n:1
 bigRepr_2_128	bigRepr	str	340282366920938463463374607431768211456	n:340282366920938463463374607431768211456
+mapAdd1L_0_0	mapAdd1L	listnat	[]	l:
+filterOddL_0_0	filterOddL	listnat	[]	l:
+foldSumL_0_0	foldSumL	nat	0	l:
+lengthL_0_0	lengthL	nat	0	l:
+showNatList_0_0	showNatList	str	[]	l:
+appendL_0_0	appendL	listnat	[]	l:	l:
+zipSumL_0_0	zipSumL	listnat	[]	l:	l:
+appendL_0_1	appendL	listnat	[7]	l:	l:7
+zipSumL_0_1	zipSumL	listnat	[]	l:	l:7
+appendL_0_3	appendL	listnat	[1, 2, 3]	l:	l:1,2,3
+zipSumL_0_3	zipSumL	listnat	[]	l:	l:1,2,3
+appendL_0_7	appendL	listnat	[0, 5, 6, 7, 8, 9, 10]	l:	l:0,5,6,7,8,9,10
+zipSumL_0_7	zipSumL	listnat	[]	l:	l:0,5,6,7,8,9,10
+appendL_0_12	appendL	listnat	[0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33]	l:	l:0,3,6,9,12,15,18,21,24,27,30,33
+zipSumL_0_12	zipSumL	listnat	[]	l:	l:0,3,6,9,12,15,18,21,24,27,30,33
+mapAdd1L_1_7	mapAdd1L	listnat	[8]	l:7
+filterOddL_1_7	filterOddL	listnat	[7]	l:7
+foldSumL_1_7	foldSumL	nat	7	l:7
+lengthL_1_7	lengthL	nat	1	l:7
+showNatList_1_7	showNatList	str	[7]	l:7
+appendL_1_0	appendL	listnat	[7]	l:7	l:
+zipSumL_1_0	zipSumL	listnat	[]	l:7	l:
+appendL_1_1	appendL	listnat	[7, 7]	l:7	l:7
+zipSumL_1_1	zipSumL	listnat	[14]	l:7	l:7
+appendL_1_3	appendL	listnat	[7, 1, 2, 3]	l:7	l:1,2,3
+zipSumL_1_3	zipSumL	listnat	[8]	l:7	l:1,2,3
+appendL_1_7	appendL	listnat	[7, 0, 5, 6, 7, 8, 9, 10]	l:7	l:0,5,6,7,8,9,10
+zipSumL_1_7	zipSumL	listnat	[7]	l:7	l:0,5,6,7,8,9,10
+appendL_1_12	appendL	listnat	[7, 0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33]	l:7	l:0,3,6,9,12,15,18,21,24,27,30,33
+zipSumL_1_12	zipSumL	listnat	[7]	l:7	l:0,3,6,9,12,15,18,21,24,27,30,33
+mapAdd1L_3_6	mapAdd1L	listnat	[2, 3, 4]	l:1,2,3
+filterOddL_3_6	filterOddL	listnat	[1, 3]	l:1,2,3
+foldSumL_3_6	foldSumL	nat	6	l:1,2,3
+lengthL_3_6	lengthL	nat	3	l:1,2,3
+showNatList_3_6	showNatList	str	[1, 2, 3]	l:1,2,3
+appendL_3_0	appendL	listnat	[1, 2, 3]	l:1,2,3	l:
+zipSumL_3_0	zipSumL	listnat	[]	l:1,2,3	l:
+appendL_3_1	appendL	listnat	[1, 2, 3, 7]	l:1,2,3	l:7
+zipSumL_3_1	zipSumL	listnat	[8]	l:1,2,3	l:7
+appendL_3_3	appendL	listnat	[1, 2, 3, 1, 2, 3]	l:1,2,3	l:1,2,3
+zipSumL_3_3	zipSumL	listnat	[2, 4, 6]	l:1,2,3	l:1,2,3
+appendL_3_7	appendL	listnat	[1, 2, 3, 0, 5, 6, 7, 8, 9, 10]	l:1,2,3	l:0,5,6,7,8,9,10
+zipSumL_3_7	zipSumL	listnat	[1, 7, 9]	l:1,2,3	l:0,5,6,7,8,9,10
+appendL_3_12	appendL	listnat	[1, 2, 3, 0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33]	l:1,2,3	l:0,3,6,9,12,15,18,21,24,27,30,33
+zipSumL_3_12	zipSumL	listnat	[1, 5, 9]	l:1,2,3	l:0,3,6,9,12,15,18,21,24,27,30,33
+mapAdd1L_7_45	mapAdd1L	listnat	[1, 6, 7, 8, 9, 10, 11]	l:0,5,6,7,8,9,10
+filterOddL_7_45	filterOddL	listnat	[5, 7, 9]	l:0,5,6,7,8,9,10
+foldSumL_7_45	foldSumL	nat	45	l:0,5,6,7,8,9,10
+lengthL_7_45	lengthL	nat	7	l:0,5,6,7,8,9,10
+showNatList_7_45	showNatList	str	[0, 5, 6, 7, 8, 9, 10]	l:0,5,6,7,8,9,10
+appendL_7_0	appendL	listnat	[0, 5, 6, 7, 8, 9, 10]	l:0,5,6,7,8,9,10	l:
+zipSumL_7_0	zipSumL	listnat	[]	l:0,5,6,7,8,9,10	l:
+appendL_7_1	appendL	listnat	[0, 5, 6, 7, 8, 9, 10, 7]	l:0,5,6,7,8,9,10	l:7
+zipSumL_7_1	zipSumL	listnat	[7]	l:0,5,6,7,8,9,10	l:7
+appendL_7_3	appendL	listnat	[0, 5, 6, 7, 8, 9, 10, 1, 2, 3]	l:0,5,6,7,8,9,10	l:1,2,3
+zipSumL_7_3	zipSumL	listnat	[1, 7, 9]	l:0,5,6,7,8,9,10	l:1,2,3
+appendL_7_7	appendL	listnat	[0, 5, 6, 7, 8, 9, 10, 0, 5, 6, 7, 8, 9, 10]	l:0,5,6,7,8,9,10	l:0,5,6,7,8,9,10
+zipSumL_7_7	zipSumL	listnat	[0, 10, 12, 14, 16, 18, 20]	l:0,5,6,7,8,9,10	l:0,5,6,7,8,9,10
+appendL_7_12	appendL	listnat	[0, 5, 6, 7, 8, 9, 10, 0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33]	l:0,5,6,7,8,9,10	l:0,3,6,9,12,15,18,21,24,27,30,33
+zipSumL_7_12	zipSumL	listnat	[0, 8, 12, 16, 20, 24, 28]	l:0,5,6,7,8,9,10	l:0,3,6,9,12,15,18,21,24,27,30,33
+mapAdd1L_12_198	mapAdd1L	listnat	[1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 34]	l:0,3,6,9,12,15,18,21,24,27,30,33
+filterOddL_12_198	filterOddL	listnat	[3, 9, 15, 21, 27, 33]	l:0,3,6,9,12,15,18,21,24,27,30,33
+foldSumL_12_198	foldSumL	nat	198	l:0,3,6,9,12,15,18,21,24,27,30,33
+lengthL_12_198	lengthL	nat	12	l:0,3,6,9,12,15,18,21,24,27,30,33
+showNatList_12_198	showNatList	str	[0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33]	l:0,3,6,9,12,15,18,21,24,27,30,33
+appendL_12_0	appendL	listnat	[0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33]	l:0,3,6,9,12,15,18,21,24,27,30,33	l:
+zipSumL_12_0	zipSumL	listnat	[]	l:0,3,6,9,12,15,18,21,24,27,30,33	l:
+appendL_12_1	appendL	listnat	[0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 7]	l:0,3,6,9,12,15,18,21,24,27,30,33	l:7
+zipSumL_12_1	zipSumL	listnat	[7]	l:0,3,6,9,12,15,18,21,24,27,30,33	l:7
+appendL_12_3	appendL	listnat	[0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 1, 2, 3]	l:0,3,6,9,12,15,18,21,24,27,30,33	l:1,2,3
+zipSumL_12_3	zipSumL	listnat	[1, 5, 9]	l:0,3,6,9,12,15,18,21,24,27,30,33	l:1,2,3
+appendL_12_7	appendL	listnat	[0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 0, 5, 6, 7, 8, 9, 10]	l:0,3,6,9,12,15,18,21,24,27,30,33	l:0,5,6,7,8,9,10
+zipSumL_12_7	zipSumL	listnat	[0, 8, 12, 16, 20, 24, 28]	l:0,3,6,9,12,15,18,21,24,27,30,33	l:0,5,6,7,8,9,10
+appendL_12_12	appendL	listnat	[0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33]	l:0,3,6,9,12,15,18,21,24,27,30,33	l:0,3,6,9,12,15,18,21,24,27,30,33
+zipSumL_12_12	zipSumL	listnat	[0, 6, 12, 18, 24, 30, 36, 42, 48, 54, 60, 66]	l:0,3,6,9,12,15,18,21,24,27,30,33	l:0,3,6,9,12,15,18,21,24,27,30,33
+rangeL_0	rangeL	listnat	[]	n:0
+digitsStr_0	digitsStr	str	0	n:0
+rangeL_1	rangeL	listnat	[0]	n:1
+digitsStr_1	digitsStr	str	1	n:1
+rangeL_5	rangeL	listnat	[0, 1, 2, 3, 4]	n:5
+digitsStr_5	digitsStr	str	5	n:5
+rangeL_12	rangeL	listnat	[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]	n:12
+digitsStr_12	digitsStr	str	12	n:12
+rangeL_20	rangeL	listnat	[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]	n:20
+digitsStr_20	digitsStr	str	20	n:20
+splitComma_0	splitComma	liststr	[]	s:
+upperStr_0	upperStr	str		s:
+trimStr_0	trimStr	str		s:
+charsOf_0	charsOf	charlist	[]	s:
+splitComma_1	splitComma	liststr	[a]	s:a
+upperStr_1	upperStr	str	A	s:a
+trimStr_1	trimStr	str	a	s:a
+charsOf_1	charsOf	charlist	[a]	s:a
+splitComma_6	splitComma	liststr	[a, b, , c]	s:a,b,,c
+upperStr_6	upperStr	str	A,B,,C	s:a,b,,c
+trimStr_6	trimStr	str	a,b,,c	s:a,b,,c
+charsOf_6	charsOf	charlist	[a, ,, b, ,, ,, c]	s:a,b,,c
+splitComma_1	splitComma	liststr	[x]	s:x
+upperStr_1	upperStr	str	X	s:x
+trimStr_1	trimStr	str	x	s:x
+charsOf_1	charsOf	charlist	[x]	s:x
+splitComma_11	splitComma	liststr	[hello, world]	s:hello,world
+upperStr_11	upperStr	str	HELLO,WORLD	s:hello,world
+trimStr_11	trimStr	str	hello,world	s:hello,world
+charsOf_11	charsOf	charlist	[h, e, l, l, o, ,, w, o, r, l, d]	s:hello,world
+splitComma_13	splitComma	liststr	[one, two, three]	s:one,two,three
+upperStr_13	upperStr	str	ONE,TWO,THREE	s:one,two,three
+trimStr_13	trimStr	str	one,two,three	s:one,two,three
+charsOf_13	charsOf	charlist	[o, n, e, ,, t, w, o, ,, t, h, r, e, e]	s:one,two,three
+joinWords_0	joinWords	str		ls:
+concatAll_0	concatAll	str		ls:
+showStrList_0	showStrList	str	[]	ls:
+joinWords_1	joinWords	str	a	ls:a
+concatAll_1	concatAll	str	a	ls:a
+showStrList_1	showStrList	str	[a]	ls:a
+joinWords_3	joinWords	str	a, b, c	ls:a,b,c
+concatAll_3	concatAll	str	abc	ls:a,b,c
+showStrList_3	showStrList	str	[a, b, c]	ls:a,b,c
+joinWords_2	joinWords	str	, x	ls:,x
+concatAll_2	concatAll	str	x	ls:,x
+showStrList_2	showStrList	str	[, x]	ls:,x
+trimStr_ws	trimStr	str	hi	s: \t hi\r\n
+splitBy_3_2	splitBy	liststr	[, a]	s:aaa	s:aa
+splitBy_5_2	splitBy	liststr	[, c, ]	s:abcab	s:ab
+splitBy_3_1	splitBy	liststr	[xyz]	s:xyz	s:q
+splitBy_0_1	splitBy	liststr	[]	s:	s:,
+splitBy_3_0	splitBy	liststr	[a,b]	s:a,b	s:
+splitBy_4_2	splitBy	liststr	[, , ]	s:aaaa	s:aa
+splitBy_6_3	splitBy	liststr	[, bab]	s:ababab	s:aba
+splitBy_5_1	splitBy	liststr	[x, , , y]	s:x,,,y	s:,
+splitBy_11_1	splitBy	liststr	[héllo w, rld]	s:héllo wörld	s:ö
+splitBy_1_1	splitBy	liststr	[, ]	s:,	s:,

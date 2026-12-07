@@ -101,3 +101,47 @@ def powHuge (e : Nat) : Nat := 2 ^ e
 def powIO (e : Nat) : IO Unit := IO.println (toString (2 ^ e))
 
 def ptRound (n : Nat) : Nat := ptSum (bumpY (mkPt n))
+
+-- 核心 List / String 函式的包裝（差分測試用：參數格式無法表示閉包，所以由 Lean 端建立）
+def mapAdd1L (xs : List Nat) : List Nat := xs.map (· + 1)
+def filterOddL (xs : List Nat) : List Nat := xs.filter (fun x => x % 2 == 1)
+def foldSumL (xs : List Nat) : Nat := xs.foldl (· + ·) 0
+def appendL (xs ys : List Nat) : List Nat := xs ++ ys
+def lengthL (xs : List Nat) : Nat := xs.length
+def rangeL (n : Nat) : List Nat := List.range n
+-- @[noinline] 且函式以參數傳入：編譯器無法內聯或特化，呼叫會保留為對 Init extern 的呼叫
+@[noinline] def zipSumVia (z : List Nat → List Nat → List (Nat × Nat)) (xs ys : List Nat) : List Nat :=
+  (z xs ys).map (fun p => p.1 + p.2)
+def zipSumL (xs ys : List Nat) : List Nat := zipSumVia List.zip xs ys
+def splitComma (s : String) : List String := s.splitOn ","
+def joinWords (xs : List String) : String := ", ".intercalate xs
+def concatAll (xs : List String) : String := String.join xs
+@[noinline] def mapCharsWith (f : Char → Char) (s : String) : String := String.map f s
+def upperStr (s : String) : String := mapCharsWith Char.toUpper s
+@[noinline] def trimVia (f : String → String) (s : String) : String := f s
+def trimStr (s : String) : String := trimVia String.trim s
+def digitsStr (n : Nat) : String := String.mk (Nat.toDigits 10 n)
+def charsOf (s : String) : List Char := s.toList
+def showNatList (xs : List Nat) : String := toString xs
+def showStrList (xs : List String) : String := toString xs
+def splitBy (s sep : String) : List String := s.splitOn sep
+
+-- v0.3：try/catch 能否攔截純函式的執行期錯誤（Nat.pow 指數過大）
+def tryPow (e : Nat) : IO Unit :=
+  try
+    IO.println (toString (2 ^ e))
+  catch err =>
+    IO.println s!"caught: {err}"
+
+def tryThenContinue (e : Nat) : IO Unit := do
+  tryPow e
+  IO.println "after"
+
+-- fallback 測試：try 的 handler 使用了錯誤點與 try 之間定義的變數 s，攔截必須放棄（向上傳播）
+def tryFallback (e : Nat) : IO Unit := do
+  let big := 2 ^ e
+  let s := toString big
+  try
+    IO.println s
+  catch err =>
+    IO.println s!"caught {err} len={s.length}"
