@@ -1,0 +1,95 @@
+sumList_0	sumList	nat	0	l:
+sumListAcc_0	sumListAcc	nat	7	n:7	l:
+addOne_0	addOne	listnat	[]	l:
+sumList_1	sumList	nat	1	l:1
+sumListAcc_1	sumListAcc	nat	8	n:7	l:1
+addOne_1	addOne	listnat	[2]	l:1
+sumList_2	sumList	nat	5	l:1,4
+sumListAcc_2	sumListAcc	nat	12	n:7	l:1,4
+addOne_2	addOne	listnat	[2, 5]	l:1,4
+sumList_3	sumList	nat	12	l:1,4,7
+sumListAcc_3	sumListAcc	nat	19	n:7	l:1,4,7
+addOne_3	addOne	listnat	[2, 5, 8]	l:1,4,7
+sumList_4	sumList	nat	22	l:1,4,7,10
+sumListAcc_4	sumListAcc	nat	29	n:7	l:1,4,7,10
+addOne_4	addOne	listnat	[2, 5, 8, 11]	l:1,4,7,10
+sumList_5	sumList	nat	35	l:1,4,7,10,13
+sumListAcc_5	sumListAcc	nat	42	n:7	l:1,4,7,10,13
+addOne_5	addOne	listnat	[2, 5, 8, 11, 14]	l:1,4,7,10,13
+sumList_6	sumList	nat	51	l:1,4,7,10,13,16
+sumListAcc_6	sumListAcc	nat	58	n:7	l:1,4,7,10,13,16
+addOne_6	addOne	listnat	[2, 5, 8, 11, 14, 17]	l:1,4,7,10,13,16
+sumList_7	sumList	nat	70	l:1,4,7,10,13,16,19
+sumListAcc_7	sumListAcc	nat	77	n:7	l:1,4,7,10,13,16,19
+addOne_7	addOne	listnat	[2, 5, 8, 11, 14, 17, 20]	l:1,4,7,10,13,16,19
+sumList_8	sumList	nat	92	l:1,4,7,10,13,16,19,22
+sumListAcc_8	sumListAcc	nat	99	n:7	l:1,4,7,10,13,16,19,22
+addOne_8	addOne	listnat	[2, 5, 8, 11, 14, 17, 20, 23]	l:1,4,7,10,13,16,19,22
+sumList_9	sumList	nat	117	l:1,4,7,10,13,16,19,22,25
+sumListAcc_9	sumListAcc	nat	124	n:7	l:1,4,7,10,13,16,19,22,25
+addOne_9	addOne	listnat	[2, 5, 8, 11, 14, 17, 20, 23, 26]	l:1,4,7,10,13,16,19,22,25
+sumList_10	sumList	nat	145	l:1,4,7,10,13,16,19,22,25,28
+sumListAcc_10	sumListAcc	nat	152	n:7	l:1,4,7,10,13,16,19,22,25,28
+addOne_10	addOne	listnat	[2, 5, 8, 11, 14, 17, 20, 23, 26, 29]	l:1,4,7,10,13,16,19,22,25,28
+sumList_11	sumList	nat	176	l:1,4,7,10,13,16,19,22,25,28,31
+sumListAcc_11	sumListAcc	nat	183	n:7	l:1,4,7,10,13,16,19,22,25,28,31
+addOne_11	addOne	listnat	[2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32]	l:1,4,7,10,13,16,19,22,25,28,31
+headOr_nil	headOr	nat	100	l:
+headOr_0	headOr	nat	100	l:0,6
+headOr_5	headOr	nat	105	l:5,6
+headOr_99	headOr	nat	199	l:99,6
+useClosure_0	useClosure	nat	1	n:0
+useClosure_1	useClosure	nat	3	n:1
+useClosure_2	useClosure	nat	5	n:2
+useClosure_3	useClosure	nat	7	n:3
+useClosure_4	useClosure	nat	9	n:4
+useClosure_5	useClosure	nat	11	n:5
+useClosure_6	useClosure	nat	13	n:6
+useClosure_7	useClosure	nat	15	n:7
+useClosure_8	useClosure	nat	17	n:8
+useClosure_9	useClosure	nat	19	n:9
+buildArr_0	buildArr	arrnat	#[]	n:0	a:
+buildArr_1	buildArr	arrnat	#[0]	n:1	a:
+buildArr_2	buildArr	arrnat	#[1, 0]	n:2	a:
+buildArr_3	buildArr	arrnat	#[2, 1, 0]	n:3	a:
+buildArr_4	buildArr	arrnat	#[3, 2, 1, 0]	n:4	a:
+buildArr_5	buildArr	arrnat	#[4, 3, 2, 1, 0]	n:5	a:
+buildArr_6	buildArr	arrnat	#[5, 4, 3, 2, 1, 0]	n:6	a:
+buildArr_7	buildArr	arrnat	#[6, 5, 4, 3, 2, 1, 0]	n:7	a:
+ptRound_0	ptRound	nat	8	n:0
+ptRound_1	ptRound	nat	10	n:1
+ptRound_5	ptRound	nat	18	n:5
+ptRound_255	ptRound	nat	518	n:255
+ptRound_256	ptRound	nat	520	n:256
+ptRound_1000	ptRound	nat	2008	n:1000
+wrap8_10	wrap8	uint	4	u:10
+wrap8_250	wrap8	uint	244	u:250
+mixU64_a	mixU64	uint	61	u:12	u:5
+mixU64_big	mixU64	uint	1152921504606846976	u:9223372036854775808	u:2
+greet_world	greet	str	hello, world	s:world
+greet_empty	greet	str	hello, 	s:
+strLen_unicode	strLen	nat	5	s:héllo
+sumTo_0	sumTo	nat	0	n:0
+sumTo_1	sumTo	nat	1	n:1
+sumTo_10	sumTo	nat	55	n:10
+sumTo_100	sumTo	nat	5050	n:100
+subSat_3_10	subSat	nat	0	n:3	n:10
+subSat_10_3	subSat	nat	7	n:10	n:3
+subSat_0_0	subSat	nat	0	n:0	n:0
+subSat_5_5	subSat	nat	0	n:5	n:5
+mulTwo_21	mulTwo	nat	42	n:21
+fmath_3_4	fmath	float	12.267949	f:3.0	f:4.0
+bigAdd_0	bigAdd	nat	18446744073709551616	n:0
+bigAdd_5	bigAdd	nat	18446744073709551621	n:5
+bigAdd_18446744073709551615	bigAdd	nat	36893488147419103231	n:18446744073709551615
+factBig_0	factBig	nat	1	n:0
+factBig_10	factBig	nat	3628800	n:10
+factBig_25	factBig	nat	15511210043330985984000000	n:25
+factBig_30	factBig	nat	265252859812191058636308480000000	n:30
+bigMul_2_64	bigMul	nat	340282366920938463463374607431768211456	n:18446744073709551616	n:18446744073709551616
+bigSub_2_64_1	bigSub	nat	18446744073709551615	n:18446744073709551616	n:1
+bigSub_1_2_64	bigSub	nat	0	n:1	n:18446744073709551616
+bigDiv_2_64_3	bigDiv	nat	6148914691236517205	n:18446744073709551616	n:3
+bigMod_2_64p1_10	bigMod	nat	7	n:18446744073709551617	n:10
+bigShl_1	bigShl	nat	1180591620717411303424	n:1
+bigRepr_2_128	bigRepr	str	340282366920938463463374607431768211456	n:340282366920938463463374607431768211456

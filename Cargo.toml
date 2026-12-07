@@ -1,0 +1,21 @@
+[package]
+name = "ruolean"
+version = "0.1.0"
+edition = "2021"
+description = "讀取（之後執行）Lean 4 的 .olean 檔案"
+
+[dependencies]
+# 與 Rust 1.75 相容的 Cranelift 版本（較新版本需要更高的 rustc）
+cranelift-codegen = "=0.104.0"
+cranelift-frontend = "=0.104.0"
+cranelift-jit = "=0.104.0"
+cranelift-module = "=0.104.0"
+cranelift-native = "=0.104.0"
+# 新版 hashbrown 使用 edition 2024，Rust 1.75 無法解析，鎖定舊版
+hashbrown = "=0.14.5"
+indexmap = "=2.2.6"
+num-bigint = "=0.4.4"
+num-traits = "0.2"
+
+[profile.release]
+debug = false

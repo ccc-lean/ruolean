@@ -1,0 +1,266 @@
+//! `.olean` 的檔頭與物件圖的讀取。
+//!
+//! 檔案格式（Lean 4.22，header version 2）：
+//!
+//! ```text
+//! offset  size  內容
+//! 0x00    5     魔術字串 "olean"
+//! 0x05    1     格式版本（目前為 2）
+//! 0x06    1     旗標
+//! 0x07    33    Lean 版本字串（以 NUL 結尾，例如 "4.22.0"）
+//! 0x28    40    Lean 原始碼的 git hash（十六進位文字）
+//! 0x50    8     基底位址 base
+//! 0x58    8     根物件的位址（絕對位址）
+//! 0x60    ...   物件資料
+//! ```
+//!
+//! 檔案中的所有指標都是「絕對位址」，檔案偏移 = 位址 − base。
+//! 物件的記憶體佈局與 `lean.h` 相同：8 位元組的標頭（rc:i32, cs_sz:u16, other:u8, tag:u8），
+//! 之後是欄位。最低位為 1 的值是「裝箱的純量」（值 = 指標 >> 1）。
+
+use std::fmt;
+use std::path::Path;
+
+/// 檔頭長度；第一個物件從這個偏移開始。
+pub const HEADER_LEN: usize = 0x60;
+const MAGIC: &[u8; 5] = b"olean";
+const SUPPORTED_VERSION: u8 = 2;
+
+/// lean.h 中的物件標籤。
+pub const MAX_CTOR_TAG: u8 = 244;
+pub const TAG_ARRAY: u8 = 246;
+pub const TAG_STRING: u8 = 249;
+pub const TAG_MPZ: u8 = 250;
+
+#[derive(Debug)]
+pub enum OleanError {
+    Io(std::io::Error),
+    BadMagic,
+    UnsupportedVersion(u8),
+    /// 位址不在檔案範圍內（檔案損壞，或基底位址不符）。
+    OutOfRange { addr: u64 },
+    /// 物件的標籤是目前還不支援的種類。
+    UnsupportedObject { addr: u64, tag: u8 },
+    /// 字串或名稱格式錯誤。
+    Malformed(String),
+}
+
+impl fmt::Display for OleanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OleanError::Io(e) => write!(f, "讀取檔案失敗: {e}"),
+            OleanError::BadMagic => write!(f, "不是 .olean 檔案（魔術字串不符）"),
+            OleanError::UnsupportedVersion(v) => write!(f, "不支援的 olean 格式版本 {v}"),
+            OleanError::OutOfRange { addr } => write!(f, "位址 0x{addr:x} 超出檔案範圍"),
+            OleanError::UnsupportedObject { addr, tag } => {
+                write!(f, "位址 0x{addr:x} 的物件標籤 {tag} 尚不支援")
+            }
+            OleanError::Malformed(msg) => write!(f, "格式錯誤: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for OleanError {}
+
+impl From<std::io::Error> for OleanError {
+    fn from(e: std::io::Error) -> Self {
+        OleanError::Io(e)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, OleanError>;
+
+/// 檔頭資訊。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Header {
+    pub version: u8,
+    pub flags: u8,
+    pub lean_version: String,
+    pub githash: String,
+    pub base: u64,
+    pub root: u64,
+}
+
+/// 物件的檢視。欄位以位址（或裝箱純量）保存，需要時再用 [`Olean::obj`] 展開。
+#[derive(Debug)]
+pub enum Obj<'a> {
+    /// 裝箱的純量（例如 `Name.anonymous` 是 `box(0)`）。
+    Scalar(u64),
+    /// 建構子物件：標籤、物件欄位的值、以及尾端的純量資料（例如 `Bool`、`UInt64`）。
+    Ctor {
+        tag: u8,
+        fields: Vec<u64>,
+        scalars: &'a [u8],
+    },
+    /// 字串（UTF-8）。
+    Str(&'a str),
+    /// 物件陣列。
+    Array(Vec<u64>),
+    /// 大整數（mpz）的 limb，小端序（每個 limb 是 64 位元）。
+    Mpz { limbs: Vec<u64> },
+    /// 其他種類（閉包、thunk 等），目前只記錄標籤。
+    Other { tag: u8 },
+}
+
+/// 已讀入記憶體的 `.olean` 檔案。
+pub struct Olean {
+    data: Vec<u8>,
+    pub header: Header,
+}
+
+impl Olean {
+    /// 讀取並解析檔頭。物件圖在需要時才展開（惰性）。
+    pub fn open(path: impl AsRef<Path>) -> Result<Olean> {
+        let data = std::fs::read(path)?;
+        Olean::from_bytes(data)
+    }
+
+    pub fn from_bytes(data: Vec<u8>) -> Result<Olean> {
+        if data.len() < HEADER_LEN || &data[0..5] != MAGIC {
+            return Err(OleanError::BadMagic);
+        }
+        let version = data[5];
+        if version != SUPPORTED_VERSION {
+            return Err(OleanError::UnsupportedVersion(version));
+        }
+        let flags = data[6];
+        let lean_version = c_string(&data[7..0x28]);
+        let githash = c_string(&data[0x28..0x50]);
+        let base = read_u64(&data, 0x50);
+        let root = read_u64(&data, 0x58);
+        let header = Header {
+            version,
+            flags,
+            lean_version,
+            githash,
+            base,
+            root,
+        };
+        Ok(Olean { data, header })
+    }
+
+    /// 檔案大小（位元組）。
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// 根物件（`Lean.ModuleData`）的位址。
+    pub fn root_addr(&self) -> u64 {
+        self.header.root
+    }
+
+    /// 把絕對位址轉成檔案偏移。
+    fn offset_of(&self, addr: u64) -> Result<usize> {
+        let base = self.header.base;
+        if addr < base || addr % 8 != 0 {
+            return Err(OleanError::OutOfRange { addr });
+        }
+        let off = (addr - base) as usize;
+        if off < HEADER_LEN || off + 8 > self.data.len() {
+            return Err(OleanError::OutOfRange { addr });
+        }
+        Ok(off)
+    }
+
+    /// 展開位址（或裝箱純量）對應的物件。
+    pub fn obj(&self, v: u64) -> Result<Obj<'_>> {
+        if v & 1 == 1 {
+            return Ok(Obj::Scalar(v >> 1));
+        }
+        let off = self.offset_of(v)?;
+        let cs_sz = read_u16(&self.data, off + 4) as usize;
+        let other = self.data[off + 6] as usize;
+        let tag = self.data[off + 7];
+        match tag {
+            0..=MAX_CTOR_TAG => {
+                let fields = (0..other)
+                    .map(|i| read_u64(&self.data, off + 8 + 8 * i))
+                    .collect();
+                let scalar_start = off + 8 + 8 * other;
+                let scalar_end = off + cs_sz;
+                let scalars = self
+                    .data
+                    .get(scalar_start..scalar_end)
+                    .ok_or(OleanError::OutOfRange { addr: v })?;
+                Ok(Obj::Ctor {
+                    tag,
+                    fields,
+                    scalars,
+                })
+            }
+            TAG_ARRAY => {
+                let size = read_u64(&self.data, off + 8) as usize;
+                let fields = (0..size)
+                    .map(|i| read_u64(&self.data, off + 24 + 8 * i))
+                    .collect();
+                Ok(Obj::Array(fields))
+            }
+            TAG_STRING => {
+                // 欄位：size（含結尾 NUL 的位元組數）、capacity、length（字元數）、資料
+                let size = read_u64(&self.data, off + 8) as usize;
+                if size == 0 {
+                    return Err(OleanError::Malformed("字串長度為 0".into()));
+                }
+                let start = off + 32;
+                let bytes = self
+                    .data
+                    .get(start..start + size - 1)
+                    .ok_or(OleanError::OutOfRange { addr: v })?;
+                let s = std::str::from_utf8(bytes)
+                    .map_err(|e| OleanError::Malformed(format!("字串不是 UTF-8: {e}")))?;
+                Ok(Obj::Str(s))
+            }
+            TAG_MPZ => {
+                // 佈局：header | alloc:i32 @8 | size:i32 @12 | limb 指標 @16（絕對位址）
+                let size = i32::from_le_bytes(self.data[off + 12..off + 16].try_into().expect("4 bytes"));
+                let n = size.unsigned_abs() as usize;
+                let ptr = read_u64(&self.data, off + 16);
+                let loff = self.offset_of(ptr)?;
+                let limbs = (0..n).map(|i| read_u64(&self.data, loff + 8 * i)).collect();
+                Ok(Obj::Mpz { limbs })
+            }
+            _ => Ok(Obj::Other { tag }),
+        }
+    }
+
+    /// 取得某個建構子物件的第 i 個物件欄位（以位址表示）。
+    pub fn field(&self, v: u64, i: usize) -> Result<u64> {
+        match self.obj(v)? {
+            Obj::Ctor { fields, .. } => fields
+                .get(i)
+                .copied()
+                .ok_or_else(|| OleanError::Malformed(format!("欄位 {i} 不存在"))),
+            _ => Err(OleanError::Malformed("預期建構子物件".into())),
+        }
+    }
+
+    /// 讀取陣列物件的所有元素位址。
+    pub fn array(&self, v: u64) -> Result<Vec<u64>> {
+        match self.obj(v)? {
+            Obj::Array(xs) => Ok(xs),
+            _ => Err(OleanError::Malformed("預期陣列物件".into())),
+        }
+    }
+
+    /// 讀取字串物件。
+    pub fn string(&self, v: u64) -> Result<&str> {
+        match self.obj(v)? {
+            Obj::Str(s) => Ok(s),
+            _ => Err(OleanError::Malformed("預期字串物件".into())),
+        }
+    }
+}
+
+fn read_u64(data: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes(data[off..off + 8].try_into().expect("8 bytes"))
+}
+
+fn read_u16(data: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes(data[off..off + 2].try_into().expect("2 bytes"))
+}
+
+/// 讀取以 NUL 結尾的 C 字串（欄位內可能有後續的填充位元組）。
+fn c_string(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}

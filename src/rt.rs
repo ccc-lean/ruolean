@@ -1,0 +1,445 @@
+//! 執行期的物件模型，佈局與 `lean.h` 相同：
+//!
+//! ```text
+//! 物件標頭（8 位元組）：rc:i32 | cs_sz:u16 | other:u8 | tag:u8
+//! 建構子：欄位 m_objs[i] 在 +8+8i；純量區接在物件欄位之後
+//! 閉包（tag 245）：fun @8, arity:u16 @16, num_fixed:u16 @18, 固定參數 @24+8i
+//! 陣列（tag 246）：size @8, capacity @16, 元素 @24+8i
+//! 字串（tag 249）：size(含 NUL) @8, capacity @16, 字元數 @24, 位元組 @32
+//! 裝箱純量：值 = (n << 1) | 1
+//! ```
+//!
+//! 每個物件前面有 8 位元組的前綴記錄整塊大小，釋放時用得到。
+//! `rc == 0` 表示持久物件（常數、永不釋放），inc/dec 對它無作用。
+
+use std::alloc::{alloc, dealloc, Layout};
+use std::cell::RefCell;
+
+thread_local! {
+    /// 目前待處理的執行期錯誤（同一執行緒內，第一個錯誤優先）。
+    static PENDING: RefCell<Option<String>> = RefCell::new(None);
+}
+
+/// 設定執行期錯誤。之後生成的程式碼會在每次呼叫後檢查旗標並逐層回傳。
+pub fn raise(msg: impl Into<String>) {
+    PENDING.with(|p| {
+        let mut p = p.borrow_mut();
+        if p.is_none() {
+            *p = Some(msg.into());
+        }
+    });
+}
+
+/// 取出並清除待處理的錯誤。
+pub fn take_error() -> Option<String> {
+    PENDING.with(|p| p.borrow_mut().take())
+}
+
+/// 旗標是否已設定（生成的程式碼呼叫）。
+pub extern "C" fn rt_pending() -> u64 {
+    PENDING.with(|p| p.borrow().is_some() as u64)
+}
+
+/// 由生成的程式碼觸發錯誤（例如不可達的分支）。
+pub extern "C" fn rt_fail(ptr: u64, len: u64) {
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
+    raise(String::from_utf8_lossy(bytes).into_owned());
+}
+
+/// 把錯誤轉成 Lean 的 IO 錯誤結果：`EStateM.Result.error (IO.Error.userError msg) world`。
+pub fn io_error_result(msg: &str, world: u64) -> u64 {
+    unsafe {
+        let err = alloc_ctor(18, 1, 0); // IO.Error.userError 的建構子編號為 18
+        wr(err, 8, alloc_string(msg));
+        let r = alloc_ctor(1, 2, 0); // EStateM.Result.error
+        wr(r, 8, err);
+        wr(r, 16, world);
+        r
+    }
+}
+
+/// 若有待處理的錯誤，把它轉成 IO 錯誤結果；否則原樣回傳 `result`。
+pub fn finish_io(result: u64, world: u64) -> u64 {
+    match take_error() {
+        Some(msg) => io_error_result(&msg, world),
+        None => result,
+    }
+}
+
+pub const MAX_CTOR_TAG: u8 = 244;
+pub const TAG_CLOSURE: u8 = 245;
+pub const TAG_ARRAY: u8 = 246;
+pub const TAG_STRING: u8 = 249;
+pub const TAG_MPZ: u8 = 250;
+const PREFIX: usize = 8;
+pub const MAX_SMALL_NAT: u64 = (1u64 << 63) - 1;
+
+pub fn fatal(msg: &str) -> ! {
+    eprintln!("ruolean 執行期錯誤: {msg}");
+    std::process::exit(101)
+}
+
+#[inline]
+pub fn is_scalar(o: u64) -> bool {
+    o & 1 == 1
+}
+#[inline]
+pub fn box_nat(n: u64) -> u64 {
+    (n << 1) | 1
+}
+#[inline]
+pub fn unbox(o: u64) -> u64 {
+    o >> 1
+}
+
+#[inline]
+pub unsafe fn rd(o: u64, off: u64) -> u64 {
+    ((o + off) as *const u64).read()
+}
+#[inline]
+pub unsafe fn wr(o: u64, off: u64, v: u64) {
+    ((o + off) as *mut u64).write(v)
+}
+#[inline]
+pub unsafe fn rc_of(o: u64) -> i32 {
+    (o as *const i32).read()
+}
+#[inline]
+unsafe fn set_rc(o: u64, rc: i32) {
+    (o as *mut i32).write(rc)
+}
+#[inline]
+pub unsafe fn tag_of(o: u64) -> u8 {
+    ((o + 7) as *const u8).read()
+}
+#[inline]
+pub unsafe fn other_of(o: u64) -> u8 {
+    ((o + 6) as *const u8).read()
+}
+#[inline]
+unsafe fn set_hdr(o: u64, rc: i32, cs: u16, other: u8, tag: u8) {
+    (o as *mut i32).write(rc);
+    ((o + 4) as *mut u16).write(cs);
+    ((o + 6) as *mut u8).write(other);
+    ((o + 7) as *mut u8).write(tag);
+}
+
+/// 配置一塊 `size` 位元組的物件（不含前綴），回傳物件位址（標頭已設為 tag）。
+pub unsafe fn alloc_ctor_raw(tag: u8, size: usize) -> u64 {
+    let size = round8(size);
+    let o = alloc_obj(size);
+    set_hdr(o, 1, 0, 0, tag);
+    o
+}
+
+/// 配置一塊 `size` 位元組的物件（不含前綴），回傳物件位址。
+unsafe fn alloc_obj(size: usize) -> u64 {
+    let total = size + PREFIX;
+    let layout = Layout::from_size_align(total, 8).expect("layout");
+    let base = alloc(layout);
+    if base.is_null() {
+        fatal("記憶體不足");
+    }
+    (base as *mut usize).write(total);
+    base as u64 + PREFIX as u64
+}
+
+unsafe fn free_obj(o: u64) {
+    let base = (o - PREFIX as u64) as *mut u8;
+    let total = (base as *const usize).read();
+    dealloc(base, Layout::from_size_align(total, 8).expect("layout"));
+}
+
+fn round8(n: usize) -> usize {
+    (n + 7) & !7
+}
+
+/// 建立建構子物件：`num_objs` 個物件欄位（尚未設值）與 `ssz` 位元組的純量區。
+pub unsafe fn alloc_ctor(tag: u8, num_objs: u32, ssz: u32) -> u64 {
+    let size = round8(8 + 8 * num_objs as usize + ssz as usize);
+    let o = alloc_obj(size);
+    set_hdr(o, 1, size as u16, num_objs as u8, tag);
+    o
+}
+
+pub unsafe fn alloc_closure(fun: u64, arity: u16, nfixed: u16) -> u64 {
+    let size = 24 + 8 * nfixed as usize;
+    let o = alloc_obj(size);
+    set_hdr(o, 1, 0, 0, TAG_CLOSURE);
+    wr(o, 8, fun);
+    ((o + 16) as *mut u16).write(arity);
+    ((o + 18) as *mut u16).write(nfixed);
+    o
+}
+
+pub unsafe fn closure_fixed(o: u64) -> usize {
+    ((o + 18) as *const u16).read() as usize
+}
+
+pub unsafe fn alloc_array(cap: usize) -> u64 {
+    let o = alloc_obj(24 + 8 * cap);
+    set_hdr(o, 1, 0, 0, TAG_ARRAY);
+    wr(o, 8, 0);
+    wr(o, 16, cap as u64);
+    o
+}
+
+pub unsafe fn alloc_string(s: &str) -> u64 {
+    let bytes = s.as_bytes();
+    let payload = round8(32 + bytes.len() + 1);
+    let o = alloc_obj(payload);
+    set_hdr(o, 1, 0, 0, TAG_STRING);
+    wr(o, 8, bytes.len() as u64 + 1);
+    wr(o, 16, bytes.len() as u64 + 1);
+    wr(o, 24, s.chars().count() as u64);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), (o + 32) as *mut u8, bytes.len());
+    ((o + 32 + bytes.len() as u64) as *mut u8).write(0);
+    o
+}
+
+/// 讀取字串物件的內容（呼叫端須保證物件存活）。
+pub unsafe fn string_of<'a>(o: u64) -> &'a str {
+    let size = rd(o, 8) as usize;
+    let bytes = std::slice::from_raw_parts((o + 32) as *const u8, size - 1);
+    std::str::from_utf8_unchecked(bytes)
+}
+
+// ───────────────────── 引用計數 ─────────────────────
+
+/// 把一個物件交給釋放流程：先收集子值，再釋放自身；子值 rc 降到 0 時加入堆疊。
+unsafe fn release(root: u64) {
+    let mut stack = vec![root];
+    let mut kids: Vec<u64> = Vec::new();
+    while let Some(o) = stack.pop() {
+        kids.clear();
+        let tag = tag_of(o);
+        if tag <= MAX_CTOR_TAG {
+            for i in 0..other_of(o) as u64 {
+                kids.push(rd(o, 8 + 8 * i));
+            }
+        } else if tag == TAG_CLOSURE {
+            for i in 0..closure_fixed(o) as u64 {
+                kids.push(rd(o, 24 + 8 * i));
+            }
+        } else if tag == TAG_ARRAY {
+            for i in 0..rd(o, 8) {
+                kids.push(rd(o, 24 + 8 * i));
+            }
+        }
+        free_obj(o);
+        for &c in &kids {
+            if is_scalar(c) {
+                continue;
+            }
+            let rc = rc_of(c);
+            if rc > 1 {
+                set_rc(c, rc - 1);
+            } else if rc == 1 {
+                stack.push(c);
+            }
+        }
+    }
+}
+
+pub extern "C" fn rt_inc(o: u64, n: u64) {
+    if is_scalar(o) {
+        return;
+    }
+    unsafe {
+        let rc = rc_of(o);
+        if rc > 0 {
+            set_rc(o, rc + n as i32);
+        }
+    }
+}
+
+pub extern "C" fn rt_dec(o: u64) {
+    if is_scalar(o) {
+        return;
+    }
+    unsafe {
+        let rc = rc_of(o);
+        if rc > 1 {
+            set_rc(o, rc - 1);
+        } else if rc == 1 {
+            release(o);
+        }
+    }
+}
+
+/// 只釋放物件本身，不處理子值（對應 `lean_free_object`）。
+pub extern "C" fn rt_del(o: u64) {
+    unsafe { free_obj(o) }
+}
+
+/// 把所有可達物件標記為持久（rc = 0）。
+pub extern "C" fn rt_mark_persistent(o: u64) {
+    let mut stack = vec![o];
+    while let Some(x) = stack.pop() {
+        if is_scalar(x) {
+            continue;
+        }
+        unsafe {
+            if rc_of(x) == 0 {
+                continue;
+            }
+            set_rc(x, 0);
+            let tag = tag_of(x);
+            if tag <= MAX_CTOR_TAG {
+                for i in 0..other_of(x) as u64 {
+                    stack.push(rd(x, 8 + 8 * i));
+                }
+            } else if tag == TAG_CLOSURE {
+                for i in 0..closure_fixed(x) as u64 {
+                    stack.push(rd(x, 24 + 8 * i));
+                }
+            } else if tag == TAG_ARRAY {
+                for i in 0..rd(x, 8) {
+                    stack.push(rd(x, 24 + 8 * i));
+                }
+            }
+        }
+    }
+}
+
+// ───────────────────── IR 直接呼叫的輔助函式 ─────────────────────
+
+pub extern "C" fn rt_alloc_ctor(tag: u64, num_objs: u64, ssz: u64) -> u64 {
+    unsafe { alloc_ctor(tag as u8, num_objs as u32, ssz as u32) }
+}
+
+/// `reset n x`：獨占時釋放前 n 個欄位並保留 x 供 reuse；否則減少計數並回傳 box(0)。
+pub extern "C" fn rt_reset(o: u64, n: u64) -> u64 {
+    if is_scalar(o) {
+        return box_nat(0);
+    }
+    unsafe {
+        if rc_of(o) == 1 {
+            for i in 0..n {
+                rt_dec(rd(o, 8 + 8 * i));
+            }
+            o
+        } else {
+            rt_dec(o);
+            box_nat(0)
+        }
+    }
+}
+
+/// `reuse x in ctor`：x 是 box(0) 就配置新物件，否則原地重用（必要時更新標籤）。
+pub extern "C" fn rt_reuse(o: u64, tag: u64, num_objs: u64, ssz: u64, update: u64) -> u64 {
+    if is_scalar(o) {
+        return rt_alloc_ctor(tag, num_objs, ssz);
+    }
+    if update != 0 {
+        unsafe { ((o + 7) as *mut u8).write(tag as u8) }
+    }
+    o
+}
+
+pub extern "C" fn rt_closure(fun: u64, arity: u64, nfixed: u64) -> u64 {
+    unsafe { alloc_closure(fun, arity as u16, nfixed as u16) }
+}
+
+/// `ap f args`：`args` 指向連續的 `n` 個 u64。
+pub extern "C" fn rt_apply(f: u64, n: u64, args: u64) -> u64 {
+    let argv: Vec<u64> = (0..n)
+        .map(|i| unsafe { ((args + 8 * i) as *const u64).read() })
+        .collect();
+    apply_vec(f, &argv)
+}
+
+pub fn apply_vec(f: u64, args: &[u64]) -> u64 {
+    unsafe {
+        let fun = rd(f, 8);
+        let arity = ((f + 16) as *const u16).read() as usize;
+        let nfixed = closure_fixed(f);
+        let mut all: Vec<u64> = (0..nfixed as u64).map(|i| rd(f, 24 + 8 * i)).collect();
+        for &a in &all {
+            rt_inc(a, 1);
+        }
+        rt_dec(f);
+        all.extend_from_slice(args);
+        if all.len() == arity {
+            call_fn(fun, &all)
+        } else if all.len() < arity {
+            let c = alloc_closure(fun, arity as u16, all.len() as u16);
+            for (i, &a) in all.iter().enumerate() {
+                wr(c, 24 + 8 * i as u64, a);
+            }
+            c
+        } else {
+            let r = call_fn(fun, &all[..arity]);
+            apply_vec(r, &all[arity..])
+        }
+    }
+}
+
+/// 以 n 個物件參數呼叫函式指標。閉包的目標函式一律接受並回傳物件。
+unsafe fn call_fn(fun: u64, a: &[u64]) -> u64 {
+    let p = fun as usize;
+    match a.len() {
+        1 => std::mem::transmute::<usize, extern "C" fn(u64) -> u64>(p)(a[0]),
+        2 => std::mem::transmute::<usize, extern "C" fn(u64, u64) -> u64>(p)(a[0], a[1]),
+        3 => std::mem::transmute::<usize, extern "C" fn(u64, u64, u64) -> u64>(p)(a[0], a[1], a[2]),
+        4 => std::mem::transmute::<usize, extern "C" fn(u64, u64, u64, u64) -> u64>(p)(
+            a[0], a[1], a[2], a[3],
+        ),
+        5 => std::mem::transmute::<usize, extern "C" fn(u64, u64, u64, u64, u64) -> u64>(p)(
+            a[0], a[1], a[2], a[3], a[4],
+        ),
+        6 => std::mem::transmute::<usize, extern "C" fn(u64, u64, u64, u64, u64, u64) -> u64>(p)(
+            a[0], a[1], a[2], a[3], a[4], a[5],
+        ),
+        _ => fatal("閉包參數超過 6 個（尚不支援）"),
+    }
+}
+
+pub extern "C" fn rt_mk_string(ptr: u64, len: u64) -> u64 {
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
+    let s = std::str::from_utf8(bytes).expect("字串常數不是 UTF-8");
+    unsafe { alloc_string(s) }
+}
+
+pub extern "C" fn rt_is_shared(o: u64) -> u64 {
+    if is_scalar(o) {
+        return 1;
+    }
+    unsafe { (rc_of(o) != 1) as u64 }
+}
+
+pub extern "C" fn rt_box_u64(v: u64) -> u64 {
+    unsafe {
+        let o = alloc_ctor(0, 0, 8);
+        wr(o, 8, v);
+        o
+    }
+}
+
+pub extern "C" fn rt_unbox_u64(o: u64) -> u64 {
+    unsafe { rd(o, 8) }
+}
+
+pub extern "C" fn rt_box_f64(v: f64) -> u64 {
+    unsafe {
+        let o = alloc_ctor(0, 0, 8);
+        ((o + 8) as *mut f64).write(v);
+        o
+    }
+}
+
+pub extern "C" fn rt_unbox_f64(o: u64) -> f64 {
+    unsafe { ((o + 8) as *const f64).read() }
+}
+
+/// 讀取 IO 錯誤結果中的訊息（`EStateM.Result.error (IO.Error.userError msg) _`）。
+pub fn io_error_message(r: u64) -> String {
+    unsafe {
+        let err = rd(r, 8);
+        if tag_of(err) == 18 && other_of(err) == 1 {
+            string_of(rd(err, 8)).to_string()
+        } else {
+            format!("<IO 錯誤 tag={}>", tag_of(err))
+        }
+    }
+}

@@ -1,0 +1,332 @@
+use ruolean::ir::{decode_decl, DeclKind};
+use ruolean::jit::Jit;
+use ruolean::module::ModuleData;
+use ruolean::olean::Olean;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+fn usage() -> ExitCode {
+    eprintln!("用法:");
+    eprintln!("  ruolean inspect <檔案.olean>");
+    eprintln!("  ruolean ir <檔案.olean> [函式名稱前綴]");
+    eprintln!("  ruolean ir-check <目錄>");
+    eprintln!("  ruolean jit-demo");
+    eprintln!("  ruolean run <olean檔或目錄>... <函式名稱> [自然數參數...]");
+    eprintln!("  ruolean check <olean檔或目錄>... <函式名稱>...");
+    ExitCode::from(2)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    let argv = args.clone();
+    // 遞迴解碼需要較大的棧空間
+    let handle = std::thread::Builder::new()
+        .stack_size(512 * 1024 * 1024)
+        .spawn(move || run(&argv))
+        .expect("spawn");
+    handle.join().unwrap_or(ExitCode::from(1))
+}
+
+fn run(args: &[String]) -> ExitCode {
+    let result = match args {
+        [_, cmd, path] if cmd == "inspect" => inspect(path),
+        [_, cmd, path] if cmd == "ir" => print_ir(path, ""),
+        [_, cmd, path, prefix] if cmd == "ir" => print_ir(path, prefix),
+        [_, cmd, dir] if cmd == "ir-check" => ir_check(Path::new(dir)),
+        [_, cmd] if cmd == "jit-demo" => jit_demo(),
+        [_, cmd, rest @ ..] if cmd == "run" && rest.len() >= 2 => run_entry(rest),
+        [_, cmd, rest @ ..] if cmd == "check" && rest.len() >= 2 => check_roots(rest),
+        [_, cmd, dir] if cmd == "coverage" => coverage(Path::new(dir)),
+        _ => return usage(),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("錯誤: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+type AnyResult = Result<(), Box<dyn std::error::Error>>;
+
+fn inspect(path: &str) -> AnyResult {
+    let olean = Olean::open(path)?;
+    let h = &olean.header;
+    println!("檔案:      {path} ({} 位元組)", olean.len());
+    println!("格式版本:  {}", h.version);
+    println!("Lean 版本: {}", h.lean_version);
+    println!("git hash:  {}", h.githash);
+    let m = ModuleData::parse(&olean)?;
+    println!("\nimports ({}):", m.imports.len());
+    for imp in &m.imports {
+        println!("  {}{}", imp.module, if imp.runtime_only { " (runtime)" } else { "" });
+    }
+    println!("\n常數: {}", m.const_count);
+    println!("\n環境擴充 ({}):", m.entries.len());
+    for e in &m.entries {
+        println!("  {:<48} {:>6} 筆", e.name.to_string(), e.count);
+    }
+    Ok(())
+}
+
+fn print_ir(path: &str, prefix: &str) -> AnyResult {
+    let olean = Olean::open(path)?;
+    let m = ModuleData::parse(&olean)?;
+    let Some(entries) = m.ir_decl_entries() else {
+        println!("此模組沒有 IR 條目");
+        return Ok(());
+    };
+    let mut shown = 0usize;
+    for addr in olean.array(entries)? {
+        let d = decode_decl(&olean, addr)?;
+        if d.name.to_string().starts_with(prefix) {
+            print!("{d}");
+            println!();
+            shown += 1;
+        }
+    }
+    println!("（共顯示 {shown} 個宣告）");
+    Ok(())
+}
+
+/// 解碼目錄下所有 .olean 的 IR，統計成功與失敗的數量。
+fn ir_check(dir: &Path) -> AnyResult {
+    let mut files = Vec::new();
+    collect_oleans(dir, &mut files)?;
+    files.sort();
+    let (mut modules, mut decls, mut externs, mut bodies, mut failed) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    for path in &files {
+        let olean = match Olean::open(path) {
+            Ok(o) => o,
+            Err(e) => {
+                failed += 1;
+                eprintln!("無法開啟 {}: {e}", path.display());
+                continue;
+            }
+        };
+        let m = match ModuleData::parse(&olean) {
+            Ok(m) => m,
+            Err(e) => {
+                failed += 1;
+                eprintln!("無法解析 {}: {e}", path.display());
+                continue;
+            }
+        };
+        modules += 1;
+        let Some(entries) = m.ir_decl_entries() else { continue };
+        for addr in olean.array(entries)? {
+            match decode_decl(&olean, addr) {
+                Ok(d) => {
+                    decls += 1;
+                    match d.kind {
+                        DeclKind::Extern => externs += 1,
+                        DeclKind::Fn(_) => bodies += 1,
+                    }
+                }
+                Err(e) => {
+                    failed += 1;
+                    eprintln!("解碼失敗 {}: {e}", path.display());
+                }
+            }
+        }
+    }
+    println!("模組: {modules}（共 {} 個檔案）", files.len());
+    println!("IR 宣告: {decls}（有本體 {bodies}，extern {externs}）");
+    println!("失敗: {failed}");
+    Ok(())
+}
+
+fn collect_oleans(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            collect_oleans(&path, out)?;
+        } else if path.extension().is_some_and(|e| e == "olean") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn jit_demo() -> AnyResult {
+    let mut jit = Jit::new()?;
+    let add_id = jit.define_add()?;
+    let sum_id = jit.define_sum_to()?;
+    jit.finalize();
+    let add: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(jit.address(add_id)) };
+    let sum_to: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(jit.address(sum_id)) };
+    println!("add(2, 3)     = {}", add(2, 3));
+    println!("sum_to(100)   = {}", sum_to(100));
+    Ok(())
+}
+
+/// 以 JIT 執行一個函式。用法：run <olean檔或目錄>... <函式> [自然數參數...]
+/// 若函式的參數比給定的自然數多一個，最後一個視為 IO 世界狀態（傳入 box(0)）。
+fn run_entry(args: &[String]) -> AnyResult {
+    use ruolean::lower::{compile, Program};
+    use ruolean::name::parse_name;
+    use ruolean::rt;
+    let mut prog = Program::new();
+    let mut i = 0;
+    while i < args.len() && (args[i].ends_with(".olean") || Path::new(&args[i]).is_dir()) {
+        let p = Path::new(&args[i]);
+        if p.is_dir() {
+            prog.add_dir(p)?;
+        } else {
+            prog.add_olean(p)?;
+        }
+        i += 1;
+    }
+    let entry_name = args.get(i).ok_or("缺少函式名稱")?;
+    let entry = parse_name(entry_name);
+    let nat_args: Vec<num_bigint::BigUint> = args[i + 1..]
+        .iter()
+        .map(|a| num_bigint::BigUint::parse_bytes(a.as_bytes(), 10).ok_or_else(|| format!("不是自然數: {a}")))
+        .collect::<Result<_, _>>()?;
+    let decl = prog.get(&entry).ok_or_else(|| format!("找不到 IR 宣告: {entry_name}"))?;
+    let arity = decl.params.len();
+    let mut call_args: Vec<u64> = nat_args.into_iter().map(ruolean::ext::nat_obj).collect();
+    if arity == call_args.len() + 1 {
+        call_args.push(rt::box_nat(0)); // IO 世界狀態
+    }
+    if arity != call_args.len() {
+        return Err(format!("{entry_name} 需要 {arity} 個參數，但給了 {}", call_args.len()).into());
+    }
+    let compiled = compile(&prog, &[entry.clone()])?;
+    let p = compiled.entry(&entry).ok_or("無法取得入口位址")?;
+    let result = unsafe { invoke(p, &call_args) };
+    if arity == nat_args_len_plus_world(&args[i + 1..]) {
+        // IO 入口：執行期錯誤轉成 Lean 的 IO 錯誤結果
+        let r = ruolean::rt::finish_io(result, rt::box_nat(0));
+        if unsafe { rt::tag_of(r) } == 1 {
+            let msg = ruolean::rt::io_error_message(r);
+            return Err(format!("執行失敗: {entry_name}: {msg}").into());
+        }
+        println!("{}", describe(r));
+        return Ok(());
+    }
+    match ruolean::rt::take_error() {
+        Some(msg) => Err(format!("執行失敗: {entry_name}: {msg}").into()),
+        None => {
+            println!("{}", describe(result));
+            Ok(())
+        }
+    }
+}
+
+/// 以 u64 參數呼叫（參數數量由呼叫端保證）。
+unsafe fn invoke(p: *const u8, a: &[u64]) -> u64 {
+    let p = p as usize;
+    match a.len() {
+        0 => std::mem::transmute::<usize, extern "C" fn() -> u64>(p)(),
+        1 => std::mem::transmute::<usize, extern "C" fn(u64) -> u64>(p)(a[0]),
+        2 => std::mem::transmute::<usize, extern "C" fn(u64, u64) -> u64>(p)(a[0], a[1]),
+        3 => std::mem::transmute::<usize, extern "C" fn(u64, u64, u64) -> u64>(p)(a[0], a[1], a[2]),
+        _ => {
+            eprintln!("參數超過 3 個（CLI 尚不支援）");
+            std::process::exit(2)
+        }
+    }
+}
+
+/// 顯示執行結果：裝箱自然數、字串、列表、陣列，或其他物件的標籤。
+fn describe(o: u64) -> String {
+    use ruolean::rt;
+    if rt::is_scalar(o) {
+        return rt::unbox(o).to_string();
+    }
+    unsafe {
+        match rt::tag_of(o) {
+            t if t == rt::TAG_STRING => format!("\"{}\"", rt::string_of(o)),
+            t if t == rt::TAG_MPZ => ruolean::ext::nat_big(o).to_string(),
+            t if t == rt::TAG_ARRAY => format!("<陣列 {} 個元素>", rt::rd(o, 8)),
+            t if t <= rt::MAX_CTOR_TAG => format!("<建構子 tag={t}, {} 個欄位>", rt::other_of(o)),
+            t => format!("<物件 tag={t}>"),
+        }
+    }
+}
+
+/// 只編譯指定的函式，回報是否可以編譯（以及缺少哪些外部函式）。
+fn check_roots(args: &[String]) -> AnyResult {
+    use ruolean::lower::Program;
+    use ruolean::name::parse_name;
+    let mut prog = Program::new();
+    let mut i = 0;
+    while i < args.len() && (args[i].ends_with(".olean") || Path::new(&args[i]).is_dir()) {
+        let p = Path::new(&args[i]);
+        if p.is_dir() {
+            prog.add_dir(p)?;
+        } else {
+            prog.add_olean(p)?;
+        }
+        i += 1;
+    }
+    let roots: Vec<_> = args[i..].iter().map(|n| parse_name(n)).collect();
+    if std::env::var("RUOLEAN_EACH").is_ok() {
+        for r in &roots {
+            eprintln!("EACH {r}");
+            ruolean::lower::compile_lenient(&prog, std::slice::from_ref(r))?;
+        }
+        println!("OK（逐一編譯）");
+        return Ok(());
+    }
+    match ruolean::lower::compile_lenient(&prog, &roots) {
+        Ok(_) => println!("OK: {}", args[i..].join(" ")),
+        Err(e) => println!("失敗: {e}"),
+    }
+    Ok(())
+}
+
+/// 統計目錄中「有本體的函式」各自缺少哪些外部函式，並列出最常見的缺口。
+fn coverage(dir: &Path) -> AnyResult {
+    use ruolean::lower::{unimplemented_externs, Program};
+    use ruolean::name::Name;
+    use std::collections::HashMap;
+    let mut prog = Program::new();
+    prog.add_dir(dir)?;
+    let mut roots: Vec<Name> = Vec::new();
+    let mut by_name: HashMap<String, usize> = HashMap::new();
+    let mut total = 0usize;
+    let mut ok = 0usize;
+    for n in prog.names() {
+        let Some(d) = prog.get(&n) else { continue };
+        if !matches!(d.kind, DeclKind::Fn(_)) {
+            continue;
+        }
+        let s = n.to_string();
+        let core = ["List.", "String.", "Nat.", "Array.", "Char.", "Option.", "Substring", "Int.", "UInt", "Float."];
+        if !core.iter().any(|p| s.starts_with(p)) {
+            continue;
+        }
+        if s.contains("_closed") || s.contains("_boxed") || s.contains("_spec") || s.contains("_at_") || s.contains("_lambda") || s.contains("_rarg") || s.contains("_redArg") {
+            continue;
+        }
+        total += 1;
+        let miss = unimplemented_externs(&prog, std::slice::from_ref(&n));
+        if miss.is_empty() {
+            ok += 1;
+            if std::env::var("RUOLEAN_LIST_OK").is_ok() {
+                println!("OK {n}");
+            }
+        } else {
+            for m in miss {
+                *by_name.entry(m).or_insert(0) += 1;
+            }
+        }
+        roots.push(n);
+    }
+    println!("有本體的（非特化）函式: {total}，外部函式已全部實作: {ok}");
+    let mut v: Vec<_> = by_name.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    println!("最常見的缺口（會阻擋的函式數）:");
+    for (name, cnt) in v.iter().take(40) {
+        println!("  {cnt:>5}  {name}");
+    }
+    Ok(())
+}
+
+/// 參數數量（不含世界狀態）加一，用來判斷入口是否為 IO 動作。
+fn nat_args_len_plus_world(args: &[String]) -> usize {
+    args.len() + 1
+}

@@ -1,0 +1,104 @@
+//! `Lean.ModuleData` 的解碼。
+//!
+//! ```lean
+//! structure ModuleData where
+//!   imports         : Array Import
+//!   constNames      : Array Name
+//!   constants       : Array ConstantInfo
+//!   extraConstNames : Array Name
+//!   entries         : Array (Name × Array EnvExtensionEntry)
+//! ```
+
+use crate::name::{read_name, Name};
+use crate::olean::{Olean, Result};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Import {
+    pub module: Name,
+    pub runtime_only: bool,
+}
+
+/// 環境擴充的一筆資料：擴充名稱與其條目數量（條目本身尚未解碼）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtEntries {
+    pub name: Name,
+    pub count: usize,
+    /// 條目陣列的位址，之後解碼 IR 時會用到。
+    pub entries_addr: u64,
+}
+
+#[derive(Debug)]
+pub struct ModuleData {
+    pub imports: Vec<Import>,
+    pub const_names: Vec<Name>,
+    pub const_count: usize,
+    pub extra_const_names: Vec<Name>,
+    pub entries: Vec<ExtEntries>,
+}
+
+impl ModuleData {
+    pub fn parse(olean: &Olean) -> Result<ModuleData> {
+        let root = olean.root_addr();
+
+        let imports = olean
+            .array(olean.field(root, 0)?)?
+            .into_iter()
+            .map(|imp| -> Result<Import> {
+                let module = read_name(olean, olean.field(imp, 0)?)?;
+                // Import 的純量欄位 runtimeOnly：Bool 存在尾端第一個位元組
+                let runtime_only = match olean.obj(imp)? {
+                    crate::olean::Obj::Ctor { scalars, .. } => scalars.first().copied() == Some(1),
+                    _ => false,
+                };
+                Ok(Import { module, runtime_only })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let const_names = olean
+            .array(olean.field(root, 1)?)?
+            .into_iter()
+            .map(|n| read_name(olean, n))
+            .collect::<Result<Vec<_>>>()?;
+
+        let const_count = olean.array(olean.field(root, 2)?)?.len();
+
+        let extra_const_names = olean
+            .array(olean.field(root, 3)?)?
+            .into_iter()
+            .map(|n| read_name(olean, n))
+            .collect::<Result<Vec<_>>>()?;
+
+        let entries = olean
+            .array(olean.field(root, 4)?)?
+            .into_iter()
+            .map(|pair| -> Result<ExtEntries> {
+                let name = read_name(olean, olean.field(pair, 0)?)?;
+                let entries_addr = olean.field(pair, 1)?;
+                let count = olean.array(entries_addr)?.len();
+                Ok(ExtEntries {
+                    name,
+                    count,
+                    entries_addr,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok(ModuleData {
+            imports,
+            const_names,
+            const_count,
+            extra_const_names,
+            entries,
+        })
+    }
+
+    /// 依名稱找出環境擴充的條目。
+    pub fn extension(&self, name: &str) -> Option<&ExtEntries> {
+        self.entries.iter().find(|e| e.name.to_string() == name)
+    }
+
+    /// 取得 Lean IR 的宣告條目位址（`Lean.IR.declMapExt`）。
+    pub fn ir_decl_entries(&self) -> Option<u64> {
+        self.extension("Lean.IR.declMapExt").map(|e| e.entries_addr)
+    }
+}

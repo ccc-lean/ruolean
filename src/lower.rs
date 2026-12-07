@@ -1,0 +1,1070 @@
+//! IR → Cranelift 降階，以及 JIT 編譯。
+//!
+//! 每個 IR 宣告對應一個 Cranelift 函式：
+//! - 變數用 Cranelift 的 `Variable`（SSA 由前端建構）。
+//! - `jdecl` 的 join point 是帶區塊參數的基本區塊；`jmp` 是跳轉。
+//! - `case` 讀取標籤（裝箱純量直接取值，物件讀取標頭的 tag）後做條件分支。
+//! - 指向自身的尾呼叫（`let r := f xs; ret r`）改成跳回函式開頭，不增加棧深度。
+//! - 無參數的宣告是常數：第一次存取時計算並快取（之後標記為持久物件）。
+//! - 外部函式以 `ext:<名稱>` 符號連結到 `ext.rs` 的 Rust 實作；執行期輔助函式以 `rt:<名稱>` 連結。
+
+use crate::ext;
+use num_traits::ToPrimitive;
+use crate::ir::{decode_decl, Alt, Arg, Decl, DeclKind, Expr, FnBody, IrType, LitVal, Param, VarId};
+use crate::module::ModuleData;
+use crate::name::Name;
+use crate::olean::Olean;
+use crate::rt;
+use cranelift_codegen::ir::{
+    condcodes::IntCC, types, AbiParam, Block, FuncRef, InstBuilder, MemFlags, Signature,
+    StackSlotData, StackSlotKind, Type, Value,
+};
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_codegen::Context;
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::{FuncId, Linkage, Module};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
+
+// ───────────────────── 程式表 ─────────────────────
+
+/// 從 olean 載入的所有 IR 宣告。
+#[derive(Default)]
+pub struct Program {
+    decls: HashMap<Name, Decl>,
+}
+
+impl Program {
+    pub fn new() -> Program {
+        Program::default()
+    }
+
+    /// 載入一個 olean 檔的 IR 宣告，回傳宣告數。
+    pub fn add_olean(&mut self, path: &Path) -> Result<usize, String> {
+        let olean = Olean::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let m = ModuleData::parse(&olean).map_err(|e| format!("{}: {e}", path.display()))?;
+        let Some(entries) = m.ir_decl_entries() else {
+            return Ok(0);
+        };
+        let addrs = olean.array(entries).map_err(|e| format!("{}: {e}", path.display()))?;
+        for &a in &addrs {
+            let d = decode_decl(&olean, a).map_err(|e| format!("{}: {e}", path.display()))?;
+            self.decls.insert(d.name.clone(), d);
+        }
+        Ok(addrs.len())
+    }
+
+    /// 遞迴載入目錄下所有 olean。
+    pub fn add_dir(&mut self, dir: &Path) -> Result<usize, String> {
+        let mut files = Vec::new();
+        collect_oleans(dir, &mut files).map_err(|e| format!("{}: {e}", dir.display()))?;
+        files.sort();
+        let mut total = 0;
+        for f in &files {
+            total += self.add_olean(f)?;
+        }
+        Ok(total)
+    }
+
+    pub fn get(&self, n: &Name) -> Option<&Decl> {
+        self.decls.get(n)
+    }
+
+    pub fn len(&self) -> usize {
+        self.decls.len()
+    }
+
+    pub fn names(&self) -> Vec<Name> {
+        self.decls.keys().cloned().collect()
+    }
+}
+
+fn collect_oleans(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
+    for e in std::fs::read_dir(dir)? {
+        let p = e?.path();
+        if p.is_dir() {
+            collect_oleans(&p, out)?;
+        } else if p.extension().is_some_and(|x| x == "olean") {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
+// ───────────────────── 型別對應 ─────────────────────
+
+fn cl(t: &IrType) -> Result<Type, String> {
+    Ok(match t {
+        IrType::Float => types::F64,
+        IrType::Float32 => types::F32,
+        IrType::UInt8 => types::I8,
+        IrType::UInt16 => types::I16,
+        IrType::UInt32 => types::I32,
+        IrType::UInt64 | IrType::USize => types::I64,
+        IrType::Irrelevant | IrType::Object | IrType::TObject => types::I64,
+        IrType::Struct { .. } | IrType::Union { .. } => {
+            return Err("結構與聯合型別尚不支援".into())
+        }
+    })
+}
+
+fn is_obj(t: &IrType) -> bool {
+    matches!(t, IrType::Irrelevant | IrType::Object | IrType::TObject)
+}
+
+/// 指定型別的零值。浮點數不能用整數常數產生（驗證器會拒絕），必須用 fconst。
+fn zero_of(fb: &mut FunctionBuilder, t: Type) -> Value {
+    match t {
+        types::F64 => fb.ins().f64const(0.0),
+        types::F32 => fb.ins().f32const(0.0),
+        _ => fb.ins().iconst(t, 0),
+    }
+}
+
+fn var(x: VarId) -> Variable {
+    Variable::from_u32(x as u32)
+}
+
+fn signature(module: &JITModule, params: &[Param], result: &IrType) -> Result<Signature, String> {
+    let mut sig = module.make_signature();
+    for p in params {
+        sig.params.push(AbiParam::new(cl(&p.ty)?));
+    }
+    sig.returns.push(AbiParam::new(cl(result)?));
+    Ok(sig)
+}
+
+// ───────────────────── 執行期輔助函式的登錄 ─────────────────────
+
+struct RtHelper {
+    name: &'static str,
+    ptr: usize,
+    params: Vec<Type>,
+    ret: Option<Type>,
+}
+
+fn rt_helpers() -> Vec<RtHelper> {
+    let i = types::I64;
+    let h = |name, ptr: usize, params: Vec<Type>, ret| RtHelper { name, ptr, params, ret };
+    vec![
+        h("alloc_ctor", rt::rt_alloc_ctor as *const () as usize, vec![i, i, i], Some(i)),
+        h("inc", rt::rt_inc as *const () as usize, vec![i, i], None),
+        h("dec", rt::rt_dec as *const () as usize, vec![i], None),
+        h("del", rt::rt_del as *const () as usize, vec![i], None),
+        h("reset", rt::rt_reset as *const () as usize, vec![i, i], Some(i)),
+        h("reuse", rt::rt_reuse as *const () as usize, vec![i, i, i, i, i], Some(i)),
+        h("closure", rt::rt_closure as *const () as usize, vec![i, i, i], Some(i)),
+        h("apply", rt::rt_apply as *const () as usize, vec![i, i, i], Some(i)),
+        h("mk_string", rt::rt_mk_string as *const () as usize, vec![i, i], Some(i)),
+        h("is_shared", rt::rt_is_shared as *const () as usize, vec![i], Some(i)),
+        h("box_u64", rt::rt_box_u64 as *const () as usize, vec![i], Some(i)),
+        h("unbox_u64", rt::rt_unbox_u64 as *const () as usize, vec![i], Some(i)),
+        h("box_f64", rt::rt_box_f64 as *const () as usize, vec![types::F64], Some(i)),
+        h("unbox_f64", rt::rt_unbox_f64 as *const () as usize, vec![i], Some(types::F64)),
+        h("mark_persistent", rt::rt_mark_persistent as *const () as usize, vec![i], None),
+        h("mk_big", crate::ext::rt_mk_big as *const () as usize, vec![i, i], Some(i)),
+        h("pending", rt::rt_pending as *const () as usize, vec![], Some(i)),
+        h("fail", rt::rt_fail as *const () as usize, vec![i, i], None),
+    ]
+}
+
+// ───────────────────── 編譯 ─────────────────────
+
+/// 已編譯並 finalize 的程式。
+pub struct Compiled {
+    module: JITModule,
+    fns: HashMap<Name, FuncId>,
+    /// 外部函式的實作位址（它們不是 JIT 編譯的，只是 import）。
+    externs: HashMap<Name, usize>,
+}
+
+impl Compiled {
+    /// 取得宣告的可呼叫位址。常數回傳其取值函式（無參數）；外部函式回傳 Rust 實作。
+    pub fn entry(&self, name: &Name) -> Option<*const u8> {
+        if let Some(p) = self.externs.get(name) {
+            return Some(*p as *const u8);
+        }
+        self.fns.get(name).map(|id| self.module.get_finalized_function(*id))
+    }
+}
+
+/// 收集一段 IR 中呼叫到的宣告名稱（fap 與 pap）。
+fn callees(body: &FnBody, out: &mut Vec<Name>) {
+    let mut cur = body;
+    loop {
+        match cur {
+            FnBody::VDecl { e, b, .. } => {
+                if let Expr::Fap(c, _) | Expr::Pap(c, _) = e {
+                    out.push(c.clone());
+                }
+                cur = b;
+            }
+            FnBody::JDecl { v, b, .. } => {
+                callees(v, out);
+                cur = b;
+            }
+            FnBody::Set { b, .. }
+            | FnBody::SetTag { b, .. }
+            | FnBody::USet { b, .. }
+            | FnBody::SSet { b, .. }
+            | FnBody::Inc { b, .. }
+            | FnBody::Dec { b, .. }
+            | FnBody::Del { b, .. }
+            | FnBody::MData { b } => cur = b,
+            FnBody::Case { alts, .. } => {
+                for a in alts {
+                    match a {
+                        Alt::Ctor(_, b) | Alt::Default(b) => callees(b, out),
+                    }
+                }
+                return;
+            }
+            _ => return,
+        }
+    }
+}
+
+/// 收集一段 IR 中出現的所有變數與其型別。
+fn collect_vars(body: &FnBody, tys: &mut HashMap<VarId, Type>) -> Result<(), String> {
+    let mut cur = body;
+    loop {
+        match cur {
+            FnBody::VDecl { x, ty, b, .. } => {
+                tys.insert(*x, cl(ty)?);
+                cur = b;
+            }
+            FnBody::JDecl { params, v, b, .. } => {
+                for p in params {
+                    tys.insert(p.x, cl(&p.ty)?);
+                }
+                collect_vars(v, tys)?;
+                cur = b;
+            }
+            FnBody::Set { b, .. }
+            | FnBody::SetTag { b, .. }
+            | FnBody::USet { b, .. }
+            | FnBody::SSet { b, .. }
+            | FnBody::Inc { b, .. }
+            | FnBody::Dec { b, .. }
+            | FnBody::Del { b, .. }
+            | FnBody::MData { b } => cur = b,
+            FnBody::Case { alts, .. } => {
+                for a in alts {
+                    match a {
+                        Alt::Ctor(_, b) | Alt::Default(b) => collect_vars(b, tys)?,
+                    }
+                }
+                return Ok(());
+            }
+            _ => return Ok(()),
+        }
+    }
+}
+
+/// 跨函式共用的資訊。
+struct Shared<'a> {
+    prog: &'a Program,
+    fns: &'a HashMap<Name, FuncId>,
+    rts: &'a HashMap<&'static str, FuncId>,
+}
+
+struct Lower<'a, 'b> {
+    fb: FunctionBuilder<'b>,
+    module: &'a mut JITModule,
+    sh: &'a Shared<'a>,
+    self_name: Name,
+    is_const: bool,
+    ret: IrType,
+    params: Vec<Param>,
+    header: Block,
+    refs: HashMap<FuncId, FuncRef>,
+    jps: HashMap<u64, (Block, Vec<Type>)>,
+}
+
+impl<'a, 'b> Lower<'a, 'b> {
+    fn fref(&mut self, id: FuncId) -> FuncRef {
+        if let Some(r) = self.refs.get(&id) {
+            return *r;
+        }
+        let r = self.module.declare_func_in_func(id, self.fb.func);
+        self.refs.insert(id, r);
+        r
+    }
+
+    fn call_id(&mut self, id: FuncId, args: &[Value]) -> Option<Value> {
+        let r = self.fref(id);
+        let inst = self.fb.ins().call(r, args);
+        self.fb.inst_results(inst).first().copied()
+    }
+
+    /// 呼叫執行期輔助函式；沒有回傳值時回傳 None。
+    fn rt(&mut self, name: &str, args: &[Value]) -> Option<Value> {
+        let id = self.sh.rts[name];
+        self.call_id(id, args)
+    }
+
+    fn rt_val(&mut self, name: &str, args: &[Value]) -> Value {
+        match self.rt(name, args) {
+            Some(v) => v,
+            None => self.fb.ins().iconst(types::I64, 0),
+        }
+    }
+
+    /// 回傳型別的預設值（錯誤路徑用；呼叫端在檢查旗標後不會檢視它）。
+    fn default_ret(&mut self) -> Value {
+        if is_obj(&self.ret) {
+            return self.fb.ins().iconst(types::I64, 1); // box(0)
+        }
+        let ty = cl(&self.ret).unwrap_or(types::I64);
+        zero_of(&mut self.fb, ty)
+    }
+
+    /// 呼叫後檢查錯誤旗標：有錯誤就立即回傳預設值，否則繼續。
+    fn check_pending(&mut self) {
+        let p = self.rt_val("pending", &[]);
+        let errb = self.fb.create_block();
+        let cont = self.fb.create_block();
+        self.fb.ins().brif(p, errb, &[], cont, &[]);
+        self.fb.switch_to_block(errb);
+        let d = self.default_ret();
+        self.fb.ins().return_(&[d]);
+        self.fb.switch_to_block(cont);
+    }
+
+    /// 執行期發現的錯誤（例如不可達的分支）：設定旗標並回傳。
+    fn raise_and_return(&mut self, msg: &str) {
+        let bytes: &'static [u8] = Box::leak(msg.as_bytes().to_vec().into_boxed_slice());
+        let ptr = self.fb.ins().iconst(types::I64, bytes.as_ptr() as i64);
+        let len = self.fb.ins().iconst(types::I64, bytes.len() as i64);
+        self.rt("fail", &[ptr, len]);
+        let d = self.default_ret();
+        self.fb.ins().return_(&[d]);
+    }
+
+    /// 內嵌的 inc：純量跳過；持久物件（rc = 0）不變；否則直接加到計數上。
+    fn emit_inc(&mut self, v: Value, n: u64) {
+        let cont = self.fb.create_block();
+        let chk = self.fb.create_block();
+        let upd = self.fb.create_block();
+        let low = self.fb.ins().band_imm(v, 1);
+        self.fb.ins().brif(low, cont, &[], chk, &[]);
+        self.fb.switch_to_block(chk);
+        let rc = self.load_at(types::I32, v, 0);
+        let pos = self.fb.ins().icmp_imm(IntCC::SignedGreaterThan, rc, 0);
+        self.fb.ins().brif(pos, upd, &[], cont, &[]);
+        self.fb.switch_to_block(upd);
+        let nrc = self.fb.ins().iadd_imm(rc, n as i64);
+        self.store_at(nrc, v, 0);
+        self.fb.ins().jump(cont, &[]);
+        self.fb.switch_to_block(cont);
+    }
+
+    /// 內嵌的 dec：rc > 1 時減一；rc == 1 時交給執行期釋放；純量與持久物件不動。
+    fn emit_dec(&mut self, v: Value) {
+        let cont = self.fb.create_block();
+        let chk = self.fb.create_block();
+        let c2 = self.fb.create_block();
+        let dec1 = self.fb.create_block();
+        let slow = self.fb.create_block();
+        let low = self.fb.ins().band_imm(v, 1);
+        self.fb.ins().brif(low, cont, &[], chk, &[]);
+        self.fb.switch_to_block(chk);
+        let rc = self.load_at(types::I32, v, 0);
+        let gt1 = self.fb.ins().icmp_imm(IntCC::SignedGreaterThan, rc, 1);
+        self.fb.ins().brif(gt1, dec1, &[], c2, &[]);
+        self.fb.switch_to_block(dec1);
+        let nrc = self.fb.ins().iadd_imm(rc, -1);
+        self.store_at(nrc, v, 0);
+        self.fb.ins().jump(cont, &[]);
+        self.fb.switch_to_block(c2);
+        let eq1 = self.fb.ins().icmp_imm(IntCC::Equal, rc, 1);
+        self.fb.ins().brif(eq1, slow, &[], cont, &[]);
+        self.fb.switch_to_block(slow);
+        self.rt("dec", &[v]);
+        self.fb.ins().jump(cont, &[]);
+        self.fb.switch_to_block(cont);
+    }
+
+    fn use_var(&mut self, x: VarId) -> Value {
+        self.fb.use_var(var(x))
+    }
+
+    fn arg(&mut self, a: &Arg) -> Value {
+        match a {
+            Arg::Var(x) => self.use_var(*x),
+            Arg::Irrelevant => self.fb.ins().iconst(types::I64, 1),
+        }
+    }
+
+    fn arg_vals(&mut self, args: &[Arg]) -> Vec<Value> {
+        args.iter().map(|a| self.arg(a)).collect()
+    }
+
+    fn store_at(&mut self, v: Value, base: Value, off: u64) {
+        self.fb.ins().store(MemFlags::trusted(), v, base, off as i32);
+    }
+
+    fn load_at(&mut self, ty: Type, base: Value, off: u64) -> Value {
+        self.fb.ins().load(ty, MemFlags::trusted(), base, off as i32)
+    }
+
+    fn run(&mut self, body: &FnBody) -> Result<(), String> {
+        let mut tys: HashMap<VarId, Type> = HashMap::new();
+        for p in &self.params {
+            tys.insert(p.x, cl(&p.ty)?);
+        }
+        collect_vars(body, &mut tys)?;
+        for (x, t) in &tys {
+            self.fb.declare_var(var(*x), *t);
+        }
+
+        let entry = self.fb.create_block();
+        self.fb.append_block_params_for_function_params(entry);
+        self.fb.switch_to_block(entry);
+        let arg_vals: Vec<Value> = self.fb.block_params(entry).to_vec();
+
+        self.header = self.fb.create_block();
+        let ptys: Vec<Type> = self.params.iter().map(|p| cl(&p.ty)).collect::<Result<_, _>>()?;
+        for t in &ptys {
+            self.fb.append_block_param(self.header, *t);
+        }
+        self.fb.ins().jump(self.header, &arg_vals);
+        self.fb.switch_to_block(self.header);
+        let hv: Vec<Value> = self.fb.block_params(self.header).to_vec();
+        for (i, v) in hv.into_iter().enumerate() {
+            let x = self.params[i].x;
+            self.fb.def_var(var(x), v);
+        }
+
+        self.lower_body(body)?;
+        self.fb.seal_all_blocks();
+        Ok(())
+    }
+
+    fn lower_body(&mut self, body: &FnBody) -> Result<(), String> {
+        match body {
+            FnBody::VDecl { x, ty, e, b } => {
+                // 自我尾呼叫：改成跳回函式開頭
+                if let (Expr::Fap(c, args), FnBody::Ret(Arg::Var(r))) = (e, b.as_ref()) {
+                    if r == x && *c == self.self_name && !self.is_const && args.len() == self.params.len() {
+                        let vals = self.arg_vals(args);
+                        let h = self.header;
+                        self.fb.ins().jump(h, &vals);
+                        return Ok(());
+                    }
+                }
+                let v = self.lower_expr(e, ty)?;
+                self.fb.def_var(var(*x), v);
+                self.lower_body(b)
+            }
+            FnBody::JDecl { j, params, v, b } => {
+                let tys: Vec<Type> = params.iter().map(|p| cl(&p.ty)).collect::<Result<_, _>>()?;
+                let jb = self.fb.create_block();
+                for t in &tys {
+                    self.fb.append_block_param(jb, *t);
+                }
+                self.jps.insert(*j, (jb, tys));
+                self.lower_body(b)?;
+                self.fb.switch_to_block(jb);
+                let pv: Vec<Value> = self.fb.block_params(jb).to_vec();
+                for (p, val) in params.iter().zip(pv) {
+                    self.fb.def_var(var(p.x), val);
+                }
+                self.lower_body(v)
+            }
+            FnBody::Set { x, i, y, b } => {
+                let p = self.use_var(*x);
+                let w = self.arg(y);
+                self.store_at(w, p, 8 + 8 * i);
+                self.lower_body(b)
+            }
+            FnBody::SetTag { x, cidx, b } => {
+                let p = self.use_var(*x);
+                let c = self.fb.ins().iconst(types::I8, *cidx as i64);
+                self.store_at(c, p, 7);
+                self.lower_body(b)
+            }
+            FnBody::USet { x, i, y, b } => {
+                let p = self.use_var(*x);
+                let w = self.use_var(*y);
+                self.store_at(w, p, 8 + 8 * i);
+                self.lower_body(b)
+            }
+            FnBody::SSet { x, i, offset, y, b, .. } => {
+                let p = self.use_var(*x);
+                let w = self.use_var(*y);
+                self.store_at(w, p, 8 + 8 * i + offset);
+                self.lower_body(b)
+            }
+            FnBody::Inc { x, n, b, .. } => {
+                let v = self.use_var(*x);
+                self.emit_inc(v, *n);
+                self.lower_body(b)
+            }
+            FnBody::Dec { x, b, .. } => {
+                let v = self.use_var(*x);
+                self.emit_dec(v);
+                self.lower_body(b)
+            }
+            FnBody::Del { x, b } => {
+                let v = self.use_var(*x);
+                self.rt("del", &[v]);
+                self.lower_body(b)
+            }
+            FnBody::MData { b } => self.lower_body(b),
+            FnBody::Case { x, xty, alts, .. } => self.lower_case(*x, xty, alts),
+            FnBody::Ret(a) => {
+                let v = self.arg(a);
+                self.fb.ins().return_(&[v]);
+                Ok(())
+            }
+            FnBody::Jmp(j, ys) => {
+                let (jb, _) = self
+                    .jps
+                    .get(j)
+                    .cloned()
+                    .ok_or_else(|| format!("未宣告的 join point block_{j}"))?;
+                let vals = self.arg_vals(ys);
+                self.fb.ins().jump(jb, &vals);
+                Ok(())
+            }
+            FnBody::Unreachable => {
+                self.raise_and_return("執行到不可達的程式碼（unreachable）");
+                Ok(())
+            }
+        }
+    }
+
+    fn lower_case(&mut self, x: VarId, xty: &IrType, alts: &[Alt]) -> Result<(), String> {
+        let xv = self.use_var(x);
+        let tag: Value = if is_obj(xty) {
+            // 裝箱純量：標籤即值；否則讀取標頭的 tag 欄位
+            let join = self.fb.create_block();
+            self.fb.append_block_param(join, types::I64);
+            let sc = self.fb.create_block();
+            let ob = self.fb.create_block();
+            let low = self.fb.ins().band_imm(xv, 1);
+            self.fb.ins().brif(low, sc, &[], ob, &[]);
+            self.fb.switch_to_block(sc);
+            let t1 = self.fb.ins().ushr_imm(xv, 1);
+            self.fb.ins().jump(join, &[t1]);
+            self.fb.switch_to_block(ob);
+            let t8 = self.load_at(types::I8, xv, 7);
+            let t2 = self.fb.ins().uextend(types::I64, t8);
+            self.fb.ins().jump(join, &[t2]);
+            self.fb.switch_to_block(join);
+            self.fb.block_params(join)[0]
+        } else {
+            let t = cl(xty)?;
+            if t == types::I64 {
+                xv
+            } else {
+                self.fb.ins().uextend(types::I64, xv)
+            }
+        };
+
+        let mut default: Option<&FnBody> = None;
+        for alt in alts {
+            match alt {
+                Alt::Ctor(info, body) => {
+                    let yes = self.fb.create_block();
+                    let no = self.fb.create_block();
+                    let c = self.fb.ins().icmp_imm(IntCC::Equal, tag, info.cidx as i64);
+                    self.fb.ins().brif(c, yes, &[], no, &[]);
+                    self.fb.switch_to_block(yes);
+                    self.lower_body(body)?;
+                    self.fb.switch_to_block(no);
+                }
+                Alt::Default(body) => default = Some(body),
+            }
+        }
+        match default {
+            Some(body) => self.lower_body(body),
+            None => {
+                self.raise_and_return("case 沒有符合的分支");
+                Ok(())
+            }
+        }
+    }
+
+    fn lower_expr(&mut self, e: &Expr, ty: &IrType) -> Result<Value, String> {
+        let i = types::I64;
+        Ok(match e {
+            Expr::Ctor(info, args) => {
+                if info.size == 0 && info.usize == 0 && info.ssize == 0 {
+                    // 沒有欄位的建構子是裝箱純量
+                    self.fb.ins().iconst(i, rt::box_nat(info.cidx) as i64)
+                } else {
+                    let tag = self.fb.ins().iconst(i, info.cidx as i64);
+                    let nobj = self.fb.ins().iconst(i, info.size as i64);
+                    let ssz = self.fb.ins().iconst(i, (info.usize * 8 + info.ssize) as i64);
+                    let p = self.rt_val("alloc_ctor", &[tag, nobj, ssz]);
+                    for (k, a) in args.iter().enumerate() {
+                        let v = self.arg(a);
+                        self.store_at(v, p, 8 + 8 * k as u64);
+                    }
+                    p
+                }
+            }
+            Expr::Reset(n, x) => {
+                let v = self.use_var(*x);
+                let k = self.fb.ins().iconst(i, *n as i64);
+                self.rt_val("reset", &[v, k])
+            }
+            Expr::Reuse { x, info, update_header, args } => {
+                let v = self.use_var(*x);
+                let tag = self.fb.ins().iconst(i, info.cidx as i64);
+                let nobj = self.fb.ins().iconst(i, info.size as i64);
+                let ssz = self.fb.ins().iconst(i, (info.usize * 8 + info.ssize) as i64);
+                let upd = self.fb.ins().iconst(i, *update_header as i64);
+                let p = self.rt_val("reuse", &[v, tag, nobj, ssz, upd]);
+                for (k, a) in args.iter().enumerate() {
+                    let w = self.arg(a);
+                    self.store_at(w, p, 8 + 8 * k as u64);
+                }
+                p
+            }
+            Expr::Proj(k, x) | Expr::UProj(k, x) => {
+                let p = self.use_var(*x);
+                self.load_at(i, p, 8 + 8 * k)
+            }
+            Expr::SProj(n, off, x) => {
+                let p = self.use_var(*x);
+                let t = cl(ty)?;
+                self.load_at(t, p, 8 + 8 * n + off)
+            }
+            Expr::Fap(c, args) => {
+                let vals = self.arg_vals(args);
+                let id = *self
+                    .sh
+                    .fns
+                    .get(c)
+                    .ok_or_else(|| format!("未編譯的宣告: {c}"))?;
+                // 常數（無參數）呼叫的是取值函式，參數為空，正好符合
+                let r = self.call_id(id, &vals).ok_or_else(|| format!("{c}: 沒有回傳值"))?;
+                self.check_pending();
+                r
+            }
+            Expr::Pap(c, args) => {
+                let id = *self
+                    .sh
+                    .fns
+                    .get(c)
+                    .ok_or_else(|| format!("未編譯的宣告: {c}"))?;
+                let arity = self
+                    .sh
+                    .prog
+                    .get(c)
+                    .map(|d| d.params.len())
+                    .ok_or_else(|| format!("找不到宣告: {c}"))?;
+                let r = self.fref(id);
+                let addr = self.fb.ins().func_addr(i, r);
+                let ar = self.fb.ins().iconst(i, arity as i64);
+                let nf = self.fb.ins().iconst(i, args.len() as i64);
+                let clo = self.rt_val("closure", &[addr, ar, nf]);
+                for (k, a) in args.iter().enumerate() {
+                    let v = self.arg(a);
+                    self.store_at(v, clo, 24 + 8 * k as u64);
+                }
+                clo
+            }
+            Expr::Ap(x, args) => {
+                let f = self.use_var(*x);
+                let vals = self.arg_vals(args);
+                let n = vals.len().max(1) as u32;
+                let slot = self
+                    .fb
+                    .create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8 * n));
+                let base = self.fb.ins().stack_addr(i, slot, 0);
+                for (k, v) in vals.iter().enumerate() {
+                    self.store_at(*v, base, 8 * k as u64);
+                }
+                let cnt = self.fb.ins().iconst(i, vals.len() as i64);
+                let r = self.rt_val("apply", &[f, cnt, base]);
+                self.check_pending();
+                r
+            }
+            Expr::Box(src, x) => {
+                let v = self.use_var(*x);
+                match src {
+                    IrType::UInt8 | IrType::UInt16 | IrType::UInt32 => {
+                        let e64 = self.fb.ins().uextend(i, v);
+                        let sh = self.fb.ins().ishl_imm(e64, 1);
+                        self.fb.ins().bor_imm(sh, 1)
+                    }
+                    IrType::UInt64 | IrType::USize => self.rt_val("box_u64", &[v]),
+                    IrType::Float => self.rt_val("box_f64", &[v]),
+                    _ => v,
+                }
+            }
+            Expr::Unbox(x) => {
+                let v = self.use_var(*x);
+                match ty {
+                    IrType::UInt8 | IrType::UInt16 | IrType::UInt32 => {
+                        let sh = self.fb.ins().ushr_imm(v, 1);
+                        self.fb.ins().ireduce(cl(ty)?, sh)
+                    }
+                    IrType::UInt64 | IrType::USize => self.rt_val("unbox_u64", &[v]),
+                    IrType::Float => self.rt("unbox_f64", &[v]).ok_or("unbox_f64")?,
+                    _ => v,
+                }
+            }
+            Expr::Lit(LitVal::Num(n)) => {
+                if is_obj(ty) {
+                    match n.to_u64() {
+                        Some(v) if v <= rt::MAX_SMALL_NAT => self.fb.ins().iconst(i, rt::box_nat(v) as i64),
+                        _ => {
+                            // 大數：limb 永久保存，執行期建立大數物件
+                            let limbs: &'static [u64] = Box::leak(n.to_u64_digits().into_boxed_slice());
+                            let ptr = self.fb.ins().iconst(i, limbs.as_ptr() as i64);
+                            let len = self.fb.ins().iconst(i, limbs.len() as i64);
+                            self.rt_val("mk_big", &[ptr, len])
+                        }
+                    }
+                } else {
+                    let v = n.to_u64().ok_or("標量字面值超過 64 位元")?;
+                    self.fb.ins().iconst(cl(ty)?, v as i64)
+                }
+            }
+            Expr::Lit(LitVal::Str(s)) => {
+                // 字串常數的位元組永久保存（程式碼產生時配置，不釋放）
+                let bytes: &'static [u8] = Box::leak(s.as_bytes().to_vec().into_boxed_slice());
+                let ptr = self.fb.ins().iconst(i, bytes.as_ptr() as i64);
+                let len = self.fb.ins().iconst(i, bytes.len() as i64);
+                self.rt_val("mk_string", &[ptr, len])
+            }
+            Expr::IsShared(x) => {
+                let v = self.use_var(*x);
+                let r = self.rt_val("is_shared", &[v]);
+                self.fb.ins().ireduce(types::I8, r)
+            }
+        })
+    }
+}
+
+/// 定義一個函式本體（一般函式，或常數的取值本體）。
+fn define_body(
+    module: &mut JITModule,
+    ctx: &mut Context,
+    fbctx: &mut FunctionBuilderContext,
+    sh: &Shared,
+    name: &Name,
+    params: &[Param],
+    result: &IrType,
+    body: &FnBody,
+    id: FuncId,
+    is_const: bool,
+) -> Result<(), String> {
+    ctx.func.signature = signature(module, params, result)?;
+    {
+        let fb = FunctionBuilder::new(&mut ctx.func, fbctx);
+        let mut l = Lower {
+            fb,
+            module: &mut *module,
+            sh,
+            self_name: name.clone(),
+            is_const,
+            ret: result.clone(),
+            params: params.to_vec(),
+            header: Block::from_u32(0),
+            refs: HashMap::new(),
+            jps: HashMap::new(),
+        };
+        l.run(body).map_err(|e| format!("{name}: {e}"))?;
+        l.fb.finalize();
+    }
+    module
+        .define_function(id, ctx)
+        .map_err(|e| format!("{name}: 編譯失敗: {e:?}"))?;
+    module.clear_context(ctx);
+    Ok(())
+}
+
+/// 定義常數的取值函式：第一次呼叫時計算、快取，並把結果標記為持久。
+fn define_getter(
+    module: &mut JITModule,
+    ctx: &mut Context,
+    fbctx: &mut FunctionBuilderContext,
+    sh: &Shared,
+    result: &IrType,
+    id: FuncId,
+    body_id: FuncId,
+) -> Result<(), String> {
+    let i = types::I64;
+    let t = cl(result)?;
+    ctx.func.signature = signature(module, &[], result)?;
+    let val_cell: &'static mut u64 = Box::leak(Box::new(0u64));
+    let flag_cell: &'static mut u64 = Box::leak(Box::new(0u64));
+    let val_addr = val_cell as *mut u64 as i64;
+    let flag_addr = flag_cell as *mut u64 as i64;
+    let obj = is_obj(result);
+    {
+        let mut fb = FunctionBuilder::new(&mut ctx.func, fbctx);
+        let entry = fb.create_block();
+        let done = fb.create_block();
+        fb.append_block_param(done, t);
+        let comp = fb.create_block();
+        fb.switch_to_block(entry);
+        let fa = fb.ins().iconst(i, flag_addr);
+        let flag = fb.ins().load(i, MemFlags::trusted(), fa, 0);
+        let va = fb.ins().iconst(i, val_addr);
+        let cached = fb.ins().load(t, MemFlags::trusted(), va, 0);
+        fb.ins().brif(flag, done, &[cached], comp, &[]);
+
+        fb.switch_to_block(comp);
+        let bref = module.declare_func_in_func(body_id, fb.func);
+        let inst = fb.ins().call(bref, &[]);
+        let v = fb.inst_results(inst)[0];
+        // 本體失敗時不快取，直接把錯誤往上回傳
+        let pr = sh.rts["pending"];
+        let pref = module.declare_func_in_func(pr, fb.func);
+        let pinst = fb.ins().call(pref, &[]);
+        let pend = fb.inst_results(pinst)[0];
+        let errb = fb.create_block();
+        let okb = fb.create_block();
+        fb.ins().brif(pend, errb, &[], okb, &[]);
+        fb.switch_to_block(errb);
+        let dflt = if obj { fb.ins().iconst(i, 1) } else { zero_of(&mut fb, t) };
+        fb.ins().return_(&[dflt]);
+        fb.switch_to_block(okb);
+        if obj {
+            let mp = sh.rts["mark_persistent"];
+            let r = module.declare_func_in_func(mp, fb.func);
+            fb.ins().call(r, &[v]);
+        }
+        fb.ins().store(MemFlags::trusted(), v, va, 0);
+        let one = fb.ins().iconst(i, 1);
+        fb.ins().store(MemFlags::trusted(), one, fa, 0);
+        fb.ins().jump(done, &[v]);
+
+        fb.switch_to_block(done);
+        let r = fb.block_params(done)[0];
+        fb.ins().return_(&[r]);
+        fb.seal_all_blocks();
+        fb.finalize();
+    }
+    module
+        .define_function(id, ctx)
+        .map_err(|e| format!("取值函式編譯失敗: {e:?}"))?;
+    module.clear_context(ctx);
+    Ok(())
+}
+
+/// 嚴格編譯：若有未實作的外部函式，回傳錯誤並列出名稱（不會等到執行時才失敗）。
+pub fn compile(prog: &Program, roots: &[Name]) -> Result<Compiled, String> {
+    compile_with(prog, roots, false)
+}
+
+/// 寬鬆編譯：未實作的外部函式變成 stub，被呼叫時才設定「未實作」的執行期錯誤。
+pub fn compile_lenient(prog: &Program, roots: &[Name]) -> Result<Compiled, String> {
+    compile_with(prog, roots, true)
+}
+
+fn compile_with(prog: &Program, roots: &[Name], lenient: bool) -> Result<Compiled, String> {
+    // 1. 收集可達宣告
+    let mut order: Vec<Name> = Vec::new();
+    let mut seen: HashSet<Name> = HashSet::new();
+    let mut queue: VecDeque<Name> = roots.iter().cloned().collect();
+    let mut missing: Vec<String> = Vec::new();
+    while let Some(n) = queue.pop_front() {
+        if !seen.insert(n.clone()) {
+            continue;
+        }
+        let decl = prog.get(&n).ok_or_else(|| format!("找不到 IR 宣告: {n}"))?;
+        match &decl.kind {
+            DeclKind::Extern => {
+                if ext::lookup(&n.to_string()).is_none() {
+                    missing.push(n.to_string());
+                }
+            }
+            DeclKind::Fn(body) => {
+                let mut cs = Vec::new();
+                callees(body, &mut cs);
+                queue.extend(cs);
+            }
+        }
+        order.push(n);
+    }
+    if !missing.is_empty() && !lenient {
+        return Err(format!("缺少外部函式實作: {}", missing.join(", ")));
+    }
+    let stubs: HashSet<Name> = order
+        .iter()
+        .filter(|n| matches!(prog.get(n).map(|d| &d.kind), Some(DeclKind::Extern)) && ext::lookup(&n.to_string()).is_none())
+        .cloned()
+        .collect();
+
+    // 2. JIT 模組與符號表
+    let mut flags = settings::builder();
+    flags.set("use_colocated_libcalls", "false").map_err(|e| e.to_string())?;
+    flags.set("is_pic", "false").map_err(|e| e.to_string())?;
+    let isa = cranelift_native::builder()
+        .map_err(|e| e.to_string())?
+        .finish(settings::Flags::new(flags))
+        .map_err(|e| e.to_string())?;
+    let mut jb = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+    let helpers = rt_helpers();
+    for h in &helpers {
+        jb.symbol(format!("rt:{}", h.name), h.ptr as *const u8);
+    }
+    let mut externs: HashMap<Name, usize> = HashMap::new();
+    for n in &order {
+        if prog.get(n).is_some_and(|d| matches!(d.kind, DeclKind::Extern)) && !stubs.contains(n) {
+            let p = ext::lookup(&n.to_string()).expect("檢查過");
+            jb.symbol(format!("ext:{n}"), p as *const u8);
+            externs.insert(n.clone(), p);
+        }
+    }
+    let mut module = JITModule::new(jb);
+
+    // 3. 宣告所有函式（前向參照需要先宣告）
+    let mut rts: HashMap<&'static str, FuncId> = HashMap::new();
+    for h in &helpers {
+        let mut sig = module.make_signature();
+        for t in &h.params {
+            sig.params.push(AbiParam::new(*t));
+        }
+        if let Some(r) = h.ret {
+            sig.returns.push(AbiParam::new(r));
+        }
+        let id = module
+            .declare_function(&format!("rt:{}", h.name), Linkage::Import, &sig)
+            .map_err(|e| e.to_string())?;
+        rts.insert(h.name, id);
+    }
+    let mut fns: HashMap<Name, FuncId> = HashMap::new();
+    let mut bodies: HashMap<Name, FuncId> = HashMap::new();
+    for n in &order {
+        let decl = prog.get(n).expect("已檢查");
+        let sig = signature(&module, &decl.params, &decl.result)?;
+        let id = match &decl.kind {
+            DeclKind::Extern if stubs.contains(n) => module
+                .declare_function(&format!("stub:{n}"), Linkage::Local, &sig)
+                .map_err(|e| e.to_string())?,
+            DeclKind::Extern => module
+                .declare_function(&format!("ext:{n}"), Linkage::Import, &sig)
+                .map_err(|e| e.to_string())?,
+            DeclKind::Fn(_) if decl.params.is_empty() => {
+                let bid = module
+                    .declare_function(&format!("body:{n}"), Linkage::Local, &sig)
+                    .map_err(|e| e.to_string())?;
+                bodies.insert(n.clone(), bid);
+                module
+                    .declare_function(&format!("get:{n}"), Linkage::Local, &sig)
+                    .map_err(|e| e.to_string())?
+            }
+            DeclKind::Fn(_) => module
+                .declare_function(&format!("fn:{n}"), Linkage::Local, &sig)
+                .map_err(|e| e.to_string())?,
+        };
+        fns.insert(n.clone(), id);
+    }
+
+    // 4. 定義函式本體
+    let shared = Shared {
+        prog,
+        fns: &fns,
+        rts: &rts,
+    };
+    let mut ctx = module.make_context();
+    let mut fbctx = FunctionBuilderContext::new();
+    for n in &order {
+        let decl = prog.get(n).expect("已檢查");
+        if stubs.contains(n) {
+            define_stub(&mut module, &mut ctx, &mut fbctx, n, &decl.params, &decl.result, fns[n], &rts)?;
+            continue;
+        }
+        let DeclKind::Fn(body) = &decl.kind else { continue };
+        if decl.params.is_empty() {
+            let bid = bodies[n];
+            define_body(&mut module, &mut ctx, &mut fbctx, &shared, n, &decl.params, &decl.result, body, bid, true)?;
+            define_getter(&mut module, &mut ctx, &mut fbctx, &shared, &decl.result, fns[n], bid)?;
+        } else {
+            define_body(
+                &mut module,
+                &mut ctx,
+                &mut fbctx,
+                &shared,
+                n,
+                &decl.params,
+                &decl.result,
+                body,
+                fns[n],
+                false,
+            )?;
+        }
+    }
+
+    module.finalize_definitions().map_err(|e| e.to_string())?;
+    Ok(Compiled { module, fns, externs })
+}
+
+/// 回傳從 `roots` 可達、但尚未實作的外部函式名稱（不編譯）。
+pub fn unimplemented_externs(prog: &Program, roots: &[Name]) -> Vec<String> {
+    let mut seen: HashSet<Name> = HashSet::new();
+    let mut queue: VecDeque<Name> = roots.iter().cloned().collect();
+    let mut missing: Vec<String> = Vec::new();
+    while let Some(n) = queue.pop_front() {
+        if !seen.insert(n.clone()) {
+            continue;
+        }
+        let Some(decl) = prog.get(&n) else {
+            missing.push(format!("{n}（找不到）"));
+            continue;
+        };
+        match &decl.kind {
+            DeclKind::Extern => {
+                if ext::lookup(&n.to_string()).is_none() {
+                    missing.push(n.to_string());
+                }
+            }
+            DeclKind::Fn(body) => {
+                let mut cs = Vec::new();
+                callees(body, &mut cs);
+                queue.extend(cs);
+            }
+        }
+    }
+    missing
+}
+
+/// 未實作外部函式的 stub：被呼叫時設定執行期錯誤並回傳預設值。
+#[allow(clippy::too_many_arguments)]
+fn define_stub(
+    module: &mut JITModule,
+    ctx: &mut Context,
+    fbctx: &mut FunctionBuilderContext,
+    name: &Name,
+    params: &[Param],
+    result: &IrType,
+    id: FuncId,
+    rts: &HashMap<&'static str, FuncId>,
+) -> Result<(), String> {
+    ctx.func.signature = signature(module, params, result)?;
+    let msg = format!("未實作的外部函式: {name}");
+    {
+        let mut fb = FunctionBuilder::new(&mut ctx.func, fbctx);
+        let entry = fb.create_block();
+        fb.append_block_params_for_function_params(entry);
+        fb.switch_to_block(entry);
+        let bytes: &'static [u8] = Box::leak(msg.into_bytes().into_boxed_slice());
+        let ptr = fb.ins().iconst(types::I64, bytes.as_ptr() as i64);
+        let len = fb.ins().iconst(types::I64, bytes.len() as i64);
+        let fr = module.declare_func_in_func(rts["fail"], fb.func);
+        fb.ins().call(fr, &[ptr, len]);
+        let d = if is_obj(result) {
+            fb.ins().iconst(types::I64, 1)
+        } else {
+            zero_of(&mut fb, cl(result)?)
+        };
+        fb.ins().return_(&[d]);
+        fb.seal_all_blocks();
+        fb.finalize();
+    }
+    module
+        .define_function(id, ctx)
+        .map_err(|e| format!("stub 編譯失敗: {e:?}"))?;
+    module.clear_context(ctx);
+    Ok(())
+}

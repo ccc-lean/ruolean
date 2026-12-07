@@ -1,0 +1,858 @@
+//! 外部函式（`@[extern]`）的 Rust 實作。
+//!
+//! 參數與回傳值的 ABI 必須與 IR 宣告的型別一致（物件 = u64，`u8` 等純量以 u64 接收後遮罩，
+//! 因為呼叫端只保證低位元有效）。借用參數（`@&`）不釋放；擁有的參數依語意釋放。
+//! 未實作的外部函式會在編譯時被列出，不會等到執行時才失敗。
+
+use crate::rt::*;
+use num_traits::ToPrimitive;
+use std::io::BufRead;
+
+use num_bigint::BigUint;
+
+/// 取得自然數的值（小數或大數）。
+pub fn nat_big(o: u64) -> BigUint {
+    if is_scalar(o) {
+        return BigUint::from(unbox(o));
+    }
+    unsafe {
+        let n = rd(o, 8) as usize;
+        let bytes: Vec<u8> = (0..n).flat_map(|i| rd(o, 16 + 8 * i as u64).to_le_bytes()).collect();
+        BigUint::from_bytes_le(&bytes)
+    }
+}
+
+/// 把任意精度整數放進物件中（夠小就用裝箱純量）；所有權轉交給回傳值。
+pub fn nat_obj(b: BigUint) -> u64 {
+    if let Some(v) = b.to_u64() {
+        if v <= MAX_SMALL_NAT {
+            return box_nat(v);
+        }
+    }
+    let limbs = b.to_u64_digits();
+    unsafe {
+        // 佈局：標頭(8) | limb 數(8) | limbs
+        let o = alloc_ctor_raw(TAG_MPZ, 16 + 8 * limbs.len());
+        wr(o, 8, limbs.len() as u64);
+        for (i, l) in limbs.iter().enumerate() {
+            wr(o, 16 + 8 * i as u64, *l);
+        }
+        o
+    }
+}
+
+/// 飽和取值：小數回傳其值，大數回傳 u64::MAX（用於索引與字元，超出範圍即可）。
+fn nat_sat(o: u64) -> u64 {
+    if is_scalar(o) {
+        unbox(o)
+    } else {
+        u64::MAX
+    }
+}
+
+/// 低 64 位元（用於取模 2^k 的固定寬度運算）。
+fn nat_low(o: u64) -> u64 {
+    if is_scalar(o) {
+        unbox(o)
+    } else {
+        nat_big(o).to_u64_digits().first().copied().unwrap_or(0)
+    }
+}
+
+/// 兩個自然數的運算：兩者皆小且結果不溢位時走快速路徑，否則用大數。
+fn nat_bin(a: u64, b: u64, small: fn(u64, u64) -> Option<u64>, big: fn(&BigUint, &BigUint) -> BigUint) -> u64 {
+    if is_scalar(a) && is_scalar(b) {
+        if let Some(v) = small(unbox(a), unbox(b)) {
+            if v <= MAX_SMALL_NAT {
+                return box_nat(v);
+            }
+        }
+    }
+    nat_obj(big(&nat_big(a), &nat_big(b)))
+}
+
+fn nat_cmp(a: u64, b: u64) -> std::cmp::Ordering {
+    if is_scalar(a) && is_scalar(b) {
+        return unbox(a).cmp(&unbox(b));
+    }
+    nat_big(a).cmp(&nat_big(b))
+}
+
+extern "C" fn nat_add(a: u64, b: u64) -> u64 {
+    nat_bin(a, b, |x, y| x.checked_add(y), |x, y| x + y)
+}
+extern "C" fn nat_sub(a: u64, b: u64) -> u64 {
+    nat_bin(a, b, |x, y| Some(x.saturating_sub(y)), |x, y| if x > y { x - y } else { BigUint::from(0u32) })
+}
+extern "C" fn nat_mul(a: u64, b: u64) -> u64 {
+    nat_bin(a, b, |x, y| x.checked_mul(y), |x, y| x * y)
+}
+extern "C" fn nat_div(a: u64, b: u64) -> u64 {
+    nat_bin(a, b, |x, y| Some(if y == 0 { 0 } else { x / y }), |x, y| if y.bits() == 0 { BigUint::from(0u32) } else { x / y })
+}
+extern "C" fn nat_mod(a: u64, b: u64) -> u64 {
+    nat_bin(a, b, |x, y| Some(if y == 0 { x } else { x % y }), |x, y| if y.bits() == 0 { x.clone() } else { x % y })
+}
+extern "C" fn nat_pow(a: u64, b: u64) -> u64 {
+    let (x, y) = (nat_big(a), nat_sat(b));
+    if x.bits() <= 1 {
+        // 0^0 = 1，1^k = 1，0^k = 0
+        return nat_obj(if y == 0 { BigUint::from(1u32) } else { x });
+    }
+    if y > u32::MAX as u64 {
+        raise("Nat.pow：指數過大，無法計算");
+        return box_nat(0);
+    }
+    nat_obj(x.pow(y as u32))
+}
+extern "C" fn nat_land(a: u64, b: u64) -> u64 {
+    nat_bin(a, b, |x, y| Some(x & y), |x, y| x & y)
+}
+extern "C" fn nat_lor(a: u64, b: u64) -> u64 {
+    nat_bin(a, b, |x, y| Some(x | y), |x, y| x | y)
+}
+extern "C" fn nat_xor(a: u64, b: u64) -> u64 {
+    nat_bin(a, b, |x, y| Some(x ^ y), |x, y| x ^ y)
+}
+extern "C" fn nat_shl(a: u64, b: u64) -> u64 {
+    let k = nat_sat(b);
+    if k > 1 << 24 {
+        raise("Nat.shiftLeft：位移量過大，無法計算");
+        return box_nat(0);
+    }
+    nat_obj(nat_big(a) << (k as usize))
+}
+extern "C" fn nat_shr(a: u64, b: u64) -> u64 {
+    let k = nat_sat(b);
+    if k > u32::MAX as u64 {
+        return box_nat(0);
+    }
+    nat_obj(nat_big(a) >> (k as usize))
+}
+extern "C" fn nat_dec_eq(a: u64, b: u64) -> u8 {
+    (nat_cmp(a, b) == std::cmp::Ordering::Equal) as u8
+}
+extern "C" fn nat_dec_lt(a: u64, b: u64) -> u8 {
+    (nat_cmp(a, b) == std::cmp::Ordering::Less) as u8
+}
+extern "C" fn nat_dec_le(a: u64, b: u64) -> u8 {
+    (nat_cmp(a, b) != std::cmp::Ordering::Greater) as u8
+}
+extern "C" fn nat_repr(a: u64) -> u64 {
+    unsafe { alloc_string(&nat_big(a).to_string()) }
+}
+
+/// 字面值的建立（limb 陣列，小端序）：IR 中超過 2^63 的自然數常數。
+pub extern "C" fn rt_mk_big(ptr: u64, len: u64) -> u64 {
+    let limbs = unsafe { std::slice::from_raw_parts(ptr as *const u64, len as usize) };
+    let bytes: Vec<u8> = limbs.iter().flat_map(|l| l.to_le_bytes()).collect();
+    nat_obj(BigUint::from_bytes_le(&bytes))
+}
+
+// ───────────────────── 固定寬度無號整數（UInt8/16/32/64、USize） ─────────────────────
+
+fn mask(bits: u32) -> u64 {
+    if bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    }
+}
+
+extern "C" fn uadd<const B: u32>(a: u64, b: u64) -> u64 {
+    let m = mask(B);
+    (a & m).wrapping_add(b & m) & m
+}
+extern "C" fn usub<const B: u32>(a: u64, b: u64) -> u64 {
+    let m = mask(B);
+    (a & m).wrapping_sub(b & m) & m
+}
+extern "C" fn umul<const B: u32>(a: u64, b: u64) -> u64 {
+    let m = mask(B);
+    (a & m).wrapping_mul(b & m) & m
+}
+extern "C" fn udiv<const B: u32>(a: u64, b: u64) -> u64 {
+    let m = mask(B);
+    let (x, y) = (a & m, b & m);
+    if y == 0 {
+        0
+    } else {
+        x / y
+    }
+}
+extern "C" fn umod<const B: u32>(a: u64, b: u64) -> u64 {
+    let m = mask(B);
+    let (x, y) = (a & m, b & m);
+    if y == 0 {
+        x
+    } else {
+        x % y
+    }
+}
+extern "C" fn uand<const B: u32>(a: u64, b: u64) -> u64 {
+    (a & b) & mask(B)
+}
+extern "C" fn uor<const B: u32>(a: u64, b: u64) -> u64 {
+    (a | b) & mask(B)
+}
+extern "C" fn uxor<const B: u32>(a: u64, b: u64) -> u64 {
+    (a ^ b) & mask(B)
+}
+extern "C" fn ushl<const B: u32>(a: u64, b: u64) -> u64 {
+    ((a & mask(B)) << ((b & mask(B)) % B as u64)) & mask(B)
+}
+extern "C" fn ushr<const B: u32>(a: u64, b: u64) -> u64 {
+    (a & mask(B)) >> ((b & mask(B)) % B as u64)
+}
+extern "C" fn udec_eq<const B: u32>(a: u64, b: u64) -> u8 {
+    ((a & mask(B)) == (b & mask(B))) as u8
+}
+extern "C" fn udec_lt<const B: u32>(a: u64, b: u64) -> u8 {
+    ((a & mask(B)) < (b & mask(B))) as u8
+}
+extern "C" fn udec_le<const B: u32>(a: u64, b: u64) -> u8 {
+    ((a & mask(B)) <= (b & mask(B))) as u8
+}
+extern "C" fn uof_nat<const B: u32>(a: u64) -> u64 {
+    nat_low(a) & mask(B)
+}
+extern "C" fn uto_nat<const B: u32>(a: u64) -> u64 {
+    nat_obj(BigUint::from(a & mask(B)))
+}
+extern "C" fn uconv<const B: u32>(a: u64) -> u64 {
+    a & mask(B)
+}
+
+fn uint_op<const B: u32>(op: &str) -> Option<usize> {
+    Some(match op {
+        "add" => uadd::<B> as *const () as usize,
+        "sub" => usub::<B> as *const () as usize,
+        "mul" => umul::<B> as *const () as usize,
+        "div" => udiv::<B> as *const () as usize,
+        "mod" => umod::<B> as *const () as usize,
+        "land" => uand::<B> as *const () as usize,
+        "lor" => uor::<B> as *const () as usize,
+        "xor" => uxor::<B> as *const () as usize,
+        "shiftLeft" => ushl::<B> as *const () as usize,
+        "shiftRight" => ushr::<B> as *const () as usize,
+        "decEq" => udec_eq::<B> as *const () as usize,
+        "decLt" => udec_lt::<B> as *const () as usize,
+        "decLe" => udec_le::<B> as *const () as usize,
+        "ofNat" => uof_nat::<B> as *const () as usize,
+        "toNat" => uto_nat::<B> as *const () as usize,
+        "toUInt8" => uconv::<8> as *const () as usize,
+        "toUInt16" => uconv::<16> as *const () as usize,
+        "toUInt32" => uconv::<32> as *const () as usize,
+        "toUInt64" => uconv::<64> as *const () as usize,
+        "toUSize" => uconv::<64> as *const () as usize,
+        _ => return None,
+    })
+}
+
+fn uint_lookup(name: &str) -> Option<usize> {
+    for (prefix, bits) in [("UInt8.", 8u32), ("UInt16.", 16), ("UInt32.", 32), ("UInt64.", 64), ("USize.", 64)] {
+        if let Some(op) = name.strip_prefix(prefix) {
+            return match bits {
+                8 => uint_op::<8>(op),
+                16 => uint_op::<16>(op),
+                32 => uint_op::<32>(op),
+                _ => uint_op::<64>(op),
+            };
+        }
+    }
+    None
+}
+
+// ───────────────────── Float ─────────────────────
+
+extern "C" fn f_add(a: f64, b: f64) -> f64 {
+    a + b
+}
+extern "C" fn f_sub(a: f64, b: f64) -> f64 {
+    a - b
+}
+extern "C" fn f_mul(a: f64, b: f64) -> f64 {
+    a * b
+}
+extern "C" fn f_div(a: f64, b: f64) -> f64 {
+    a / b
+}
+extern "C" fn f_neg(a: f64) -> f64 {
+    -a
+}
+extern "C" fn f_sqrt(a: f64) -> f64 {
+    a.sqrt()
+}
+extern "C" fn f_floor(a: f64) -> f64 {
+    a.floor()
+}
+extern "C" fn f_ceil(a: f64) -> f64 {
+    a.ceil()
+}
+extern "C" fn f_lt(a: f64, b: f64) -> u8 {
+    (a < b) as u8
+}
+extern "C" fn f_le(a: f64, b: f64) -> u8 {
+    (a <= b) as u8
+}
+extern "C" fn f_beq(a: f64, b: f64) -> u8 {
+    (a == b) as u8
+}
+extern "C" fn f_of_nat(a: u64) -> f64 {
+    nat_big(a).to_string().parse::<f64>().unwrap_or(f64::NAN)
+}
+extern "C" fn f_to_string(a: f64) -> u64 {
+    // Lean 的 Float.toString 與 C 的 std::to_string 相同：固定 6 位小數
+    unsafe { alloc_string(&format!("{a:.6}")) }
+}
+extern "C" fn f_to_u64(a: f64) -> u64 {
+    a as u64
+}
+extern "C" fn f_of_scientific(m: u64, s: u64, e: u64) -> f64 {
+    let txt = format!("{}e{}{}", nat_big(m), if s & 0xff != 0 { "-" } else { "" }, nat_sat(e));
+    txt.parse::<f64>().unwrap_or(f64::NAN)
+}
+
+// ───────────────────── String ─────────────────────
+
+extern "C" fn str_append(a: u64, b: u64) -> u64 {
+    let s = unsafe { format!("{}{}", string_of(a), string_of(b)) };
+    rt_dec(a);
+    unsafe { alloc_string(&s) }
+}
+extern "C" fn str_length(a: u64) -> u64 {
+    box_nat(unsafe { rd(a, 24) })
+}
+extern "C" fn str_push(a: u64, c: u64) -> u64 {
+    let mut s = unsafe { string_of(a).to_string() };
+    s.push(char::from_u32(c as u32).unwrap_or('?'));
+    rt_dec(a);
+    unsafe { alloc_string(&s) }
+}
+extern "C" fn str_mk(l: u64) -> u64 {
+    let chars: Vec<char> = list_elems(l)
+        .into_iter()
+        .map(|c| char::from_u32(unbox(c) as u32).unwrap_or('?'))
+        .collect();
+    rt_dec(l);
+    let s: String = chars.into_iter().collect();
+    unsafe { alloc_string(&s) }
+}
+extern "C" fn str_data(s: u64) -> u64 {
+    let elems: Vec<u64> = unsafe { string_of(s) }
+        .chars()
+        .map(|c| box_nat(c as u64))
+        .collect();
+    rt_dec(s);
+    unsafe { build_list(&elems, box_nat(0)) }
+}
+extern "C" fn str_utf8_byte_size(a: u64) -> u64 {
+    box_nat(unsafe { rd(a, 8) } - 1)
+}
+extern "C" fn str_get(s: u64, pos: u64) -> u32 {
+    let p = nat_sat(pos) as usize;
+    let st = unsafe { string_of(s) };
+    st.get(p..).and_then(|t| t.chars().next()).map(|c| c as u32).unwrap_or('A' as u32)
+}
+extern "C" fn str_next(s: u64, pos: u64) -> u64 {
+    let p = nat_sat(pos) as usize;
+    let st = unsafe { string_of(s) };
+    match st.get(p..).and_then(|t| t.chars().next()) {
+        Some(c) => box_nat((p + c.len_utf8()) as u64),
+        None => box_nat(p as u64 + 1),
+    }
+}
+extern "C" fn str_at_end(s: u64, pos: u64) -> u8 {
+    let p = nat_sat(pos) as usize;
+    (p >= unsafe { string_of(s) }.len()) as u8
+}
+extern "C" fn str_set(s: u64, pos: u64, c: u64) -> u64 {
+    let p = nat_sat(pos) as usize;
+    let mut st = unsafe { string_of(s).to_string() };
+    if let Some(old) = st.get(p..).and_then(|t| t.chars().next()) {
+        let new = char::from_u32(c as u32).unwrap_or('?');
+        st.replace_range(p..p + old.len_utf8(), &new.to_string());
+    }
+    rt_dec(s);
+    unsafe { alloc_string(&st) }
+}
+extern "C" fn str_dec_eq(a: u64, b: u64) -> u8 {
+    unsafe { (string_of(a) == string_of(b)) as u8 }
+}
+extern "C" fn str_hash(a: u64) -> u64 {
+    crate::hash::string_hash(unsafe { string_of(a) })
+}
+extern "C" fn char_of_nat(n: u64) -> u32 {
+    let v = nat_sat(n);
+    if v < 0xd800 || (0xe000..=0x10ffff).contains(&v) {
+        v as u32
+    } else {
+        0
+    }
+}
+
+// ───────────────────── List 與 Array ─────────────────────
+
+/// 走訪堆積上的 List，回傳元素（不改變引用計數）。
+pub fn list_elems(mut l: u64) -> Vec<u64> {
+    let mut out = Vec::new();
+    while !is_scalar(l) {
+        unsafe {
+            out.push(rd(l, 8));
+            l = rd(l, 16);
+        }
+    }
+    out
+}
+
+/// 建立 `elems ++ tail` 的 List；所有權轉交給新的 cons 格子。
+pub unsafe fn build_list(elems: &[u64], tail: u64) -> u64 {
+    let mut cur = tail;
+    for &e in elems.iter().rev() {
+        let c = alloc_ctor(1, 2, 0);
+        wr(c, 8, e);
+        wr(c, 16, cur);
+        cur = c;
+    }
+    cur
+}
+
+unsafe fn arr_elems(a: u64) -> Vec<u64> {
+    (0..rd(a, 8)).map(|i| rd(a, 24 + 8 * i)).collect()
+}
+
+/// 由元素建立陣列；所有權轉交給陣列。
+unsafe fn arr_from(elems: &[u64]) -> u64 {
+    let a = alloc_array(elems.len());
+    for (i, &e) in elems.iter().enumerate() {
+        wr(a, 24 + 8 * i as u64, e);
+    }
+    wr(a, 8, elems.len() as u64);
+    a
+}
+
+/// 陣列 push（會消耗陣列與元素）：獨占且有容量時原地寫入；否則配置新陣列。
+fn arr_push_owned(a: u64, v: u64) -> u64 {
+    unsafe {
+        let size = rd(a, 8) as usize;
+        let cap = rd(a, 16) as usize;
+        if rc_of(a) == 1 {
+            if size < cap {
+                wr(a, 24 + 8 * size as u64, v);
+                wr(a, 8, size as u64 + 1);
+                return a;
+            }
+            let n = alloc_array((cap * 2).max(4));
+            for i in 0..size as u64 {
+                wr(n, 24 + 8 * i, rd(a, 24 + 8 * i));
+            }
+            wr(n, 24 + 8 * size as u64, v);
+            wr(n, 8, size as u64 + 1);
+            rt_del(a);
+            n
+        } else {
+            let elems = arr_elems(a);
+            for &e in &elems {
+                rt_inc(e, 1);
+            }
+            rt_dec(a);
+            let n = alloc_array((elems.len() * 2).max(4));
+            for (i, &e) in elems.iter().enumerate() {
+                wr(n, 24 + 8 * i as u64, e);
+            }
+            wr(n, 24 + 8 * elems.len() as u64, v);
+            wr(n, 8, elems.len() as u64 + 1);
+            n
+        }
+    }
+}
+
+/// 陣列第 i 個元素覆寫（會消耗陣列與元素）。i 必須在範圍內。
+fn arr_set_owned(a: u64, i: u64, v: u64) -> u64 {
+    unsafe {
+        if rc_of(a) == 1 {
+            let old = rd(a, 24 + 8 * i);
+            wr(a, 24 + 8 * i, v);
+            rt_dec(old);
+            a
+        } else {
+            let elems = arr_elems(a);
+            for &e in &elems {
+                rt_inc(e, 1);
+            }
+            rt_dec(a);
+            let n = arr_from(&elems);
+            let old = rd(n, 24 + 8 * i);
+            wr(n, 24 + 8 * i, v);
+            rt_dec(old);
+            n
+        }
+    }
+}
+
+extern "C" fn arr_mk_empty(_t: u64, cap: u64) -> u64 {
+    // 容量只是提示；推入時會自動擴充，所以這裡不預留過大的空間
+    let _ = cap;
+    unsafe { alloc_array(0) }
+}
+extern "C" fn arr_size(_t: u64, a: u64) -> u64 {
+    box_nat(unsafe { rd(a, 8) })
+}
+extern "C" fn arr_usize(_t: u64, a: u64) -> u64 {
+    unsafe { rd(a, 8) }
+}
+extern "C" fn arr_push(_t: u64, a: u64, v: u64) -> u64 {
+    arr_push_owned(a, v)
+}
+extern "C" fn arr_uget(_t: u64, a: u64, i: u64, _p: u64) -> u64 {
+    let e = unsafe { rd(a, 24 + 8 * i) };
+    rt_inc(e, 1);
+    e
+}
+extern "C" fn arr_get_internal(_t: u64, a: u64, i: u64, _p: u64) -> u64 {
+    arr_uget(0, a, nat_sat(i), 0)
+}
+extern "C" fn arr_get_bang(_t: u64, d: u64, a: u64, i: u64) -> u64 {
+    let idx = nat_sat(i);
+    if idx < unsafe { rd(a, 8) } {
+        rt_dec(d);
+        arr_uget(0, a, idx, 0)
+    } else {
+        eprintln!("PANIC: index out of bounds");
+        d
+    }
+}
+extern "C" fn arr_uset(_t: u64, a: u64, i: u64, v: u64, _p: u64) -> u64 {
+    arr_set_owned(a, i, v)
+}
+extern "C" fn arr_set(_t: u64, a: u64, i: u64, v: u64, _p: u64) -> u64 {
+    arr_set_owned(a, nat_sat(i), v)
+}
+extern "C" fn arr_set_bang(_t: u64, a: u64, i: u64, v: u64) -> u64 {
+    let idx = nat_sat(i);
+    if idx < unsafe { rd(a, 8) } {
+        arr_set_owned(a, idx, v)
+    } else {
+        rt_dec(v);
+        a
+    }
+}
+extern "C" fn arr_mk_array(_t: u64, n: u64, v: u64) -> u64 {
+    let k = nat_sat(n);
+    if k == 0 {
+        rt_dec(v);
+        return unsafe { alloc_array(0) };
+    }
+    rt_inc(v, k - 1);
+    let elems = vec![v; k as usize];
+    unsafe { arr_from(&elems) }
+}
+extern "C" fn arr_mk(_t: u64, l: u64) -> u64 {
+    let elems = list_elems(l);
+    for &e in &elems {
+        rt_inc(e, 1);
+    }
+    rt_dec(l);
+    unsafe { arr_from(&elems) }
+}
+extern "C" fn arr_to_list(_t: u64, a: u64) -> u64 {
+    let elems = unsafe { arr_elems(a) };
+    for &e in &elems {
+        rt_inc(e, 1);
+    }
+    rt_dec(a);
+    unsafe { build_list(&elems, box_nat(0)) }
+}
+extern "C" fn arr_reverse(a: u64) -> u64 {
+    let mut elems = unsafe { arr_elems(a) };
+    for &e in &elems {
+        rt_inc(e, 1);
+    }
+    rt_dec(a);
+    elems.reverse();
+    unsafe { arr_from(&elems) }
+}
+extern "C" fn list_reverse(xs: u64) -> u64 {
+    let mut elems = list_elems(xs);
+    for &e in &elems {
+        rt_inc(e, 1);
+    }
+    rt_dec(xs);
+    elems.reverse();
+    unsafe { build_list(&elems, box_nat(0)) }
+}
+extern "C" fn list_reverse_aux(xs: u64, acc: u64) -> u64 {
+    let mut elems = list_elems(xs);
+    for &e in &elems {
+        rt_inc(e, 1);
+    }
+    rt_dec(xs);
+    elems.reverse();
+    unsafe { build_list(&elems, acc) }
+}
+extern "C" fn list_length(xs: u64) -> u64 {
+    box_nat(list_elems(xs).len() as u64)
+}
+extern "C" fn list_length_aux(xs: u64, n: u64) -> u64 {
+    box_nat(nat_sat(n) + list_elems(xs).len() as u64)
+}
+extern "C" fn list_to_array(_t: u64, xs: u64) -> u64 {
+    let elems = list_elems(xs);
+    for &e in &elems {
+        rt_inc(e, 1);
+    }
+    rt_dec(xs);
+    unsafe { arr_from(&elems) }
+}
+extern "C" fn list_to_array_aux(_t: u64, xs: u64, arr: u64) -> u64 {
+    let elems = list_elems(xs);
+    let mut a = arr;
+    for &e in &elems {
+        rt_inc(e, 1);
+        a = arr_push_owned(a, e);
+    }
+    rt_dec(xs);
+    a
+}
+
+// ───────────────────── IO ─────────────────────
+
+/// `EStateM.Result.ok v w`
+unsafe fn io_ok(v: u64, w: u64) -> u64 {
+    let r = alloc_ctor(0, 2, 0);
+    wr(r, 8, v);
+    wr(r, 16, w);
+    r
+}
+
+unsafe fn mk_stream(put: u64, get_line: u64) -> u64 {
+    // IO.FS.Stream 欄位：flush, read, write, getLine, putStr, isTty
+    let s = alloc_ctor(0, 6, 0);
+    wr(s, 8, box_nat(0));
+    wr(s, 16, box_nat(0));
+    wr(s, 24, box_nat(0));
+    wr(s, 32, get_line);
+    wr(s, 40, put);
+    wr(s, 48, box_nat(0));
+    s
+}
+
+extern "C" fn rust_stdout_put(s: u64, w: u64) -> u64 {
+    print!("{}", unsafe { string_of(s) });
+    rt_dec(s);
+    unsafe { io_ok(box_nat(0), w) }
+}
+extern "C" fn rust_stderr_put(s: u64, w: u64) -> u64 {
+    eprint!("{}", unsafe { string_of(s) });
+    rt_dec(s);
+    unsafe { io_ok(box_nat(0), w) }
+}
+extern "C" fn rust_stdin_get_line(w: u64) -> u64 {
+    let mut line = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut line);
+    unsafe { io_ok(alloc_string(&line), w) }
+}
+
+extern "C" fn io_get_stdout(w: u64) -> u64 {
+    unsafe {
+        let put = alloc_closure(rust_stdout_put as usize as u64, 2, 0);
+        let st = mk_stream(put, box_nat(0));
+        io_ok(st, w)
+    }
+}
+extern "C" fn io_get_stderr(w: u64) -> u64 {
+    unsafe {
+        let put = alloc_closure(rust_stderr_put as usize as u64, 2, 0);
+        let st = mk_stream(put, box_nat(0));
+        io_ok(st, w)
+    }
+}
+extern "C" fn io_get_stdin(w: u64) -> u64 {
+    unsafe {
+        let get = alloc_closure(rust_stdin_get_line as usize as u64, 1, 0);
+        let st = mk_stream(box_nat(0), get);
+        io_ok(st, w)
+    }
+}
+/// `IO.FS.Stream.putStrLn strm s w`
+extern "C" fn io_put_str_ln(strm: u64, s: u64, w: u64) -> u64 {
+    let put = unsafe { rd(strm, 40) };
+    rt_inc(put, 1);
+    rt_dec(strm);
+    let line = unsafe { format!("{}\n", string_of(s)) };
+    rt_dec(s);
+    apply_vec(put, &[unsafe { alloc_string(&line) }, w])
+}
+
+extern "C" fn char_of_nat_bridge(n: u64) -> u32 {
+    char_of_nat(n)
+}
+
+
+// ───────────────────── 陣列構造與附加、名稱、子字串 ─────────────────────
+
+extern "C" fn arr_empty_t(_t: u64) -> u64 {
+    unsafe { alloc_array(0) }
+}
+extern "C" fn arr_empty_closed() -> u64 {
+    unsafe { alloc_array(0) }
+}
+extern "C" fn arr_empty_with_cap(_t: u64, cap: u64) -> u64 {
+    let _ = cap;
+    unsafe { alloc_array(0) }
+}
+extern "C" fn arr_mk_array1(x: u64) -> u64 {
+    unsafe { arr_from(&[x]) }
+}
+extern "C" fn arr_mk_array2(x: u64, y: u64) -> u64 {
+    unsafe { arr_from(&[x, y]) }
+}
+/// `Array.append as bs`：bs 是借用的，元素被複製進 as（會增加計數）。
+extern "C" fn arr_append(as_: u64, bs: u64) -> u64 {
+    let mut a = as_;
+    for e in unsafe { arr_elems(bs) } {
+        rt_inc(e, 1);
+        a = arr_push_owned(a, e);
+    }
+    a
+}
+
+/// `Name.str p s`：tag 1，兩個物件欄位，8 位元組純量區存放雜湊（與 Lean 相同的公式）。
+unsafe fn name_str(prefix: u64, s: &str) -> u64 {
+    let ph = if is_scalar(prefix) { crate::hash::ANONYMOUS_HASH } else { rd(prefix, 24) };
+    let n = alloc_ctor(1, 2, 8);
+    wr(n, 8, prefix);
+    wr(n, 16, alloc_string(s));
+    wr(n, 24, crate::hash::mix_hash(ph, crate::hash::string_hash(s)));
+    n
+}
+fn name_chain(parts: &[&str]) -> u64 {
+    let mut n = box_nat(0);
+    for p in parts {
+        n = unsafe { name_str(n, p) };
+    }
+    n
+}
+extern "C" fn name_mk_str1(a: u64) -> u64 {
+    name_chain(&[unsafe { string_of(a) }])
+}
+extern "C" fn name_mk_str2(a: u64, b: u64) -> u64 {
+    name_chain(&[unsafe { string_of(a) }, unsafe { string_of(b) }])
+}
+extern "C" fn name_mk_str3(a: u64, b: u64, c: u64) -> u64 {
+    name_chain(&[unsafe { string_of(a) }, unsafe { string_of(b) }, unsafe { string_of(c) }])
+}
+extern "C" fn name_mk_str4(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    name_chain(&[unsafe { string_of(a) }, unsafe { string_of(b) }, unsafe { string_of(c) }, unsafe { string_of(d) }])
+}
+extern "C" fn name_mk_str5(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+    name_chain(&[
+        unsafe { string_of(a) },
+        unsafe { string_of(b) },
+        unsafe { string_of(c) },
+        unsafe { string_of(d) },
+        unsafe { string_of(e) },
+    ])
+}
+/// `String.toSubstring' s`：Substring.mk s 0 s.utf8ByteSize
+extern "C" fn str_to_substring(s: u64) -> u64 {
+    unsafe {
+        let stop = box_nat(rd(s, 8) - 1);
+        let sub = alloc_ctor(0, 3, 0);
+        wr(sub, 8, s);
+        wr(sub, 16, box_nat(0));
+        wr(sub, 24, stop);
+        sub
+    }
+}
+
+// ───────────────────── 查表 ─────────────────────
+
+/// 依 Lean 宣告名稱查找實作；找不到回傳 None。
+pub fn lookup(name: &str) -> Option<usize> {
+    if let Some(p) = uint_lookup(name) {
+        return Some(p);
+    }
+    Some(match name {
+        "Nat.add" => nat_add as *const () as usize,
+        "Nat.sub" => nat_sub as *const () as usize,
+        "Nat.mul" => nat_mul as *const () as usize,
+        "Nat.div" => nat_div as *const () as usize,
+        "Nat.mod" => nat_mod as *const () as usize,
+        "Nat.pow" => nat_pow as *const () as usize,
+        "Nat.land" => nat_land as *const () as usize,
+        "Nat.lor" => nat_lor as *const () as usize,
+        "Nat.xor" => nat_xor as *const () as usize,
+        "Nat.shiftLeft" => nat_shl as *const () as usize,
+        "Nat.shiftRight" => nat_shr as *const () as usize,
+        "Nat.decEq" => nat_dec_eq as *const () as usize,
+        "Nat.decLt" => nat_dec_lt as *const () as usize,
+        "Nat.decLe" => nat_dec_le as *const () as usize,
+        "Nat.reprFast" => nat_repr as *const () as usize,
+        "Float.add" => f_add as *const () as usize,
+        "Float.sub" => f_sub as *const () as usize,
+        "Float.mul" => f_mul as *const () as usize,
+        "Float.div" => f_div as *const () as usize,
+        "Float.neg" => f_neg as *const () as usize,
+        "Float.sqrt" => f_sqrt as *const () as usize,
+        "Float.floor" => f_floor as *const () as usize,
+        "Float.ceil" => f_ceil as *const () as usize,
+        "Float.decLt" => f_lt as *const () as usize,
+        "Float.decLe" => f_le as *const () as usize,
+        "Float.beq" => f_beq as *const () as usize,
+        "Float.ofNat" => f_of_nat as *const () as usize,
+        "Float.toString" => f_to_string as *const () as usize,
+        "Float.toUInt64" => f_to_u64 as *const () as usize,
+        "Float.ofScientific" => f_of_scientific as *const () as usize,
+        "String.append" => str_append as *const () as usize,
+        "String.length" => str_length as *const () as usize,
+        "String.push" => str_push as *const () as usize,
+        "String.mk" => str_mk as *const () as usize,
+        "String.data" => str_data as *const () as usize,
+        "String.utf8ByteSize" => str_utf8_byte_size as *const () as usize,
+        "String.get" => str_get as *const () as usize,
+        "String.next" => str_next as *const () as usize,
+        "String.atEnd" => str_at_end as *const () as usize,
+        "String.set" => str_set as *const () as usize,
+        "String.decEq" => str_dec_eq as *const () as usize,
+        "String.hash" => str_hash as *const () as usize,
+        "Char.ofNat" => char_of_nat_bridge as *const () as usize,
+        "Array.mkEmpty" => arr_mk_empty as *const () as usize,
+        "Array.size" => arr_size as *const () as usize,
+        "Array.usize" => arr_usize as *const () as usize,
+        "Array.push" => arr_push as *const () as usize,
+        "Array.uget" => arr_uget as *const () as usize,
+        "Array.getInternal" => arr_get_internal as *const () as usize,
+        "Array.get!Internal" => arr_get_bang as *const () as usize,
+        "Array.uset" => arr_uset as *const () as usize,
+        "Array.set" => arr_set as *const () as usize,
+        "Array.set!" => arr_set_bang as *const () as usize,
+        "Array.mkArray" | "Array.replicate" => arr_mk_array as *const () as usize,
+        "Array.mk" => arr_mk as *const () as usize,
+        "Array.toList" => arr_to_list as *const () as usize,
+        "Array.reverse._redArg" => arr_reverse as *const () as usize,
+        "List.reverse._redArg" => list_reverse as *const () as usize,
+        "List.reverseAux._redArg" => list_reverse_aux as *const () as usize,
+        "List.lengthTR._redArg" => list_length as *const () as usize,
+        "List.lengthTRAux._redArg" => list_length_aux as *const () as usize,
+        "List.toArrayImpl" => list_to_array as *const () as usize,
+        "List.toArrayAux" => list_to_array_aux as *const () as usize,
+        "IO.getStdout" => io_get_stdout as *const () as usize,
+        "IO.getStderr" => io_get_stderr as *const () as usize,
+        "IO.getStdin" => io_get_stdin as *const () as usize,
+        "IO.FS.Stream.putStrLn" => io_put_str_ln as *const () as usize,
+        "Array.empty" | "Array.mkArray0" => arr_empty_t as *const () as usize,
+        "Array.empty._closed_0" => arr_empty_closed as *const () as usize,
+        "Array.emptyWithCapacity" => arr_empty_with_cap as *const () as usize,
+        "Array.mkArray1._redArg" => arr_mk_array1 as *const () as usize,
+        "Array.mkArray2._redArg" => arr_mk_array2 as *const () as usize,
+        "Array.append._redArg" | "Array.appendCore._redArg" => arr_append as *const () as usize,
+        "Lean.Name.mkStr1" => name_mk_str1 as *const () as usize,
+        "Lean.Name.mkStr2" => name_mk_str2 as *const () as usize,
+        "Lean.Name.mkStr3" => name_mk_str3 as *const () as usize,
+        "Lean.Name.mkStr4" => name_mk_str4 as *const () as usize,
+        "Lean.Name.mkStr5" => name_mk_str5 as *const () as usize,
+        "String.toSubstring'" => str_to_substring as *const () as usize,
+        _ => return None,
+    })
+}

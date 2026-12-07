@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# 以目前的 lean 重新產生差分測試的期望值（tests/golden/samples.tsv）。
+# 用法：cd samples && ./gen-golden.sh
+set -euo pipefail
+cd "$(dirname "$0")"
+lake build                                   # 產生 Samples.olean（使用 lean-toolchain 指定的版本）
+LEAN_PATH=".lake/build/lib/lean" lean DiffGen.lean > ../tests/golden/samples.tsv
+echo "寫入 $(wc -l < ../tests/golden/samples.tsv) 個案例到 tests/golden/samples.tsv"
+echo "Lean 版本: $(lean --version)"
