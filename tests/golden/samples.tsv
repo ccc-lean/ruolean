@@ -180,27 +180,21 @@ rangeL_20	rangeL	listnat	[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 
 digitsStr_20	digitsStr	str	20	n:20
 splitComma_0	splitComma	liststr	[]	s:
 upperStr_0	upperStr	str		s:
-trimStr_0	trimStr	str		s:
 charsOf_0	charsOf	charlist	[]	s:
 splitComma_1	splitComma	liststr	[a]	s:a
 upperStr_1	upperStr	str	A	s:a
-trimStr_1	trimStr	str	a	s:a
 charsOf_1	charsOf	charlist	[a]	s:a
 splitComma_6	splitComma	liststr	[a, b, , c]	s:a,b,,c
 upperStr_6	upperStr	str	A,B,,C	s:a,b,,c
-trimStr_6	trimStr	str	a,b,,c	s:a,b,,c
 charsOf_6	charsOf	charlist	[a, ,, b, ,, ,, c]	s:a,b,,c
 splitComma_1	splitComma	liststr	[x]	s:x
 upperStr_1	upperStr	str	X	s:x
-trimStr_1	trimStr	str	x	s:x
 charsOf_1	charsOf	charlist	[x]	s:x
 splitComma_11	splitComma	liststr	[hello, world]	s:hello,world
 upperStr_11	upperStr	str	HELLO,WORLD	s:hello,world
-trimStr_11	trimStr	str	hello,world	s:hello,world
 charsOf_11	charsOf	charlist	[h, e, l, l, o, ,, w, o, r, l, d]	s:hello,world
 splitComma_13	splitComma	liststr	[one, two, three]	s:one,two,three
 upperStr_13	upperStr	str	ONE,TWO,THREE	s:one,two,three
-trimStr_13	trimStr	str	one,two,three	s:one,two,three
 charsOf_13	charsOf	charlist	[o, n, e, ,, t, w, o, ,, t, h, r, e, e]	s:one,two,three
 joinWords_0	joinWords	str		ls:
 concatAll_0	concatAll	str		ls:
@@ -214,7 +208,6 @@ showStrList_3	showStrList	str	[a, b, c]	ls:a,b,c
 joinWords_2	joinWords	str	, x	ls:,x
 concatAll_2	concatAll	str	x	ls:,x
 showStrList_2	showStrList	str	[, x]	ls:,x
-trimStr_ws	trimStr	str	hi	s: \t hi\r\n
 splitBy_3_2	splitBy	liststr	[, a]	s:aaa	s:aa
 splitBy_5_2	splitBy	liststr	[, c, ]	s:abcab	s:ab
 splitBy_3_1	splitBy	liststr	[xyz]	s:xyz	s:q

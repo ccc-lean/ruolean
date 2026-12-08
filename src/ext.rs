@@ -376,6 +376,24 @@ extern "C" fn str_set(s: u64, pos: u64, c: u64) -> u64 {
     rt_dec(s);
     unsafe { alloc_string(&st) }
 }
+
+/// 4.36 的 `String.decodeChar (s) (byteIdx) (h)`：從位元組偏移解碼一個字元。
+extern "C" fn str_decode_char(s: u64, byte_idx: u64, _h: u64) -> u32 {
+    let p = nat_sat(byte_idx) as usize;
+    let st = unsafe { string_of(s) };
+    st.get(p..)
+        .and_then(|t| t.chars().next())
+        .map(|c| c as u32)
+        .unwrap_or(0)
+}
+
+/// 4.36 的 `String.Pos.set (s) (p) (c) (h)`：編譯後 `p` 直接是位元組偏移的 `Nat`
+///（`Pos`/`Pos.Raw` 的單欄位包裝被 Lean 的最佳化消去）。擁有的參數，需減少引用計數。
+extern "C" fn str_pos_set(s: u64, pos: u64, c: u64, _h: u64) -> u64 {
+    let r = str_set(s, pos, c);
+    rt_dec(pos);
+    r
+}
 extern "C" fn str_dec_eq(a: u64, b: u64) -> u8 {
     unsafe { (string_of(a) == string_of(b)) as u8 }
 }
@@ -618,10 +636,10 @@ extern "C" fn list_to_array_aux(_t: u64, xs: u64, arr: u64) -> u64 {
 // ───────────────────── IO ─────────────────────
 
 /// `EStateM.Result.ok v w`
-unsafe fn io_ok(v: u64, w: u64) -> u64 {
-    let r = alloc_ctor(0, 2, 0);
+/// `EST.Out.ok`（4.22 為 `EStateM.Result.ok`）：world 是 Void，執行期被消去，只剩值欄位。
+unsafe fn io_ok(v: u64, _w: u64) -> u64 {
+    let r = alloc_ctor(0, 1, 0);
     wr(r, 8, v);
-    wr(r, 16, w);
     r
 }
 
@@ -653,25 +671,23 @@ extern "C" fn rust_stdin_get_line(w: u64) -> u64 {
     unsafe { io_ok(alloc_string(&line), w) }
 }
 
-extern "C" fn io_get_stdout(w: u64) -> u64 {
+extern "C" fn io_get_stdout(_w: u64) -> u64 {
     unsafe {
+        // 4.36：getStdout 直接回傳 Stream（BaseIO 的包裝在編譯後被消去）
         let put = alloc_closure(rust_stdout_put as usize as u64, 2, 0);
-        let st = mk_stream(put, box_nat(0));
-        io_ok(st, w)
+        mk_stream(put, box_nat(0))
     }
 }
-extern "C" fn io_get_stderr(w: u64) -> u64 {
+extern "C" fn io_get_stderr(_w: u64) -> u64 {
     unsafe {
         let put = alloc_closure(rust_stderr_put as usize as u64, 2, 0);
-        let st = mk_stream(put, box_nat(0));
-        io_ok(st, w)
+        mk_stream(put, box_nat(0))
     }
 }
-extern "C" fn io_get_stdin(w: u64) -> u64 {
+extern "C" fn io_get_stdin(_w: u64) -> u64 {
     unsafe {
         let get = alloc_closure(rust_stdin_get_line as usize as u64, 1, 0);
-        let st = mk_stream(box_nat(0), get);
-        io_ok(st, w)
+        mk_stream(box_nat(0), get)
     }
 }
 /// `IO.FS.Stream.putStrLn strm s w`
@@ -1192,7 +1208,10 @@ pub fn lookup(name: &str) -> Option<usize> {
         "List.toString" => list_to_string as *const () as usize,
         "String.splitOn" => str_split_on as *const () as usize,
         "String.map" => str_map as *const () as usize,
-        "String.toList" => str_data as *const () as usize,
+        "String.toList" | "String.toListImpl" => str_data as *const () as usize,
+        "String.ofList" => str_mk as *const () as usize,
+        "String.decodeChar" => str_decode_char as *const () as usize,
+        "String.Pos.set" => str_pos_set as *const () as usize,
         "String.intercalate" => str_intercalate as *const () as usize,
         "String.join" => str_join as *const () as usize,
         "String.trim" => str_trim as *const () as usize,

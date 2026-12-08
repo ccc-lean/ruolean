@@ -5,13 +5,8 @@ use ruolean::name::{computed_hash, read_name, stored_hash};
 use ruolean::olean::Olean;
 use std::path::PathBuf;
 
-fn lib_dir() -> Option<PathBuf> {
-    let dir = std::env::var("LEAN_LIB").map(PathBuf::from).unwrap_or_else(|_| {
-        PathBuf::from(std::env::var("HOME").unwrap_or_default())
-            .join(".elan/toolchains/leanprover--lean4---v4.22.0/lib/lean")
-    });
-    dir.join("Init").is_dir().then_some(dir)
-}
+mod common;
+use common::lib_dir;
 
 /// 檢查一個 olean 中所有常數名稱（以及它們的前綴鏈）的雜湊。
 fn check_module(path: &std::path::Path) -> (usize, usize) {

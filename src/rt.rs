@@ -48,9 +48,10 @@ pub fn write_stdout(text: &str) {
 }
 
 /// 把待處理的錯誤具體化成 Lean 的 IO 錯誤結果，並清除旗標（供 try/catch 攔截）。
-pub extern "C" fn rt_take_io_error() -> u64 {
+/// `error_cidx` 是結果型別 error 分支的建構子編號（`EStateM.Result.error` 或 `EST.Out.error`）。
+pub extern "C" fn rt_take_io_error(error_cidx: u64) -> u64 {
     let msg = take_error().unwrap_or_else(|| "未知的執行期錯誤".to_string());
-    io_error_result(&msg, box_nat(0))
+    io_error_result(&msg, error_cidx)
 }
 
 /// 設定執行期錯誤。之後生成的程式碼會在每次呼叫後檢查旗標並逐層回傳。
@@ -84,14 +85,14 @@ pub extern "C" fn rt_fail(ptr: u64, len: u64) {
     raise(String::from_utf8_lossy(bytes).into_owned());
 }
 
-/// 把錯誤轉成 Lean 的 IO 錯誤結果：`EStateM.Result.error (IO.Error.userError msg) world`。
-pub fn io_error_result(msg: &str, world: u64) -> u64 {
+/// 把錯誤轉成 Lean 的 IO 錯誤結果：`EStateM.Result.error (IO.Error.userError msg)`
+/// 或 4.36 的 `EST.Out.error (IO.Error.userError msg)`（world 是 Void，執行期被消去）。
+pub fn io_error_result(msg: &str, error_cidx: u64) -> u64 {
     unsafe {
         let err = alloc_ctor(18, 1, 0); // IO.Error.userError 的建構子編號為 18
         wr(err, 8, alloc_string(msg));
-        let r = alloc_ctor(1, 2, 0); // EStateM.Result.error
+        let r = alloc_ctor(error_cidx as u8, 1, 0);
         wr(r, 8, err);
-        wr(r, 16, world);
         r
     }
 }

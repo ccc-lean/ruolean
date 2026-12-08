@@ -144,6 +144,11 @@ impl Olean {
         self.data.len()
     }
 
+    /// 原始位元組（除錯用）。
+    pub fn bytes(&self) -> &[u8] {
+        &self.data
+    }
+
     /// 根物件（`Lean.ModuleData`）的位址。
     pub fn root_addr(&self) -> u64 {
         self.header.root

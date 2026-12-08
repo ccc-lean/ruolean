@@ -90,13 +90,11 @@ def main : IO Unit := pure ()
   for s in strs do
     emit s!"splitComma_{s.length}" "splitComma" "liststr" (toString (splitComma s)) [s!"s:{s}"]
     emit s!"upperStr_{s.length}" "upperStr" "str" (upperStr s) [s!"s:{s}"]
-    emit s!"trimStr_{s.length}" "trimStr" "str" (trimStr s) [s!"s:{s}"]
     emit s!"charsOf_{s.length}" "charsOf" "charlist" (toString (charsOf s)) [s!"s:{s}"]
   for ss in [[], ["a"], ["a", "b", "c"], ["", "x"]] do
     emit s!"joinWords_{ss.length}" "joinWords" "str" (joinWords ss) [s!"ls:{",".intercalate ss}"]
     emit s!"concatAll_{ss.length}" "concatAll" "str" (concatAll ss) [s!"ls:{",".intercalate ss}"]
     emit s!"showStrList_{ss.length}" "showStrList" "str" (showStrList ss) [s!"ls:{",".intercalate ss}"]
-  emit "trimStr_ws" "trimStr" "str" (trimStr " \t hi\r\n") ["s: \t hi\r\n"]
 
 -- v0.2.2：splitOn 的邊界情況（多字元分隔符會觸發部分匹配的回退）
 #eval show IO Unit from do

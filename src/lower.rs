@@ -102,7 +102,9 @@ fn cl(t: &IrType) -> Result<Type, String> {
         IrType::UInt16 => types::I16,
         IrType::UInt32 => types::I32,
         IrType::UInt64 | IrType::USize => types::I64,
-        IrType::Irrelevant | IrType::Object | IrType::TObject => types::I64,
+        IrType::Irrelevant | IrType::Object | IrType::TObject | IrType::Tagged | IrType::Void => {
+            types::I64
+        }
         IrType::Struct { .. } | IrType::Union { .. } => {
             return Err("結構與聯合型別尚不支援".into())
         }
@@ -110,7 +112,10 @@ fn cl(t: &IrType) -> Result<Type, String> {
 }
 
 fn is_obj(t: &IrType) -> bool {
-    matches!(t, IrType::Irrelevant | IrType::Object | IrType::TObject)
+    matches!(
+        t,
+        IrType::Irrelevant | IrType::Object | IrType::TObject | IrType::Tagged | IrType::Void
+    )
 }
 
 /// 指定型別的零值。浮點數不能用整數常數產生（驗證器會拒絕），必須用 fconst。
@@ -165,7 +170,7 @@ fn rt_helpers() -> Vec<RtHelper> {
         h("mark_persistent", rt::rt_mark_persistent as *const () as usize, vec![i], None),
         h("mk_big", crate::ext::rt_mk_big as *const () as usize, vec![i, i], Some(i)),
         h("pending", rt::rt_pending as *const () as usize, vec![], Some(i)),
-        h("take_io_error", rt::rt_take_io_error as *const () as usize, vec![], Some(i)),
+        h("take_io_error", rt::rt_take_io_error as *const () as usize, vec![i], Some(i)),
         h("fail", rt::rt_fail as *const () as usize, vec![i, i], None),
     ]
 }
@@ -211,8 +216,7 @@ fn callees(body: &FnBody, out: &mut Vec<Name>) {
             | FnBody::SSet { b, .. }
             | FnBody::Inc { b, .. }
             | FnBody::Dec { b, .. }
-            | FnBody::Del { b, .. }
-            | FnBody::MData { b } => cur = b,
+            | FnBody::Del { b, .. } => cur = b,
             FnBody::Case { alts, .. } => {
                 for a in alts {
                     match a {
@@ -248,8 +252,7 @@ fn collect_vars(body: &FnBody, tys: &mut HashMap<VarId, Type>) -> Result<(), Str
             | FnBody::SSet { b, .. }
             | FnBody::Inc { b, .. }
             | FnBody::Dec { b, .. }
-            | FnBody::Del { b, .. }
-            | FnBody::MData { b } => cur = b,
+            | FnBody::Del { b, .. } => cur = b,
             FnBody::Case { alts, .. } => {
                 for a in alts {
                     match a {
@@ -336,9 +339,10 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.fb.ins().brif(p, errb, &[], okb, &[]);
         self.fb.switch_to_block(errb);
         match target {
-            Some(node) => {
+            Some((cidx, node)) => {
                 let blk = self.case_block(node);
-                let e = self.rt_val("take_io_error", &[]);
+                let c = self.fb.ins().iconst(types::I64, cidx as i64);
+                let e = self.rt_val("take_io_error", &[c]);
                 self.fb.ins().jump(blk, &[e]);
             }
             None => {
@@ -547,8 +551,9 @@ impl<'a, 'b> Lower<'a, 'b> {
                 self.rt("del", &[v]);
                 self.lower_body(b)
             }
-            FnBody::MData { b } => self.lower_body(b),
-            FnBody::Case { tid, x, xty, alts } if tid.to_string() == "EStateM.Result" => {
+            FnBody::Case { tid, x, xty, alts }
+                if tid.to_string() == "EStateM.Result" || io_result_error_cidx(alts).is_some() =>
+            {
                 let blk = self.case_block(body);
                 let cur = self.use_var(*x);
                 self.fb.ins().jump(blk, &[cur]);
@@ -1165,7 +1170,6 @@ fn uses_in_body(body: &FnBody, out: &mut HashSet<VarId>) {
                 out.insert(*y);
                 cur = b;
             }
-            FnBody::MData { b } => cur = b,
             FnBody::Case { x, alts, .. } => {
                 out.insert(*x);
                 for a in alts {
@@ -1194,9 +1198,23 @@ fn uses_in_body(body: &FnBody, out: &mut HashSet<VarId>) {
     }
 }
 
-/// 從呼叫之後的程式碼 `b` 找出錯誤的目標：下一個 `case[EStateM.Result]`。
+/// 判斷 case 的分支是否為 IO 結果的分派（4.22 的 `EStateM.Result` 或 4.36 的 `EST.Out`），
+/// 回傳 error 分支的建構子編號。
+fn io_result_error_cidx(alts: &[Alt]) -> Option<u64> {
+    alts.iter().find_map(|a| match a {
+        Alt::Ctor(info, _) => {
+            let n = info.name.to_string();
+            (n.ends_with(".error")
+                && (n.starts_with("EStateM.Result") || n.starts_with("EST.Out")))
+            .then_some(info.cidx)
+        }
+        Alt::Default(_) => None,
+    })
+}
+
+/// 從呼叫之後的程式碼 `b` 找出錯誤的目標：下一個 IO 結果的 case。
 /// 路徑上只允許直線程式碼；若 case 的分支使用了路徑上定義的變數，回傳 None（不攔截）。
-fn find_error_target(b: &FnBody) -> Option<&FnBody> {
+fn find_error_target(b: &FnBody) -> Option<(u64, &FnBody)> {
     let mut defined: HashSet<VarId> = HashSet::new();
     let mut cur = b;
     loop {
@@ -1207,16 +1225,15 @@ fn find_error_target(b: &FnBody) -> Option<&FnBody> {
             }
             FnBody::Inc { b: nb, .. }
             | FnBody::Dec { b: nb, .. }
-            | FnBody::MData { b: nb }
             | FnBody::Del { b: nb, .. }
             | FnBody::Set { b: nb, .. }
             | FnBody::SetTag { b: nb, .. }
             | FnBody::USet { b: nb, .. }
             | FnBody::SSet { b: nb, .. } => cur = nb,
-            FnBody::Case { tid, x, alts, .. } => {
-                if tid.to_string() != "EStateM.Result" {
+            FnBody::Case { x, alts, .. } => {
+                let Some(cidx) = io_result_error_cidx(alts) else {
                     return None;
-                }
+                };
                 // scrutinee 由錯誤路徑重新提供，不算「被跳過的定義」
                 defined.remove(x);
                 let mut used = HashSet::new();
@@ -1228,7 +1245,7 @@ fn find_error_target(b: &FnBody) -> Option<&FnBody> {
                 if used.iter().any(|u| defined.contains(u)) {
                     return None;
                 }
-                return Some(cur);
+                return Some((cidx, cur));
             }
             _ => return None,
         }

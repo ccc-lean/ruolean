@@ -1,6 +1,6 @@
 //! Lean IR（`Lean.IR.Decl` 等）的 Rust 表示與解碼。
 //!
-//! 構造子的標籤（cidx）與欄位順序由 Lean 4.22 的 `Lean.IR` 定義查證（見 `tests/ir.rs`）：
+//! 構造子的標籤（cidx）與欄位順序由 Lean 4.36 的 `Lean.Compiler.IR.Basic` 查證：
 //! - 物件欄位依宣告順序排在前面；`Bool` 等純量欄位排在尾端的純量區（每個 1 位元組）。
 //! - `VarId`、`JoinPointId` 是只有一個欄位的結構，Lean 會直接表示成內部的 `Nat`。
 //! - 沒有欄位的構造子是裝箱純量，值等於其 cidx。
@@ -26,6 +26,10 @@ pub enum IrType {
     Float32,
     Struct { name: Option<Name>, types: Vec<IrType> },
     Union { name: Name, types: Vec<IrType> },
+    /// 標籤指標型別（Lean ≥ 4.36）。
+    Tagged,
+    /// 無值型別（Lean ≥ 4.36）。
+    Void,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -141,10 +145,6 @@ pub enum FnBody {
         x: VarId,
         b: Box<FnBody>,
     },
-    /// 除錯用的中繼資料，語意上等同於 `b`。
-    MData {
-        b: Box<FnBody>,
-    },
     Case {
         tid: Name,
         x: VarId,
@@ -173,6 +173,28 @@ pub enum DeclKind {
 }
 
 // ───────────────────────── 解碼 ─────────────────────────
+
+/// 本檔案支援的最低 Lean 版本（4.36：FnBody 移除 mdata、IRType 加 tagged/void、fdecl 加 DeclInfo）。
+const MIN_LEAN_MINOR: u32 = 36;
+
+/// 檢查 olean 的 Lean 版本；舊版 olean 的 IR 佈局不同，會解碼成錯誤結果。
+fn check_version(o: &Olean) -> Result<()> {
+    let minor: u32 = o
+        .header
+        .lean_version
+        .split('.')
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if minor >= MIN_LEAN_MINOR {
+        Ok(())
+    } else {
+        malformed(format!(
+            "不支援的 Lean 版本 {}（需要 ≥ 4.36）",
+            o.header.lean_version
+        ))
+    }
+}
 
 fn malformed<T>(msg: impl Into<String>) -> Result<T> {
     Err(OleanError::Malformed(msg.into()))
@@ -264,6 +286,8 @@ fn decode_type(o: &Olean, v: u64) -> Result<IrType> {
             name: read_name(o, field(&fs, 0)?)?,
             types: decode_types(o, field(&fs, 1)?)?,
         },
+        12 => IrType::Tagged,
+        13 => IrType::Void,
         t => return malformed(format!("IRType 的標籤異常: {t}")),
     })
 }
@@ -366,7 +390,6 @@ enum Open {
     Inc { x: VarId, n: u64, checked: bool, persistent: bool },
     Dec { x: VarId, n: u64, checked: bool, persistent: bool },
     Del { x: VarId },
-    MData,
 }
 
 impl Open {
@@ -381,7 +404,6 @@ impl Open {
             Open::Inc { x, n, checked, persistent } => FnBody::Inc { x, n, checked, persistent, b },
             Open::Dec { x, n, checked, persistent } => FnBody::Dec { x, n, checked, persistent, b },
             Open::Del { x } => FnBody::Del { x, b },
-            Open::MData => FnBody::MData { b },
         }
     }
 }
@@ -389,6 +411,7 @@ impl Open {
 /// 解碼 FnBody。沿著 continuation 的鏈以迴圈走訪（不遞迴），
 /// 所以即使函式本體有數萬條指令，棧深度也不會隨之增加；只有 case 的分支與 join point 的本體會遞迴。
 pub fn decode_body(o: &Olean, v: u64) -> Result<FnBody> {
+    check_version(o)?;
     let mut chain: Vec<Open> = Vec::new();
     let mut cur = v;
     let tail: FnBody = loop {
@@ -470,10 +493,6 @@ pub fn decode_body(o: &Olean, v: u64) -> Result<FnBody> {
                 f(1)?
             }
             9 => {
-                chain.push(Open::MData);
-                f(1)?
-            }
-            10 => {
                 // case 是結尾節點：分支各自遞迴，之後不再有鏈
                 break FnBody::Case {
                     tid: read_name(o, f(0)?)?,
@@ -486,9 +505,9 @@ pub fn decode_body(o: &Olean, v: u64) -> Result<FnBody> {
                         .collect::<Result<Vec<_>>>()?,
                 };
             }
-            11 => break FnBody::Ret(decode_arg(o, f(0)?)?),
-            12 => break FnBody::Jmp(decode_var(o, f(0)?)?, decode_args(o, f(1)?)?),
-            13 => break FnBody::Unreachable,
+            10 => break FnBody::Ret(decode_arg(o, f(0)?)?),
+            11 => break FnBody::Jmp(decode_var(o, f(0)?)?, decode_args(o, f(1)?)?),
+            12 => break FnBody::Unreachable,
             t => return malformed(format!("FnBody 的標籤異常: {t}")),
         };
         cur = next;
@@ -503,15 +522,18 @@ pub fn decode_body(o: &Olean, v: u64) -> Result<FnBody> {
 
 /// 解碼一個 `Lean.IR.Decl`。
 pub fn decode_decl(o: &Olean, v: u64) -> Result<Decl> {
+    check_version(o)?;
     let (tag, fs, _) = parts(o, v)?;
     let f = |i| field(&fs, i);
     match tag {
+        // fdecl：第 5 欄 DeclInfo（sorryDep?、maxJp、maxVar）忽略
         0 => Ok(Decl {
             name: read_name(o, f(0)?)?,
             params: decode_params(o, f(1)?)?,
             result: decode_type(o, f(2)?)?,
             kind: DeclKind::Fn(decode_body(o, f(3)?)?),
         }),
+        // extern：多出的 ExternAttrData 欄位忽略
         1 => Ok(Decl {
             name: read_name(o, f(0)?)?,
             params: decode_params(o, f(1)?)?,
@@ -539,6 +561,8 @@ impl fmt::Display for IrType {
             IrType::Float32 => write!(f, "float32"),
             IrType::Struct { .. } => write!(f, "struct"),
             IrType::Union { .. } => write!(f, "union"),
+            IrType::Tagged => write!(f, "tagged"),
+            IrType::Void => write!(f, "void"),
         }
     }
 }
@@ -619,9 +643,6 @@ fn write_body(f: &mut fmt::Formatter<'_>, body: &FnBody, indent: usize) -> fmt::
             }
             FnBody::Del { x, b } => {
                 writeln!(f, "{pad}del x_{x};")?;
-                cur = b;
-            }
-            FnBody::MData { b } => {
                 cur = b;
             }
             FnBody::Case { tid, x, alts, .. } => {

@@ -8,13 +8,8 @@ use ruolean::name::parse_name;
 use ruolean::rt::{alloc_array, alloc_string, box_nat, is_scalar, rc_of, rd, string_of, unbox, rt_inc};
 use std::path::PathBuf;
 
-fn lib_dir() -> Option<PathBuf> {
-    let dir = std::env::var("LEAN_LIB").map(PathBuf::from).unwrap_or_else(|_| {
-        PathBuf::from(std::env::var("HOME").unwrap_or_default())
-            .join(".elan/toolchains/leanprover--lean4---v4.22.0/lib/lean")
-    });
-    dir.join("Init").is_dir().then_some(dir)
-}
+mod common;
+use common::lib_dir;
 
 fn samples_olean() -> Option<PathBuf> {
     let p = std::env::var("RUOLEAN_SAMPLES_OLEAN").map(PathBuf::from).unwrap_or_else(|_| {

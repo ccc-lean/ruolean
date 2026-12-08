@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 lake build                                   # 產生 Samples.olean（使用 lean-toolchain 指定的版本）
-# lean 會把警告印到 stdout；只保留 TSV 行（含 tab 的行）
-LEAN_PATH=".lake/build/lib/lean" lean DiffGen.lean | grep -P '\t' > ../tests/golden/samples.tsv
+# lean 會把警告印到 stdout；只保留 TSV 行（含 tab 的行；BSD grep 沒有 -P，改用 awk）
+LEAN_PATH=".lake/build/lib/lean" lean DiffGen.lean | awk '/\t/' > ../tests/golden/samples.tsv
 echo "寫入 $(wc -l < ../tests/golden/samples.tsv) 個案例到 tests/golden/samples.tsv"
 echo "Lean 版本: $(lean --version)"

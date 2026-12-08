@@ -4,8 +4,8 @@
 
 ## 目前狀態
 
-- **Linux（Lean 4.22.0，rustc 1.75 沙盒）**：`cargo test` 全部通過。
-- **macOS（Lean 4.36.0，arm64）**：尚未通過。`lake build` 與 olean 讀取正常，IR 解碼失敗，原因見下方「已知的 4.36 差異」。
+- **macOS（Lean 4.36.0，arm64）**：`cargo test` 全部通過（40 個測試，含 220 個差分案例）。
+- 只支援 Lean 4.36 的 olean（IR 標籤與欄位佈局依 4.36 查證；較舊版本會在解碼時報錯）。
 
 ## 需求
 
@@ -16,7 +16,8 @@
 
 ```bash
 (cd samples && lake build)                  # 產生 samples/.lake/build/lib/lean/Samples.olean
-export LEAN_LIB="$(lean --print-libdir)"    # 未設定時預設為 elan 的 v4.22.0 路徑
+(cd samples && ./gen-golden.sh)             # 重新產生差分測試的期望值（Lean 版本變更時）
+export LEAN_LIB="$(lean --print-libdir)"    # 未設定時預設為 elan 的 v4.36.0 路徑
 cargo test
 ```
 
@@ -39,32 +40,35 @@ ruolean run <目錄或olean>... <函式> [自然數參數...]   # JIT 執行
 |---|---|
 | `src/olean.rs` | olean 檔頭與物件圖（含 mpz） |
 | `src/name.rs`, `src/module.rs` | `Name`、`ModuleData` 解碼 |
-| `src/ir.rs` | IR 資料結構與解碼（標籤與欄位順序依 Lean 4.22 定義） |
+| `src/ir.rs` | IR 資料結構與解碼（標籤與欄位順序依 Lean 4.36 的 `Lean.Compiler.IR.Basic`） |
 | `src/rt.rs` | 執行期物件模型（佈局同 `lean.h`）、引用計數、錯誤旗標 |
 | `src/ext.rs` | 外部函式的 Rust 實作（Nat/大數、UInt、Float、String、Array、List、IO、Name） |
 | `src/lower.rs` | IR → Cranelift 降階與 JIT 編譯（含內嵌 inc/dec、錯誤檢查、stub） |
-| `tests/` | `ir.rs`、`ir_display.rs`（olean 與 IR 結構）、`jit.rs`、`run.rs`（JIT 差分測試） |
+| `tests/` | `ir.rs`、`ir_display.rs`（olean 與 IR 結構）、`jit.rs`、`run.rs`（JIT 差分測試）、`common/mod.rs` |
+| `examples/` | 除錯工具：`probe`（物件圖）、`shape`（IR 條目形狀）、`finddecl`（查宣告） |
 | `samples/` | 測試用的 Lean 函式與其 lakefile（toolchain: v4.36.0） |
 
-## 已知的 4.36 差異（待處理）
+## Lean 4.36 的 IR 佈局（與 4.22 的差異）
 
-在 Mac（Lean 4.36.0）上執行 `cargo test`，IR 解碼出現兩個錯誤：
+`src/ir.rs` 依 Lean 4.36 的 `Lean.Compiler.IR.Basic` 查證：
 
-1. `IRType 的標籤異常: 12`：4.36 的 `IRType` 多了構造子（tag 12）。需要用 Lean 查出 4.36 所有 IR 構造子的 cidx 與欄位數，再更新 `src/ir.rs`。
-2. `無法辨識的 Name 物件`：`Init/Sym/Simp/SimprocDSL.olean` 中有 `Name` 的物件標籤不是 1 或 2。錯誤訊息會顯示實際的物件種類，需要先確認是什麼。
-
-測試裡寫死的數字（932、26681、12311，見 `tests/ir.rs`）是 4.22 的值，4.36 需要改成依版本計算或改為只檢查「全部能解碼」。
-
-建議的查法（在 Mac 上）：
+- `IRType` 加了 `tagged`（12）與 `void`（13）。
+- `FnBody` 移除了 `mdata`，`case`/`ret`/`jmp`/`unreachable` 整體前移為 9–12。
+- `Decl.fdecl` 加了第 5 欄 `DeclInfo`（`sorryDep?`、`maxJp`、`maxVar`，解碼時忽略）。
+- 執行期語意變更：`EStateM` 改為 `EST`（`EST.Out.ok`/`.error`，world 是 `Void`，執行期被消去，
+  所以 `IO.getStdout` 直接回傳 `Stream`、IO 結果建構子只剩 1 個欄位）。
+- `case` 的 `tid` 不再是型別名稱（變成 `obj`/`tobj`/純量型別名）；try/catch 攔截改以
+  分支的建構子名稱（`EST.Out.error`）辨識。
+- `String.trim` 已從核心移除（`String.Slice` 取代），samples 不再涵蓋。
 
 ```bash
-cargo build && ./target/debug/ruolean ir-check "$LEAN_LIB/Init" 2>&1 | head -5
+cargo build && ./target/debug/ruolean ir-check "$LEAN_LIB/Init" 2>&1 | tail -3
 ```
 
 ## 已知的 Apple arm64 注意事項
 
-- Apple arm64 的 ABI 要求呼叫端把小於 32 位元的整數參數做擴充。目前生成的簽名沒有標註 `uext`/`sext`，在 Linux 上沒有問題，在 Apple 上可能出錯。需要實機驗證。
-- JIT 記憶體的寫入/執行切換（`MAP_JIT`）在 Apple Silicon 上需要確認 `cranelift-jit` 的行為。
+- Apple arm64 的 ABI 要求呼叫端把小於 32 位元的整數參數做擴充。目前生成的簽名沒有標註 `uext`/`sext`；實機上差分測試全綠，但理論上仍有風險。
+- JIT 記憶體的寫入/執行切換（`MAP_JIT`）在 Apple Silicon 上目前運作正常（cranelift-jit 0.104）。
 
 ## 除錯經驗
 
@@ -74,6 +78,19 @@ cargo build && ./target/debug/ruolean ir-check "$LEAN_LIB/Init" 2>&1 | head -5
 - `RUOLEAN_TRACE=1 cargo test ... -- --nocapture` 會印出測試中每個被編譯的函式名稱。
 
 ## 版本紀錄
+
+- **v0.4（完成）：Lean 4.36 支援（macOS arm64 全綠）**
+  - IR 解碼改依 4.36 佈局（見上方「Lean 4.36 的 IR 佈局」），`ir-check` 在 4.36 的
+    Init/Std/Lean/Lake 共 2,581 個模組、113,702 條 IR 宣告全部解碼成功。
+  - 舊版（4.22）olean 會在解碼時明確報錯，不再默默解錯。
+  - 新增外部函式：`String.toListImpl`、`String.ofList`、`String.decodeChar`、`String.Pos.set`
+    （`Pos`/`Pos.Raw` 的單欄位包裝被 Lean 的最佳化消去，位置直接以位元組偏移的 `Nat` 傳入）。
+  - IO 入口改為 4.36 語意：`IO.getStdout` 等直接回傳 `Stream`；`EST.Out.ok`/`.error`
+    只剩值欄位（world 是 `Void`）。
+  - try/catch 攔截改以分支的建構子名稱辨識（`EST.Out.error`），並用該分支的 cidx 具體化錯誤。
+  - samples 移除 `String.trim` 案例（4.36 已從核心移除）；golden 以 4.36.0 重新產生（220 案例）。
+  - `gen-golden.sh` 改用 `awk`（macOS 的 BSD grep 沒有 `-P`）。
+  - 測試的 LEAN_LIB 預設路徑改為 v4.36.0；`tests/ir.rs` 的寫死數字改為 4.36 的值（889）。
 
 - **v0.3（完成）：try/catch 攔截執行期錯誤**
   - 執行期錯誤（例如 `Nat.pow` 指數過大）原本只設定旗標並向上傳播，不經過 Lean 的 `case`，所以 `try/catch` 攔不到。
@@ -108,5 +125,6 @@ cargo build && ./target/debug/ruolean ir-check "$LEAN_LIB/Init" 2>&1 | head -5
 
 - 核心 Init 函式的覆蓋仍有限（List/String/Array 的常用函式已涵蓋，`Float32` 與其餘 Init 函式尚未）。
 
-- `Float32` 的外部函式只做了部分，`Struct`/`Union` 尚未支援（Lean 4.22 的 olean 中沒有出現）。
+- `Float32` 的外部函式只做了部分，`Struct`/`Union` 尚未支援（4.36 的 olean 中未出現）。
 - 核心 `List`、`String`、`Array` 函式在 IR 中多為 `extern`，差分測試覆蓋仍然有限。
+- 4.36 的 `String.Slice` 型別尚未支援（`String.trimAscii` 等回傳 Slice 的函式無法編譯）。

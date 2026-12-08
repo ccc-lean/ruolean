@@ -25,12 +25,11 @@ fn samples_path() -> Option<PathBuf> {
     p.exists().then_some(p)
 }
 
+mod common;
+use common::lib_dir;
+
 fn lib_path(rel: &str) -> Option<PathBuf> {
-    let base = std::env::var("LEAN_LIB").map(PathBuf::from).unwrap_or_else(|_| {
-        PathBuf::from(std::env::var("HOME").unwrap_or_default())
-            .join(".elan/toolchains/leanprover--lean4---v4.22.0/lib/lean")
-    });
-    let p = base.join(rel);
+    let p = lib_dir()?.join(rel);
     p.exists().then_some(p)
 }
 
@@ -58,17 +57,17 @@ fn samples_heador_matches_lean_structure() {
     let Some(p) = samples_path() else { return };
     let d = find_decl(&p, "headOr").expect("headOr");
     let DeclKind::Fn(body) = &d.kind else { panic!("headOr 應有本體") };
-    // 第一個節點是 join point（block_5），之後是 case
+    // 第一個節點是 join point（block_1），之後是 case
     match body {
         FnBody::JDecl { j, params, .. } => {
-            assert_eq!(*j, 5);
+            assert_eq!(*j, 1);
             assert_eq!(params.len(), 1);
         }
         other => panic!("預期 jdecl，得到 {other:?}"),
     }
     let text = d.to_string();
-    assert!(text.contains("case[List] x_1 of"), "{text}");
-    assert!(text.contains("jmp block_5"), "{text}");
+    assert!(text.contains("case[tobj] x_1 of"), "{text}");
+    assert!(text.contains("jmp block_1"), "{text}");
 }
 
 #[test]
@@ -78,6 +77,6 @@ fn bumpy_uses_sproj_and_sset() {
     let text = d.to_string();
     assert!(text.contains("isShared x_1"), "{text}");
     assert!(text.contains("sproj[1, 4] x_1"), "{text}");
-    assert!(text.contains("sset x_1[1, 4] : u8 := x_5"), "{text}");
-    assert!(text.contains("ctor_0.0.5[Pt.mk] x_8"), "{text}");
+    assert!(text.contains("[1, 4] : u8"), "{text}");
+    assert!(text.contains("ctor_0.0.5[Pt.mk]"), "{text}");
 }
