@@ -375,24 +375,10 @@ extern "C" fn f32_to_f64(a: f32) -> f64 {
 extern "C" fn f64_to_f32(a: f64) -> f32 {
     a as f32
 }
-/// 讀取 Int 的值（4.36 執行期表示：小整數是 box 的 32 位元二補數；大整數是 mpz）。
+/// 讀取 Int 的值（飽和到 i64；表示法見 `prim::int_of`）。
 fn int_big(o: u64) -> i64 {
-    if is_scalar(o) {
-        return (unbox(o) as u32) as i32 as i64;
-    }
-    let t = unsafe { tag_of(o) };
-    if t == TAG_MPZ {
-        let b = nat_big(o);
-        return b.to_i64().unwrap_or(i64::MAX);
-    }
-    // 大整數的建構子包裝：tag 1 = 負值（negSucc 類），欄位 0 是 mpz
-    let b = nat_big(unsafe { rd(o, 8) });
-    let v = b.to_i64().unwrap_or(i64::MAX);
-    if t == 1 {
-        -v
-    } else {
-        v
-    }
+    let v = crate::prim::int_of(o);
+    v.to_i64().unwrap_or(if v.sign() == num_bigint::Sign::Minus { i64::MIN } else { i64::MAX })
 }
 
 extern "C" fn f32_scale_b(a: f32, n: u64) -> f32 {
@@ -736,10 +722,9 @@ extern "C" fn str_get_utf8_byte(s: u64, i: u64, _h: u64) -> u8 {
 }
 
 /// 4.36 的 `Array.getInternalBorrowed (t) (arr) (i) (p)`：借用版元素讀取（參數都是借用）。
+/// 借用回傳：IR 在使用結果前會自己 `inc`（同 lean_array_get_borrowed），這裡不能再加。
 extern "C" fn arr_get_internal_borrowed(_t: u64, a: u64, i: u64, _p: u64) -> u64 {
-    let e = unsafe { rd(a, 24 + 8 * nat_sat(i)) };
-    rt_inc(e, 1);
-    e
+    unsafe { rd(a, 24 + 8 * nat_sat(i)) }
 }
 
 // ───────────────────── IO.Ref（ST.Prim.Ref，4.36） ─────────────────────
@@ -869,7 +854,7 @@ fn arr_push_owned(a: u64, v: u64) -> u64 {
             }
             wr(n, 24 + 8 * size as u64, v);
             wr(n, 8, size as u64 + 1);
-            rt_del(a);
+            rt_del(a, c"ext".as_ptr() as u64);
             n
         } else {
             let elems = arr_elems(a);
@@ -1518,6 +1503,12 @@ extern "C" fn io_error_to_string(e: u64) -> u64 {
 /// 依 Lean 宣告名稱查找實作；找不到回傳 None。
 pub fn lookup(name: &str) -> Option<usize> {
     if let Some(p) = uint_lookup(name) {
+        return Some(p);
+    }
+    if let Some(p) = crate::task::lookup(name) {
+        return Some(p);
+    }
+    if let Some(p) = crate::prim::lookup(name) {
         return Some(p);
     }
     Some(match name {

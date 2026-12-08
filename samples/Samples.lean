@@ -172,3 +172,39 @@ def f32exp (a : Float32) : Float32 := Float32.exp a
 def f32log (a : Float32) : Float32 := Float32.log a
 def f32pow (a b : Float32) : Float32 := Float32.pow a b
 def f32fma (a b c : Float32) : Float32 := Float32.fma a b c
+
+-- v1.4：Task API、IO.sleep、IO.FS.readFile
+def sumTo' (n : Nat) : Nat := Id.run do
+  let mut s := 0
+  for i in [0:n+1] do s := s + i
+  return s
+
+/-- 4 個背景 Task 各算一段，IO.wait 收集結果。 -/
+def taskSum (n : Nat) : IO Nat := do
+  let ts ← (List.range 4).mapM fun k => IO.asTask (prio := .dedicated) do
+    IO.sleep 10
+    return sumTo' (n * (k + 1))
+  let mut total := 0
+  for t in ts do
+    match ← IO.wait t with
+    | .ok v => total := total + v
+    | .error e => throw e
+  return total
+
+/-- 純 Task：spawn / map / bind / get。 -/
+def taskPure (n : Nat) : Nat :=
+  let t := Task.spawn fun _ => sumTo' n
+  let u := t.map (· + 1)
+  let w := u.bind fun x => Task.spawn fun _ => x * 2
+  w.get
+
+/-- Task 中拋出的錯誤轉成 Except.error。 -/
+def taskError : IO String := do
+  let t ← IO.asTask (throw (IO.userError "boom") : IO Nat)
+  match ← IO.wait t with
+  | .ok _ => return "ok?"
+  | .error e => return s!"caught {e}"
+
+/-- 讀檔（長度）。 -/
+def readLen (path : String) : IO Nat := do
+  return (← IO.FS.readFile path).length

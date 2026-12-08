@@ -146,7 +146,8 @@ fn collect_oleans(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
         let path = entry?.path();
         if path.is_dir() {
             collect_oleans(&path, out)?;
-        } else if path.extension().is_some_and(|e| e == "olean") {
+        } else if path.extension().is_some_and(|e| e == "olean" || e == "ir") {
+            // 4.36 模組系統：完整 IR 在 `.ir` 檔（與 `.ir.sig` 組成兩段式檔案）
             out.push(path);
         }
     }
@@ -191,13 +192,18 @@ fn run_entry(args: &[String]) -> AnyResult {
     let mut prog = Program::new();
     let mut i = 0;
     while i < rest.len() && (rest[i].ends_with(".olean") || Path::new(rest[i]).is_dir()) {
-        let p = Path::new(rest[i]);
+        i += 1;
+    }
+    // olean 檔自動載入其 import（搜尋 LEAN_PATH、LEAN_LIB 與檔案所在的 lake 建置目錄）
+    let files: Vec<&Path> = rest[..i].iter().map(|a| Path::new(a.as_str())).filter(|p| !p.is_dir()).collect();
+    let search = ruolean::lower::default_search_path(&files);
+    for a in &rest[..i] {
+        let p = Path::new(a.as_str());
         if p.is_dir() {
             prog.add_dir(p)?;
         } else {
-            prog.add_olean(p)?;
+            prog.add_olean_with_deps(p, &search)?;
         }
-        i += 1;
     }
     let entry_name = rest.get(i).ok_or("缺少函式名稱")?;
     let entry = parse_name(entry_name);

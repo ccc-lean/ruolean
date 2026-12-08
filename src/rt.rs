@@ -111,6 +111,8 @@ pub const TAG_CLOSURE: u8 = 245;
 pub const TAG_ARRAY: u8 = 246;
 pub const TAG_STRING: u8 = 249;
 pub const TAG_MPZ: u8 = 250;
+/// Task 物件（與 lean.h 的 LeanTask 相同編號）；欄位 @8 是 `Box<TaskState>` 的指標。
+pub const TAG_TASK: u8 = 252;
 const PREFIX: usize = 8;
 pub const MAX_SMALL_NAT: u64 = (1u64 << 63) - 1;
 
@@ -284,6 +286,12 @@ unsafe fn release(root: u64) {
             for i in 0..rd(o, 8) {
                 kids.push(rd(o, 24 + 8 * i));
             }
+        } else if tag == TAG_TASK {
+            // 最後一個引用：工作執行緒已結束（它持有一個引用），取出結果值
+            let st = Box::from_raw(rd(o, 8) as *mut TaskState);
+            if let Some(v) = st.value.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                kids.push(v);
+            }
         }
         free_obj(o);
         for &c in &kids {
@@ -351,7 +359,20 @@ pub extern "C" fn rt_dec(o: u64) {
 }
 
 /// 只釋放物件本身，不處理子值（對應 `lean_free_object`）。
-pub extern "C" fn rt_del(o: u64) {
+/// IR 的 `del x`：直接釋放物件本身（欄位已由 reset 處理）。`at` 是所在函式名（C 字串）。
+/// 4.36 的 reset/reuse 在物件共享時會把 `◾`（裝箱的 0）傳進 join point 後照樣 `del`，
+/// 所以純量必須是無作用。
+pub extern "C" fn rt_del(o: u64, at: u64) {
+    #[cfg(any(debug_assertions, feature = "rc-debug"))]
+    if o == 0 {
+        let f = unsafe { std::ffi::CStr::from_ptr(at as *const std::ffi::c_char) };
+        eprintln!("rt_del(0x{o:x})：不是堆積物件（在 {f:?}）");
+        std::process::abort();
+    }
+    let _ = at;
+    if is_scalar(o) {
+        return;
+    }
     unsafe { free_obj(o) }
 }
 
@@ -537,4 +558,49 @@ pub fn io_error_message(r: u64) -> String {
             format!("<IO 錯誤 tag={}>", tag_of(err))
         }
     }
+}
+
+// ───────────────────── Task ─────────────────────
+
+/// Task 的共享狀態：結果值（擁有一個引用）與等待用的條件變數。
+pub struct TaskState {
+    value: std::sync::Mutex<Option<u64>>,
+    cv: std::sync::Condvar,
+}
+
+/// 建立 Task 物件；`value` 為 Some 時是已完成的 Task（`Task.pure`）。引用計數為 1。
+pub unsafe fn alloc_task(value: Option<u64>) -> u64 {
+    let o = alloc_obj(16);
+    set_hdr(o, 1, 0, 0, TAG_TASK);
+    let st = Box::new(TaskState { value: std::sync::Mutex::new(value), cv: std::sync::Condvar::new() });
+    wr(o, 8, Box::into_raw(st) as u64);
+    o
+}
+
+unsafe fn task_state<'a>(t: u64) -> &'a TaskState {
+    &*(rd(t, 8) as *const TaskState)
+}
+
+/// 設定 Task 的結果（擁有 v）並喚醒等待者。
+pub unsafe fn task_complete(t: u64, v: u64) {
+    let st = task_state(t);
+    *st.value.lock().unwrap_or_else(|e| e.into_inner()) = Some(v);
+    st.cv.notify_all();
+}
+
+/// 等待 Task 完成，回傳結果（借用：回傳值未增加引用計數）。
+pub unsafe fn task_wait(t: u64) -> u64 {
+    let st = task_state(t);
+    let mut g = st.value.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if let Some(v) = *g {
+            return v;
+        }
+        g = st.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Task 是否已完成（不阻塞）。
+pub unsafe fn task_done(t: u64) -> bool {
+    task_state(t).value.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }

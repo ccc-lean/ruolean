@@ -12,4 +12,6 @@ pub mod module;
 pub mod name;
 pub mod native;
 pub mod olean;
+pub mod prim;
 pub mod rt;
+pub mod task;

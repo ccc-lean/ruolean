@@ -18,7 +18,9 @@ case "$(uname)" in Darwin) EXT=dylib ;; *) EXT=so ;; esac
 (cd "$ROOT" && cargo build -q $CARGO_FLAGS)
 (cd "$ROOT/nativert" && cargo build -q $CARGO_FLAGS)
 
-# 範例以專案根目錄為工作目錄（Progress 會讀 examples/progress/page.html）
+# 範例以專案根目錄為工作目錄（Progress 會讀 examples/progress/page.html）；
+# 依賴（GUI、Init、Lean.Data.Json …）由 olean 的 import 自動載入
 cd "$LEANGUI_DIR"
+export LEAN_LIB
 exec "$ROOT/target/$PROFILE/ruolean" run --native "$ROOT/nativert/target/$PROFILE/libruolean_compat.$EXT" \
-  "$LEAN_LIB/Init" "$P/GUI/Native.olean" "$P/GUI.olean" "$P/examples/$EXAMPLE.olean" main
+  "$P/examples/$EXAMPLE.olean" main

@@ -35,6 +35,8 @@ pub struct Program {
     decls: HashMap<Name, Decl>,
     /// extern 宣告 → `@[extern "…"]` 指定的 C 符號名
     extern_syms: HashMap<Name, String>,
+    /// 已載入的 olean（正規化路徑），避免重複載入
+    loaded: HashSet<std::path::PathBuf>,
 }
 
 impl Program {
@@ -43,7 +45,31 @@ impl Program {
     }
 
     /// 載入一個 olean 檔的 IR 宣告，回傳宣告數。
+    /// Lean 4.36 的模組系統把完整 IR 放在同名的 `.ir` 檔（`.olean` 多半只剩無本體的簽名），
+    /// 若 `.ir` 存在就一併載入並覆蓋。
     pub fn add_olean(&mut self, path: &Path) -> Result<usize, String> {
+        let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if !self.loaded.insert(key) {
+            return Ok(0);
+        }
+        let n = self.add_ir_file(path)?;
+        if path.extension().is_some_and(|x| x == "olean") {
+            let ir = path.with_extension("ir");
+            if ir.exists() {
+                return self.add_ir_file_with(&ir, true);
+            }
+        }
+        Ok(n)
+    }
+
+    fn add_ir_file(&mut self, path: &Path) -> Result<usize, String> {
+        self.add_ir_file_with(path, false)
+    }
+
+    /// 載入單一模組檔案（`.olean` 或 `.ir`）的 IR 宣告。
+    /// `keep_native`：已有內建原生實作（`ext::lookup`）的 extern 不被 `.ir` 的本體取代——
+    /// 原生版本已經過差分測試，且本體常會用到更底層、尚未實作的 runtime 原語。
+    fn add_ir_file_with(&mut self, path: &Path, keep_native: bool) -> Result<usize, String> {
         let olean = Olean::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let m = ModuleData::parse(&olean).map_err(|e| format!("{}: {e}", path.display()))?;
         let Some(entries) = m.ir_decl_entries() else {
@@ -59,9 +85,50 @@ impl Program {
                     self.extern_syms.insert(d.name.clone(), sym);
                 }
             }
+            if keep_native
+                && self.decls.get(&d.name).is_some_and(|o| matches!(o.kind, DeclKind::Extern))
+                && ext::lookup(&d.name.to_string()).is_some()
+            {
+                continue;
+            }
             self.decls.insert(d.name.clone(), d);
         }
         Ok(addrs.len())
+    }
+
+    /// 載入一個 olean 及其所有（遞迴的）`import`，在 `search` 的各個根目錄中找
+    /// `A/B/C.olean`。依賴先於被依賴者載入。回傳載入的模組數。
+    pub fn add_olean_with_deps(&mut self, path: &Path, search: &[std::path::PathBuf]) -> Result<usize, String> {
+        // 後序 DFS：先收集順序，再依序載入
+        let mut order: Vec<std::path::PathBuf> = Vec::new();
+        let mut seen: HashSet<std::path::PathBuf> = HashSet::new();
+        let mut stack: Vec<(std::path::PathBuf, bool)> = vec![(path.to_path_buf(), false)];
+        while let Some((p, expanded)) = stack.pop() {
+            let key = p.canonicalize().unwrap_or_else(|_| p.clone());
+            if expanded {
+                order.push(p);
+                continue;
+            }
+            if !seen.insert(key.clone()) || self.loaded.contains(&key) {
+                continue;
+            }
+            stack.push((p.clone(), true));
+            let olean = Olean::open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+            let m = ModuleData::parse(&olean).map_err(|e| format!("{}: {e}", p.display()))?;
+            for imp in m.imports.iter().rev() {
+                let rel = module_rel_path(&imp.module);
+                let found = search.iter().map(|r| r.join(&rel)).find(|c| c.exists());
+                match found {
+                    Some(c) => stack.push((c, false)),
+                    None => return Err(format!("{}: 找不到依賴模組 {}（搜尋路徑：{:?}）", p.display(), imp.module, search)),
+                }
+            }
+        }
+        let count = order.len();
+        for p in order {
+            self.add_olean(&p)?;
+        }
+        Ok(count)
     }
 
     /// 遞迴載入目錄下所有 olean。
@@ -96,6 +163,41 @@ impl Program {
     pub fn extern_symbol(&self, n: &Name) -> String {
         self.extern_syms.get(n).cloned().unwrap_or_else(|| n.to_string())
     }
+}
+
+/// 模組名 `A.B.C` → 相對路徑 `A/B/C.olean`。
+fn module_rel_path(m: &Name) -> std::path::PathBuf {
+    let mut p = std::path::PathBuf::new();
+    for c in &m.0 {
+        match c {
+            crate::name::Component::Str(s) => p.push(s),
+            crate::name::Component::Num(n) => p.push(n.to_string()),
+        }
+    }
+    p.set_extension("olean");
+    p
+}
+
+/// 預設的模組搜尋路徑：`LEAN_PATH`（冒號分隔）、`LEAN_LIB`（或 elan 的 v4.36.0 工具鏈），
+/// 以及每個給定 olean 檔所在的 `…/build/lib/lean` 根目錄（lake 專案）。
+pub fn default_search_path(files: &[&Path]) -> Vec<std::path::PathBuf> {
+    let mut v: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(lp) = std::env::var("LEAN_PATH") {
+        v.extend(lp.split(':').filter(|s| !s.is_empty()).map(std::path::PathBuf::from));
+    }
+    let lib = std::env::var("LEAN_LIB").map(std::path::PathBuf::from).unwrap_or_else(|_| {
+        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+            .join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean")
+    });
+    v.push(lib);
+    for f in files {
+        let f = f.canonicalize().unwrap_or_else(|_| f.to_path_buf());
+        if let Some(root) = f.ancestors().find(|a| a.ends_with("build/lib/lean")) {
+            v.push(root.to_path_buf());
+        }
+    }
+    v.dedup();
+    v
 }
 
 fn collect_oleans(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
@@ -179,7 +281,7 @@ fn rt_helpers() -> Vec<RtHelper> {
         h("alloc_ctor", rt::rt_alloc_ctor as *const () as usize, vec![i, i, i], Some(i)),
         h("inc", rt::rt_inc as *const () as usize, vec![i, i], None),
         h("dec", rt::rt_dec as *const () as usize, vec![i], None),
-        h("del", rt::rt_del as *const () as usize, vec![i], None),
+        h("del", rt::rt_del as *const () as usize, vec![i, i], None),
         h("reset", rt::rt_reset as *const () as usize, vec![i, i], Some(i)),
         h("reuse", rt::rt_reuse as *const () as usize, vec![i, i, i, i, i], Some(i)),
         h("closure", rt::rt_closure as *const () as usize, vec![i, i, i], Some(i)),
@@ -586,7 +688,10 @@ impl<'a, 'b> Lower<'a, 'b> {
             }
             FnBody::Del { x, b } => {
                 let v = self.use_var(*x);
-                self.rt("del", &[v]);
+                // 第二個參數：所在函式名（除錯模式下錯誤的 del 會印出來）
+                let name: &'static str = Box::leak(format!("{}\0", self.self_name).into_boxed_str());
+                let w = self.fb.ins().iconst(types::I64, name.as_ptr() as i64);
+                self.rt("del", &[v, w]);
                 self.lower_body(b)
             }
             FnBody::Case { tid, x, xty, alts }
@@ -895,11 +1000,19 @@ fn define_getter(
         fb.append_block_param(done, t);
         let comp = fb.create_block();
         fb.switch_to_block(entry);
+        // 多執行緒（Task）可能同時第一次取值：先讀旗標、fence（acquire）後才讀值；
+        // 寫入端先寫值、fence（release）後才設旗標。兩個執行緒同時計算時各自得到有效值
+        //（值已標為永久物件，晚到的那份只是不被快取）。
         let fa = fb.ins().iconst(i, flag_addr);
         let flag = fb.ins().load(i, MemFlagsData::trusted(), fa, 0);
         let va = fb.ins().iconst(i, val_addr);
+        let hit = fb.create_block();
+        fb.ins().brif(flag, hit, &[], comp, &[]);
+
+        fb.switch_to_block(hit);
+        fb.ins().fence();
         let cached = fb.ins().load(t, MemFlagsData::trusted(), va, 0);
-        fb.ins().brif(flag, done, &[cached.into()], comp, &[]);
+        fb.ins().jump(done, &[cached.into()]);
 
         fb.switch_to_block(comp);
         let bref = module.declare_func_in_func(body_id, fb.func);
@@ -923,6 +1036,7 @@ fn define_getter(
             fb.ins().call(r, &[v]);
         }
         fb.ins().store(MemFlagsData::trusted(), v, va, 0);
+        fb.ins().fence();
         let one = fb.ins().iconst(i, 1);
         fb.ins().store(MemFlagsData::trusted(), one, fa, 0);
         fb.ins().jump(done, &[v.into()]);

@@ -1,6 +1,6 @@
 # ruolean 版本計劃（Roadmap）
 
-> 更新日期：2026-12-09。基於 v1.3（macOS/Lean 4.36.0/arm64 全綠，Cranelift 0.138，
+> 更新日期：2026-12-09。基於 v1.4（macOS/Lean 4.36.0/arm64 全綠，Cranelift 0.138，
 > 已能以 JIT 執行 leangui 的 GUI 應用）。細節與背景見 `README.md` 的「版本紀錄」與「未完成的項目」。
 
 ## 現況摘要
@@ -9,8 +9,9 @@
   執行期物件模型（引用計數、錯誤旗標）、核心 extern 原生實作（Nat/大數/UInt/Float/String/Array/List/IO/Name）、
   名稱雜湊與 Lean 一致、差分測試框架（469 案例）、try/catch 錯誤攔截（4.36 的 `EST.Out` 語意）、
   macOS Apple arm64（arm64 ABI 與 MAP_JIT 實機驗證通過），
-  並以 `ruolean run --native` 執行 leangui 的 Hello 範例（點擊 → Lean handler → eval 回頁面）。
-- **主要缺口**：Lean 4.36 模組系統的 `.ir` 檔尚未支援（`Lean.*` 函式庫如 `Lean.Data.Json` 的函式本體在 `.ir`，`.olean` 只剩簽名）；`BaseIO.asTask` 等執行緒 API 未實作；`IO.sleep`、`IO.FS.readFile` 等 IO 缺口；依賴的 olean 需手動逐一列出；`String.Slice` 型別、`Struct`/`Union` 未支援。
+  並以 `ruolean run --native` 執行 leangui 的 Hello 與 Progress 範例（JSON 協定、背景 Task、主執行緒派送）。
+- **主要缺口**：只在 macOS arm64 實測（Linux 未驗證）；每個原生專案要手寫 Rust 版 FFI 膠水層；
+  `String.Slice` 型別、`Struct`/`Union` 未支援；Task 不支援取消與優先度排程；未做效能基準。
 
 ## 里程碑
 
@@ -21,13 +22,31 @@
 - [ ] `String.Slice` 型別完整支援、`Struct`/`Union`（視 olean 是否出現）。
 - [ ] 效能：與原生 `lean` 編譯版比較基準（例如 Progress 的素數計算），找出降階熱點。
 
-### v1.4 — 跑完整 leangui（Progress 範例）
+### v1.4 — 跑完整 leangui（Progress 範例）✅（2026-12-09 完成）
 
-- [ ] 解碼 Lean 4.36 模組系統的 `.ir` 檔（與 `.olean` 同格式、不同根結構；目前 `ruolean ir X.ir` 報「位址超出檔案範圍」），合併進程式的 IR 表——`Lean.Data.Json` 等 `Lean.*` 函式才有本體。
-- [ ] 依 olean 的 `imports` 自動載入依賴（搜尋 `$LEAN_LIB` 與專案 `.lake/build/lib/lean`，或 `LEAN_PATH`），不再手動列出 olean。
-- [ ] 執行緒：`BaseIO.asTask`（`.dedicated` 優先級）、`Task.get`、`IO.wait` 等，以 std::thread 實作（引用計數已原子化）；解除「不在本計劃內」中的多執行緒項目，只做 Task API 不做多執行緒 JIT 編譯。
-- [ ] IO 缺口：`IO.sleep`、`IO.FS.readFile`（及常用的 `IO.FS.*`）。
-- [ ] `runJson`（JSON 協定）與 Progress 範例（`background`/`onMain`、資源目錄 CSS）實測。
+- [x] Lean 4.36 模組系統的多段檔案：`.ir` 是 `[.ir.sig, .ir]` 的第二段、`.olean.server/.private` 接在
+  `.olean` 之後，後段的指標會指向前段。`Olean::open` 自動載入前段並跨段解析位址。
+- [x] `Program::add_olean` 一併載入同名 `.ir`（完整 IR；`.olean` 多半只剩無本體簽名，例如
+  `Init/Data/List/Basic` 162 → 562 個本體、`Lean/Data/Json/Basic` 0 → 241）。已有內建原生實作的
+  extern 保留原生版本（已經過差分測試）。`ir-check` 涵蓋 `.ir`：5,179 個檔案、534,664 條 IR，失敗 0。
+- [x] 依 olean 的 `imports` 自動載入依賴（`Program::add_olean_with_deps`；搜尋 `LEAN_PATH`、`LEAN_LIB`
+  與檔案所在的 `…/build/lib/lean`）。`ruolean run` 只需給專案的 olean，`leangui.sh` 不再手動列依賴。
+- [x] Task API（`src/task.rs`）：`Task.pure/spawn/get/map/bind`、`BaseIO.asTask/mapTask/bindTask`、
+  `IO.asTask`、`EIO.asTask`、`IO.wait/waitAny/cancel/checkCanceled`、`Task.Priority.*`；每個 Task 一條
+  執行緒（256 MB 堆疊），Task 物件 tag 252。
+- [x] 多執行緒安全：常數取值函式改為「先讀旗標、fence 後讀值」（原本 arm64 上可能讀到旗標已設但值仍為 0）。
+- [x] IO：`IO.sleep`、`IO.FS.readFile`。
+- [x] 執行期原語（`src/prim.rs`，`.ir` 本體會用到）：Int（ofNat/neg/add/sub/mul/natAbs/decEq/decLt/decLe；
+  小整數 = 裝箱 i32、大整數 = mpz + 標頭符號位元）、`String.Pos.Raw.*`、`String.Internal.*`、
+  `String.compare`、`memcmpStr`、`Array.pop/ugetBorrowed`、`ByteArray.mk/get`、`panicCore` 等。
+- [x] 修正：`Array.getInternalBorrowed` 回傳借用值時多做了 inc（IR 自己會 inc → 每次呼叫漏一個引用）；
+  `del` 遇到 `◾`（4.36 的 reset/reuse 在物件共享時傳入裝箱 0）改為無作用，除錯模式下會印出所在函式。
+- [x] `runJson` 與 Progress 實測：`scripts/gui-smoke-progress.sh` 自動點擊，檢查進度回報 0..100（21 次）
+  與結果 17984（20 萬以內的素數個數）。
+- [x] 測試：samples 新增 `taskSum`/`taskPure`/`taskError`/`readLen`，`tests/run.rs` 對應 2 個測試。
+- [x] 版本號 1.4.0。
+
+注意：載入 `.ir` 後 Init 的宣告數變多，`tests/run.rs` 由約 9 秒變為約 21 秒。
 
 ### v1.3 — 原生層與執行期正確性 ✅（2026-12-09 完成）
 

@@ -106,13 +106,42 @@ pub enum Obj<'a> {
 pub struct Olean {
     data: Vec<u8>,
     pub header: Header,
+    /// 同一組模組檔案中、排在本檔之前的部分（Lean 4.36 的模組系統把一個模組存成多個檔案，
+    /// 後面的部分可以指向前面部分的物件）：`(base, 檔案內容)`。
+    parts: Vec<(u64, Vec<u8>)>,
+}
+
+/// 模組檔案組：`X.ir` 之前是 `X.ir.sig`；`X.olean.server` / `X.olean.private` 之前是
+/// `X.olean`（與 `X.olean.server`）。回傳需要先載入的檔案路徑（依順序）。
+fn preceding_parts(path: &Path) -> Vec<std::path::PathBuf> {
+    let s = path.to_string_lossy();
+    let with = |suffix: &str, add: &[&str]| -> Vec<std::path::PathBuf> {
+        let stem = &s[..s.len() - suffix.len()];
+        add.iter().map(|a| std::path::PathBuf::from(format!("{stem}{a}"))).filter(|p| p.exists()).collect()
+    };
+    if s.ends_with(".ir") {
+        with(".ir", &[".ir.sig"])
+    } else if s.ends_with(".olean.server") {
+        with(".olean.server", &[".olean"])
+    } else if s.ends_with(".olean.private") {
+        with(".olean.private", &[".olean", ".olean.server"])
+    } else {
+        Vec::new()
+    }
 }
 
 impl Olean {
     /// 讀取並解析檔頭。物件圖在需要時才展開（惰性）。
+    /// 開啟一個模組檔案；若它是多檔模組的後段（`.ir`、`.olean.private` 等），
+    /// 一併載入前段，讓跨檔的指標可以解析。
     pub fn open(path: impl AsRef<Path>) -> Result<Olean> {
-        let data = std::fs::read(path)?;
-        Olean::from_bytes(data)
+        let path = path.as_ref();
+        let mut olean = Olean::from_bytes(std::fs::read(path)?)?;
+        for p in preceding_parts(path) {
+            let part = Olean::from_bytes(std::fs::read(&p)?)?;
+            olean.parts.push((part.header.base, part.data));
+        }
+        Ok(olean)
     }
 
     pub fn from_bytes(data: Vec<u8>) -> Result<Olean> {
@@ -136,7 +165,7 @@ impl Olean {
             base,
             root,
         };
-        Ok(Olean { data, header })
+        Ok(Olean { data, header, parts: Vec::new() })
     }
 
     /// 檔案大小（位元組）。
@@ -159,36 +188,39 @@ impl Olean {
     }
 
     /// 把絕對位址轉成檔案偏移。
-    fn offset_of(&self, addr: u64) -> Result<usize> {
-        let base = self.header.base;
-        if addr < base || !addr.is_multiple_of(8) {
+    /// 把絕對位址換成（所在檔案的內容, 檔案偏移）；先找本檔，再找前段。
+    fn locate(&self, addr: u64) -> Result<(&[u8], usize)> {
+        if !addr.is_multiple_of(8) {
             return Err(OleanError::OutOfRange { addr });
         }
-        let off = (addr - base) as usize;
-        if off < HEADER_LEN || off + 8 > self.data.len() {
-            return Err(OleanError::OutOfRange { addr });
+        let segs = std::iter::once((self.header.base, &self.data)).chain(self.parts.iter().map(|(b, d)| (*b, d)));
+        for (base, data) in segs {
+            if addr >= base {
+                let off = (addr - base) as usize;
+                if off >= HEADER_LEN && off + 8 <= data.len() {
+                    return Ok((data, off));
+                }
+            }
         }
-        Ok(off)
+        Err(OleanError::OutOfRange { addr })
     }
 
-    /// 展開位址（或裝箱純量）對應的物件。
     pub fn obj(&self, v: u64) -> Result<Obj<'_>> {
         if v & 1 == 1 {
             return Ok(Obj::Scalar(v >> 1));
         }
-        let off = self.offset_of(v)?;
-        let cs_sz = read_u16(&self.data, off + 4)? as usize;
-        let other = self.data[off + 6] as usize;
-        let tag = self.data[off + 7];
+        let (d, off) = self.locate(v)?;
+        let cs_sz = read_u16(d, off + 4)? as usize;
+        let other = d[off + 6] as usize;
+        let tag = d[off + 7];
         match tag {
             0..=MAX_CTOR_TAG => {
                 let fields = (0..other)
-                    .map(|i| read_u64(&self.data, off + 8 + 8 * i))
+                    .map(|i| read_u64(d, off + 8 + 8 * i))
                     .collect::<Result<Vec<_>>>()?;
                 let scalar_start = off + 8 + 8 * other;
                 let scalar_end = off + cs_sz;
-                let scalars = self
-                    .data
+                let scalars = d
                     .get(scalar_start..scalar_end)
                     .ok_or(OleanError::OutOfRange { addr: v })?;
                 Ok(Obj::Ctor {
@@ -198,21 +230,20 @@ impl Olean {
                 })
             }
             TAG_ARRAY => {
-                let size = read_u64(&self.data, off + 8)? as usize;
+                let size = read_u64(d, off + 8)? as usize;
                 let fields = (0..size)
-                    .map(|i| read_u64(&self.data, off + 24 + 8 * i))
+                    .map(|i| read_u64(d, off + 24 + 8 * i))
                     .collect::<Result<Vec<_>>>()?;
                 Ok(Obj::Array(fields))
             }
             TAG_STRING => {
                 // 欄位：size（含結尾 NUL 的位元組數）、capacity、length（字元數）、資料
-                let size = read_u64(&self.data, off + 8)? as usize;
+                let size = read_u64(d, off + 8)? as usize;
                 if size == 0 {
                     return Err(OleanError::Malformed("字串長度為 0".into()));
                 }
                 let start = off + 32;
-                let bytes = self
-                    .data
+                let bytes = d
                     .get(start..start + size - 1)
                     .ok_or(OleanError::OutOfRange { addr: v })?;
                 let s = std::str::from_utf8(bytes)
@@ -222,17 +253,17 @@ impl Olean {
             TAG_MPZ => {
                 // 佈局：header | alloc:i32 @8 | size:i32 @12 | limb 指標 @16（絕對位址）
                 let size = i32::from_le_bytes(
-                    self.data
+                    d
                         .get(off + 12..off + 16)
                         .ok_or(OleanError::OutOfRange { addr: v })?
                         .try_into()
                         .expect("4 bytes"),
                 );
                 let n = size.unsigned_abs() as usize;
-                let ptr = read_u64(&self.data, off + 16)?;
-                let loff = self.offset_of(ptr)?;
+                let ptr = read_u64(d, off + 16)?;
+                let (ld, loff) = self.locate(ptr)?;
                 let limbs = (0..n)
-                    .map(|i| read_u64(&self.data, loff + 8 * i))
+                    .map(|i| read_u64(ld, loff + 8 * i))
                     .collect::<Result<Vec<_>>>()?;
                 Ok(Obj::Mpz { limbs })
             }

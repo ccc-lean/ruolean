@@ -290,11 +290,11 @@ fn io_main_runs_and_returns_ok() {
 fn missing_extern_is_reported_at_compile_time() {
     let Some(prog) = program() else { return };
     big(move || {
-        let err = match compile(&prog, &[parse_name("IO.FS.readFile")]) {
+        let err = match compile(&prog, &[parse_name("IO.FS.Handle.mk")]) {
             Ok(_) => panic!("應該回報缺少的外部函式"),
             Err(e) => e,
         };
-        assert!(err.contains("IO.FS.readFile"), "{err}");
+        assert!(err.contains("IO.FS.Handle.mk"), "{err}");
     });
 }
 
@@ -533,5 +533,52 @@ fn fallback_shape_normal_path_still_works() {
         assert_eq!(out, "1024\n");
         assert_eq!(unsafe { ruolean::rt::tag_of(r) }, 0);
         assert!(take_error().is_none());
+    });
+}
+
+// ───────────── v1.4：Task API、IO.sleep、IO.FS.readFile ─────────────
+
+/// 呼叫 `IO α` 函式（1 個參數 + 世界），回傳 ok 的值；error 時 panic。
+fn io_value(c: &Compiled, name: &str, arg: u64) -> u64 {
+    let f: extern "C" fn(u64, u64) -> u64 = fnptr(c, name);
+    let r = f(arg, box_nat(0));
+    assert!(!is_scalar(r));
+    assert_eq!(unsafe { ruolean::rt::tag_of(r) }, 0, "{name} 回傳 IO 錯誤");
+    unsafe { rd(r, 8) }
+}
+
+#[test]
+fn tasks_run_in_parallel_and_collect_results() {
+    let Some(prog) = program() else { return };
+    big(move || {
+        let c = compile_one(&prog, "taskSum");
+        let t0 = std::time::Instant::now();
+        assert_eq!(unbox(io_value(&c, "taskSum", box_nat(100))), 150500);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5));
+
+        let c = compile_one(&prog, "taskPure");
+        let f: extern "C" fn(u64) -> u64 = fnptr(&c, "taskPure");
+        assert_eq!(unbox(f(box_nat(10))), 112);
+
+        let c = compile_one(&prog, "taskError");
+        let f: extern "C" fn(u64) -> u64 = fnptr(&c, "taskError");
+        let r = f(box_nat(0));
+        assert_eq!(unsafe { ruolean::rt::tag_of(r) }, 0);
+        assert_eq!(unsafe { string_of(rd(r, 8)) }, "caught boom");
+    });
+}
+
+#[test]
+fn read_file_and_missing_file_error() {
+    let Some(prog) = program() else { return };
+    big(move || {
+        let c = compile_one(&prog, "readLen");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let want = std::fs::read_to_string(path).unwrap().chars().count() as u64;
+        assert_eq!(unbox(io_value(&c, "readLen", unsafe { alloc_string(path) })), want);
+
+        let f: extern "C" fn(u64, u64) -> u64 = fnptr(&c, "readLen");
+        let r = f(unsafe { alloc_string("/nonexistent/x") }, box_nat(0));
+        assert_eq!(unsafe { ruolean::rt::tag_of(r) }, 1, "不存在的檔案應回傳 IO 錯誤");
     });
 }
