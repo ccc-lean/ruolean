@@ -551,6 +551,12 @@ pub fn decode_decl(o: &Olean, v: u64) -> Result<Decl> {
 /// nil = box(0)。`ExternEntry`：adhoc(backend)=0、inline(backend, pattern)=1、
 /// standard(backend, fn)=2、opaque=3（只出現為裝箱純量）。取 backend `all` 的
 /// standard 條目；沒有則取第一個 standard 條目。
+/// 只讀宣告的名稱與是否為 extern（不解碼本體），供建立索引。
+pub fn decl_name(o: &Olean, v: u64) -> Result<(Name, bool)> {
+    let (tag, fs, _) = parts(o, v)?;
+    Ok((read_name(o, field(&fs, 0)?)?, tag == 1))
+}
+
 pub fn extern_symbol(o: &Olean, v: u64) -> Result<Option<String>> {
     let (tag, fs, _) = parts(o, v)?;
     if tag != 1 {

@@ -189,6 +189,8 @@ fn run_entry(args: &[String]) -> AnyResult {
     for path in &natives {
         libs.load(path).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     }
+    let timing = std::env::var_os("RUOLEAN_TIMING").is_some();
+    let t0 = std::time::Instant::now();
     let mut prog = Program::new();
     let mut i = 0;
     while i < rest.len() && (rest[i].ends_with(".olean") || Path::new(rest[i]).is_dir()) {
@@ -224,8 +226,19 @@ fn run_entry(args: &[String]) -> AnyResult {
     if !still.is_empty() {
         return Err(format!("dylib 缺少外部函式: {}", still.join(", ")).into());
     }
+    let t1 = std::time::Instant::now();
     let compiled = ruolean::lower::compile_native(&prog, std::slice::from_ref(&entry), libs.symbols())?;
     let p = compiled.entry(&entry).ok_or("無法取得入口位址")?;
+    if timing {
+        // RUOLEAN_TIMING=1：啟動時間分解（載入 IR / JIT 編譯）
+        eprintln!(
+            "[timing] 載入 {} 條宣告 {:?}；編譯 {} 個函式 {:?}",
+            prog.len(),
+            t1 - t0,
+            compiled.len(),
+            t1.elapsed()
+        );
+    }
     let result = unsafe { invoke(p, &call_args) };
     if arity == nat_args_len_plus_world(&args[i + 1..]) {
         // IO 入口：執行期錯誤轉成 Lean 的 IO 錯誤結果
@@ -234,7 +247,11 @@ fn run_entry(args: &[String]) -> AnyResult {
             let msg = ruolean::rt::io_error_message(r);
             return Err(format!("執行失敗: {entry_name}: {msg}").into());
         }
-        println!("{}", describe(r));
+        // 印出 IO 的值（ok 的欄位）；Unit（裝箱的 0）不印
+        let v = unsafe { rt::rd(r, 8) };
+        if v != rt::box_nat(0) {
+            println!("{}", describe(v));
+        }
         return Ok(());
     }
     match ruolean::rt::take_error() {

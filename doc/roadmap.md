@@ -1,6 +1,6 @@
 # ruolean 版本計劃（Roadmap）
 
-> 更新日期：2026-12-09。基於 v1.5（macOS/Lean 4.36.0/arm64 全綠，Cranelift 0.138，
+> 更新日期：2026-12-09。基於 v1.6（macOS/Lean 4.36.0/arm64 全綠，Cranelift 0.138，
 > 已能以 JIT 執行 leangui 的 GUI 應用）。細節與背景見 `README.md` 的「版本紀錄」與「未完成的項目」。
 
 ## 現況摘要
@@ -10,7 +10,7 @@
   名稱雜湊與 Lean 一致、差分測試框架（469 案例）、try/catch 錯誤攔截（4.36 的 `EST.Out` 語意）、
   macOS Apple arm64（arm64 ABI 與 MAP_JIT 實機驗證通過），
   並以 `ruolean run --native` 執行 leangui 的 Hello 與 Progress 範例（JSON 協定、背景 Task、主執行緒派送）。
-- **主要缺口**：只在 macOS arm64 實測（Linux 未驗證）；JIT 執行速度約為 leanc -O3 的 1/4～1/5、啟動約 1.8 秒；
+- **主要缺口**：只在 macOS arm64 實測（Linux 未驗證）；JIT 執行速度約為 leanc -O3 的 1/1.6（v1.6 基準）；
   Task 不支援取消與優先度排程；`Struct`/`Union` 未支援。
 
 ## 里程碑
@@ -23,20 +23,32 @@
 - [ ] Task：取消（`IO.cancel`/`checkCanceled`）與執行緒池/優先度；`ST.Prim.Ref` 跨執行緒的原子操作。
 - [ ] `Struct`/`Union`（視 olean 是否出現）。
 
-### v1.6 — 效能（規劃）
+### v1.6 — 效能 ✅（2026-12-09 完成）
 
-基準（v1.5，`bench/run.sh`，n = 300000，macOS arm64）：
+基準（`bench/run.sh`，n = 300000，macOS arm64，release）：
 
-| 工作 | leanc -O3 | ruolean JIT | 倍數 |
-|---|---|---|---|
-| countPrimes（Nat 迴圈） | 64 ms | 260 ms | ~4× |
-| listWork（List/String/閉包配置） | 15 ms | 78 ms | ~5× |
-| 啟動（載入 + 編譯，含 Init 的 `.ir`） | — | ~1.8 s | — |
+| 工作 | leanc -O3 | v1.5 | v1.6 | v1.6 倍數 |
+|---|---|---|---|---|
+| countPrimes（Nat 迴圈） | 64 ms | 260 ms | 104 ms | ~1.6× |
+| listWork（List/String/閉包配置） | 15 ms | 78 ms | 24 ms | ~1.6× |
+| 啟動（載入 + 編譯） | — | ~1.8 s | 0.25 s | — |
 
-- [ ] 啟動：只解碼從入口可達的宣告（目前載入整個 Init 的 `.ir`）；或快取解碼結果。
-- [ ] 小 Nat 的算術與比較在 JIT 內聯快速路徑（目前每次都呼叫 extern）。
-- [ ] `inc`/`dec` 內聯快速路徑（純量檢查與 rc > 1 的情況不呼叫執行期）。
-- [ ] 目標：兩項工作 ≤ 2×、啟動 < 0.5 s。
+- [x] 延遲解碼：載入時只建「名稱 → (檔案, 位址)」索引，函式本體第一次 `get` 才解碼；`.ir` 存在時只讀
+  `.ir`（實測 `.olean` 的宣告是 `.ir` 的子集），不再讀兩份；模組只讀 import 與 IR 陣列，不解碼常數名。
+  載入 1.2 s → 0.24 s；`tests/run.rs` 28 s → 9 s。`RUOLEAN_TIMING=1` 印出載入/編譯時間。
+- [x] 每次呼叫後的錯誤檢查：先讀全域計數 `PENDING_ANY`（一次記憶體讀取），非零才呼叫 `rt_pending`
+  （原本每次呼叫都進執行期查 thread-local）。
+- [x] 小 Nat 內聯快速路徑：`Nat.add/sub/mul/div/mod/decEq/decLt/decLe/beq/blt/ble` 兩參數皆為裝箱純量時
+  直接在 JIT 內計算，溢位或大數才呼叫 extern。`isShared` 內聯。
+- [x] 小物件配置器：≤ 256 位元組的物件用 thread-local 的分級空閒串列（區塊大小在前綴，跨執行緒釋放安全）。
+- [x] `Nat.reprFast` 小數不經 BigUint；`String.intercalate` 不先複製每段字串；`apply_vec` 用堆疊緩衝區。
+- [x] **正確性修正**：JIT 內聯的 `inc`/`dec` 原本是一般的讀-加-寫（v1.3 只把 Rust 端改成原子），
+  與 Task 執行緒共享物件時會遺失計數；改為 `atomic_rmw`（減到 0 時呼叫 `rt_release`），實測無額外成本。
+- [x] `ruolean run` 的 IO 入口印出 IO 的值（Unit 不印），不再印 `<建構子 tag=0, 1 個欄位>`。
+- [x] 版本號 1.6.0。
+
+注意：延遲解碼後，宣告在第一次使用時才解碼，解碼錯誤在編譯時回報（`Program::try_get`）。
+有原生實作的宣告一律使用原生版本（原本只有 `.olean` 中是 extern 的才如此）；差分測試全數通過。
 
 ### v1.5 — 通用 FFI、String.Slice、效能基準 ✅（2026-12-09 完成）
 

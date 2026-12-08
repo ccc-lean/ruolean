@@ -102,3 +102,21 @@ impl ModuleData {
         self.extension("Lean.IR.declMapExt").map(|e| e.entries_addr)
     }
 }
+
+/// 只讀 import 與 IR 宣告陣列（不解碼常數名等其他欄位），供快速載入。
+pub fn imports_and_ir_entries(olean: &Olean) -> Result<(Vec<Name>, Option<u64>)> {
+    let root = olean.root_addr();
+    let imports = olean
+        .array(olean.field(root, 0)?)?
+        .into_iter()
+        .map(|imp| read_name(olean, olean.field(imp, 0)?))
+        .collect::<Result<Vec<_>>>()?;
+    let mut ir = None;
+    for pair in olean.array(olean.field(root, 4)?)? {
+        if read_name(olean, olean.field(pair, 0)?)?.to_string() == "Lean.IR.declMapExt" {
+            ir = Some(olean.field(pair, 1)?);
+            break;
+        }
+    }
+    Ok((imports, ir))
+}

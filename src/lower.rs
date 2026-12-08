@@ -11,12 +11,11 @@
 use crate::ext;
 use num_traits::ToPrimitive;
 use crate::ir::{decode_decl, Alt, Arg, Decl, DeclKind, Expr, FnBody, IrType, LitVal, Param, VarId};
-use crate::module::ModuleData;
 use crate::name::Name;
 use crate::olean::Olean;
 use crate::rt;
 use cranelift_codegen::ir::{ BlockArg,
-    condcodes::IntCC, types, AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, Signature,
+    condcodes::IntCC, types, AbiParam, AtomicRmwOp, Block, FuncRef, InstBuilder, MemFlagsData, Signature,
     StackSlotData, StackSlotKind, Type, Value,
 };
 use cranelift_codegen::settings::{self, Configurable};
@@ -30,13 +29,25 @@ use std::path::Path;
 // ───────────────────── 程式表 ─────────────────────
 
 /// 從 olean 載入的所有 IR 宣告。
+///
+/// 載入時只建立「名稱 → (檔案, 位址)」的索引；函式本體在第一次 `get` 時才解碼
+///（一個程式通常只用到所載入宣告中的極少數，例如 bench 的 38,597 條中只編譯 46 個）。
 #[derive(Default)]
 pub struct Program {
-    decls: HashMap<Name, Decl>,
-    /// extern 宣告 → `@[extern "…"]` 指定的 C 符號名
-    extern_syms: HashMap<Name, String>,
+    /// 已開啟的模組檔案（索引指向這裡）
+    files: Vec<Olean>,
+    decls: HashMap<Name, Entry>,
     /// 已載入的 olean（正規化路徑），避免重複載入
     loaded: HashSet<std::path::PathBuf>,
+}
+
+struct Entry {
+    file: usize,
+    addr: u64,
+    /// 已有內建原生實作：即使 `.ir` 有本體也當作 extern（原生版本經過差分測試，
+    /// 且本體常用到更底層、尚未實作的執行期原語）
+    native: bool,
+    decl: std::sync::OnceLock<Result<Decl, String>>,
 }
 
 impl Program {
@@ -44,89 +55,77 @@ impl Program {
         Program::default()
     }
 
-    /// 載入一個 olean 檔的 IR 宣告，回傳宣告數。
-    /// Lean 4.36 的模組系統把完整 IR 放在同名的 `.ir` 檔（`.olean` 多半只剩無本體的簽名），
-    /// 若 `.ir` 存在就一併載入並覆蓋。
+    /// 載入一個模組的 IR 宣告，回傳宣告數。
+    /// Lean 4.36 的模組系統把完整 IR 放在同名的 `.ir` 檔（`.olean` 只有其中一部分、多半是
+    /// 無本體的簽名），`.ir` 存在時只讀它。
     pub fn add_olean(&mut self, path: &Path) -> Result<usize, String> {
         let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if !self.loaded.insert(key) {
             return Ok(0);
         }
-        let n = self.add_ir_file(path)?;
-        if path.extension().is_some_and(|x| x == "olean") {
-            let ir = path.with_extension("ir");
-            if ir.exists() {
-                return self.add_ir_file_with(&ir, true);
-            }
-        }
-        Ok(n)
+        let src = ir_source(path);
+        let olean = Olean::open(&src).map_err(|e| format!("{}: {e}", src.display()))?;
+        self.index(olean, &src)
     }
 
-    fn add_ir_file(&mut self, path: &Path) -> Result<usize, String> {
-        self.add_ir_file_with(path, false)
-    }
-
-    /// 載入單一模組檔案（`.olean` 或 `.ir`）的 IR 宣告。
-    /// `keep_native`：已有內建原生實作（`ext::lookup`）的 extern 不被 `.ir` 的本體取代——
-    /// 原生版本已經過差分測試，且本體常會用到更底層、尚未實作的 runtime 原語。
-    fn add_ir_file_with(&mut self, path: &Path, keep_native: bool) -> Result<usize, String> {
-        let olean = Olean::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let m = ModuleData::parse(&olean).map_err(|e| format!("{}: {e}", path.display()))?;
-        let Some(entries) = m.ir_decl_entries() else {
+    /// 把一個已開啟的模組檔案加入索引。
+    fn index(&mut self, olean: Olean, src: &Path) -> Result<usize, String> {
+        let err = |e: crate::olean::OleanError| format!("{}: {e}", src.display());
+        let (_, entries) = crate::module::imports_and_ir_entries(&olean).map_err(err)?;
+        let Some(entries) = entries else {
             return Ok(0);
         };
-        let addrs = olean.array(entries).map_err(|e| format!("{}: {e}", path.display()))?;
+        let addrs = olean.array(entries).map_err(err)?;
+        let file = self.files.len();
+        let from_ir = src.extension().is_some_and(|x| x == "ir");
         for &a in &addrs {
-            let d = decode_decl(&olean, a).map_err(|e| format!("{}: {e}", path.display()))?;
-            if matches!(d.kind, DeclKind::Extern) {
-                if let Some(sym) = crate::ir::extern_symbol(&olean, a)
-                    .map_err(|e| format!("{}: {e}", path.display()))?
-                {
-                    self.extern_syms.insert(d.name.clone(), sym);
-                }
-            }
-            if keep_native
-                && self.decls.get(&d.name).is_some_and(|o| matches!(o.kind, DeclKind::Extern))
-                && ext::lookup(&d.name.to_string()).is_some()
-            {
-                continue;
-            }
-            self.decls.insert(d.name.clone(), d);
+            let (name, is_extern) = crate::ir::decl_name(&olean, a).map_err(err)?;
+            // `.olean` 的 extern 多半只是 `.ir` 本體的簽名；有原生實作時一律優先
+            let native = !is_extern && from_ir && ext::lookup(&name.to_string()).is_some();
+            self.decls.insert(name, Entry { file, addr: a, native, decl: std::sync::OnceLock::new() });
         }
+        self.files.push(olean);
         Ok(addrs.len())
     }
 
     /// 載入一個 olean 及其所有（遞迴的）`import`，在 `search` 的各個根目錄中找
     /// `A/B/C.olean`。依賴先於被依賴者載入。回傳載入的模組數。
     pub fn add_olean_with_deps(&mut self, path: &Path, search: &[std::path::PathBuf]) -> Result<usize, String> {
-        // 後序 DFS：先收集順序，再依序載入
-        let mut order: Vec<std::path::PathBuf> = Vec::new();
+        // 後序 DFS：先收集順序，再依序加入索引（已開啟的檔案直接沿用）
+        let mut order: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+        let mut opened: HashMap<std::path::PathBuf, Olean> = HashMap::new();
         let mut seen: HashSet<std::path::PathBuf> = HashSet::new();
         let mut stack: Vec<(std::path::PathBuf, bool)> = vec![(path.to_path_buf(), false)];
         while let Some((p, expanded)) = stack.pop() {
             let key = p.canonicalize().unwrap_or_else(|_| p.clone());
             if expanded {
-                order.push(p);
+                order.push((key, p));
                 continue;
             }
             if !seen.insert(key.clone()) || self.loaded.contains(&key) {
                 continue;
             }
             stack.push((p.clone(), true));
-            let olean = Olean::open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-            let m = ModuleData::parse(&olean).map_err(|e| format!("{}: {e}", p.display()))?;
-            for imp in m.imports.iter().rev() {
-                let rel = module_rel_path(&imp.module);
+            let src = ir_source(&p);
+            let olean = Olean::open(&src).map_err(|e| format!("{}: {e}", src.display()))?;
+            let (imports, _) =
+                crate::module::imports_and_ir_entries(&olean).map_err(|e| format!("{}: {e}", src.display()))?;
+            opened.insert(key, olean);
+            for imp in imports.iter().rev() {
+                let rel = module_rel_path(imp);
                 let found = search.iter().map(|r| r.join(&rel)).find(|c| c.exists());
                 match found {
                     Some(c) => stack.push((c, false)),
-                    None => return Err(format!("{}: 找不到依賴模組 {}（搜尋路徑：{:?}）", p.display(), imp.module, search)),
+                    None => return Err(format!("{}: 找不到依賴模組 {imp}（搜尋路徑：{search:?}）", p.display())),
                 }
             }
         }
         let count = order.len();
-        for p in order {
-            self.add_olean(&p)?;
+        for (key, p) in order {
+            if self.loaded.insert(key.clone()) {
+                let olean = opened.remove(&key).expect("已開啟");
+                self.index(olean, &ir_source(&p))?;
+            }
         }
         Ok(count)
     }
@@ -143,8 +142,23 @@ impl Program {
         Ok(total)
     }
 
+    /// 取得宣告（第一次取用時解碼）。解碼失敗時回傳 None；要錯誤訊息用 [`Program::try_get`]。
     pub fn get(&self, n: &Name) -> Option<&Decl> {
-        self.decls.get(n)
+        self.try_get(n).ok().flatten()
+    }
+
+    /// 取得宣告；不存在回傳 `Ok(None)`，解碼失敗回傳錯誤。
+    pub fn try_get(&self, n: &Name) -> Result<Option<&Decl>, String> {
+        let Some(e) = self.decls.get(n) else { return Ok(None) };
+        let r = e.decl.get_or_init(|| {
+            let o = &self.files[e.file];
+            let mut d = decode_decl(o, e.addr).map_err(|err| format!("解碼 {n} 失敗: {err}"))?;
+            if e.native {
+                d.kind = DeclKind::Extern;
+            }
+            Ok(d)
+        });
+        r.as_ref().map(Some).map_err(|e| e.clone())
     }
 
     pub fn len(&self) -> usize {
@@ -161,8 +175,49 @@ impl Program {
 
     /// extern 宣告的 C 符號名（`@[extern "…"]`）；沒有記錄時回傳宣告名本身。
     pub fn extern_symbol(&self, n: &Name) -> String {
-        self.extern_syms.get(n).cloned().unwrap_or_else(|| n.to_string())
+        self.decls
+            .get(n)
+            .and_then(|e| crate::ir::extern_symbol(&self.files[e.file], e.addr).ok().flatten())
+            .unwrap_or_else(|| n.to_string())
     }
+}
+
+/// 可內聯快速路徑的 Nat 運算。
+#[derive(Clone, Copy)]
+enum NatOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Eq,
+    Lt,
+    Le,
+}
+
+fn nat_fast_op(c: &Name) -> Option<NatOp> {
+    Some(match c.to_string().as_str() {
+        "Nat.add" => NatOp::Add,
+        "Nat.sub" => NatOp::Sub,
+        "Nat.mul" => NatOp::Mul,
+        "Nat.div" => NatOp::Div,
+        "Nat.mod" => NatOp::Mod,
+        "Nat.decEq" | "Nat.beq" => NatOp::Eq,
+        "Nat.decLt" | "Nat.blt" => NatOp::Lt,
+        "Nat.decLe" | "Nat.ble" => NatOp::Le,
+        _ => return None,
+    })
+}
+
+/// 模組的 IR 來源檔：同名 `.ir` 存在時用它，否則用 `.olean` 本身。
+fn ir_source(path: &Path) -> std::path::PathBuf {
+    if path.extension().is_some_and(|x| x == "olean") {
+        let ir = path.with_extension("ir");
+        if ir.exists() {
+            return ir;
+        }
+    }
+    path.to_path_buf()
 }
 
 /// 模組名 `A.B.C` → 相對路徑 `A/B/C.olean`。
@@ -281,6 +336,7 @@ fn rt_helpers() -> Vec<RtHelper> {
         h("alloc_ctor", rt::rt_alloc_ctor as *const () as usize, vec![i, i, i], Some(i)),
         h("inc", rt::rt_inc as *const () as usize, vec![i, i], None),
         h("dec", rt::rt_dec as *const () as usize, vec![i], None),
+        h("release", rt::rt_release as *const () as usize, vec![i], None),
         h("del", rt::rt_del as *const () as usize, vec![i, i], None),
         h("reset", rt::rt_reset as *const () as usize, vec![i, i], Some(i)),
         h("reuse", rt::rt_reuse as *const () as usize, vec![i, i, i, i, i], Some(i)),
@@ -319,6 +375,15 @@ impl Compiled {
             return Some(*p as *const u8);
         }
         self.fns.get(name).map(|id| self.module.get_finalized_function(*id))
+    }
+
+    /// 編譯（或匯入）的宣告數。
+    pub fn len(&self) -> usize {
+        self.fns.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.fns.is_empty()
     }
 }
 
@@ -465,11 +530,17 @@ impl<'a, 'b> Lower<'a, 'b> {
     fn check_call(&mut self, v: Value, b: &FnBody) -> Value {
         let target = find_error_target(b);
         let ty = self.fb.func.dfg.value_type(v);
-        let p = self.rt_val("pending", &[]);
         let errb = self.fb.create_block();
         let okb = self.fb.create_block();
         let join = self.fb.create_block();
+        let maybe = self.fb.create_block();
         self.fb.append_block_param(join, ty);
+        // 快速路徑：全域計數為 0 表示沒有任何執行緒有待處理錯誤（一次讀取，不呼叫執行期）
+        let ga = self.fb.ins().iconst(types::I64, &rt::PENDING_ANY as *const _ as i64);
+        let any = self.fb.ins().load(types::I64, MemFlagsData::trusted(), ga, 0);
+        self.fb.ins().brif(any, maybe, &[], okb, &[]);
+        self.fb.switch_to_block(maybe);
+        let p = self.rt_val("pending", &[]);
         self.fb.ins().brif(p, errb, &[], okb, &[]);
         self.fb.switch_to_block(errb);
         match target {
@@ -524,19 +595,22 @@ impl<'a, 'b> Lower<'a, 'b> {
         let pos = self.fb.ins().icmp_imm_s(IntCC::SignedGreaterThan, rc, 0);
         self.fb.ins().brif(pos, upd, &[], cont, &[]);
         self.fb.switch_to_block(upd);
-        let nrc = self.fb.ins().iadd_imm_s(rc, n as i64);
-        self.store_at(nrc, v, 0);
+        // 原子加：物件可能同時被 Task 執行緒持有（與 rt_inc 相同的語意）
+        let k = self.fb.ins().iconst(types::I32, n as i64);
+        self.fb.ins().atomic_rmw(types::I32, MemFlagsData::trusted(), AtomicRmwOp::Add, v, k);
         self.fb.ins().jump(cont, &[]);
         self.fb.switch_to_block(cont);
     }
 
-    /// 內嵌的 dec：rc > 1 時減一；rc == 1 時交給執行期釋放；純量與持久物件不動。
+    /// 內嵌的 dec（與 rt_dec 相同的語意）：rc == 1 交給執行期釋放；rc > 1 原子減一，
+    /// 若減之前已被其他執行緒減到 1（我們是最後一個）也交給執行期；純量與持久物件不動。
     fn emit_dec(&mut self, v: Value) {
         let cont = self.fb.create_block();
         let chk = self.fb.create_block();
         let c2 = self.fb.create_block();
         let dec1 = self.fb.create_block();
         let slow = self.fb.create_block();
+        let last = self.fb.create_block();
         let low = self.fb.ins().band_imm_s(v, 1);
         self.fb.ins().brif(low, cont, &[], chk, &[]);
         self.fb.switch_to_block(chk);
@@ -544,8 +618,12 @@ impl<'a, 'b> Lower<'a, 'b> {
         let gt1 = self.fb.ins().icmp_imm_s(IntCC::SignedGreaterThan, rc, 1);
         self.fb.ins().brif(gt1, dec1, &[], c2, &[]);
         self.fb.switch_to_block(dec1);
-        let nrc = self.fb.ins().iadd_imm_s(rc, -1);
-        self.store_at(nrc, v, 0);
+        let m1 = self.fb.ins().iconst(types::I32, 1);
+        let old = self.fb.ins().atomic_rmw(types::I32, MemFlagsData::trusted(), AtomicRmwOp::Sub, v, m1);
+        let was1 = self.fb.ins().icmp_imm_s(IntCC::Equal, old, 1);
+        self.fb.ins().brif(was1, last, &[], cont, &[]);
+        self.fb.switch_to_block(last);
+        self.rt("release", &[v]);
         self.fb.ins().jump(cont, &[]);
         self.fb.switch_to_block(c2);
         let eq1 = self.fb.ins().icmp_imm_s(IntCC::Equal, rc, 1);
@@ -554,6 +632,85 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.rt("dec", &[v]);
         self.fb.ins().jump(cont, &[]);
         self.fb.switch_to_block(cont);
+    }
+
+    /// 小 Nat（兩個參數都是裝箱純量）的內聯快速路徑；大數或溢位時呼叫原本的 extern。
+    fn nat_fast(&mut self, op: NatOp, a: Value, b: Value, id: FuncId) -> Value {
+        let i = types::I64;
+        let cmp = matches!(op, NatOp::Eq | NatOp::Lt | NatOp::Le);
+        let rty = if cmp { types::I8 } else { i };
+        let fast = self.fb.create_block();
+        let slow = self.fb.create_block();
+        let done = self.fb.create_block();
+        self.fb.append_block_param(done, rty);
+        let both = self.fb.ins().band(a, b);
+        let low = self.fb.ins().band_imm_s(both, 1);
+        self.fb.ins().brif(low, fast, &[], slow, &[]);
+
+        self.fb.switch_to_block(fast);
+        if cmp {
+            // 裝箱是單調的：直接比較裝箱值
+            let cc = match op {
+                NatOp::Eq => IntCC::Equal,
+                NatOp::Lt => IntCC::UnsignedLessThan,
+                _ => IntCC::UnsignedLessThanOrEqual,
+            };
+            let r = self.fb.ins().icmp(cc, a, b);
+            self.fb.ins().jump(done, &[r.into()]);
+        } else {
+            let ua = self.fb.ins().ushr_imm_s(a, 1);
+            let ub = self.fb.ins().ushr_imm_s(b, 1);
+            let zero = self.fb.ins().iconst(i, 0);
+            let one = self.fb.ins().iconst(i, 1);
+            // (r, 溢位旗標)：溢位時改走慢速路徑（結果需要大數）
+            let (r, ovf) = match op {
+                NatOp::Add => {
+                    let r = self.fb.ins().iadd(ua, ub);
+                    (r, Some(self.fb.ins().ushr_imm_s(r, 63)))
+                }
+                NatOp::Sub => {
+                    let lt = self.fb.ins().icmp(IntCC::UnsignedLessThan, ua, ub);
+                    let d = self.fb.ins().isub(ua, ub);
+                    (self.fb.ins().select(lt, zero, d), None)
+                }
+                NatOp::Mul => {
+                    let lo = self.fb.ins().imul(ua, ub);
+                    let hi = self.fb.ins().umulhi(ua, ub);
+                    let top = self.fb.ins().ushr_imm_s(lo, 63);
+                    (lo, Some(self.fb.ins().bor(hi, top)))
+                }
+                NatOp::Div | NatOp::Mod => {
+                    // x / 0 = 0、x % 0 = x
+                    let z = self.fb.ins().icmp_imm_s(IntCC::Equal, ub, 0);
+                    let d = self.fb.ins().select(z, one, ub);
+                    let r = if matches!(op, NatOp::Div) {
+                        let q = self.fb.ins().udiv(ua, d);
+                        self.fb.ins().select(z, zero, q)
+                    } else {
+                        let m = self.fb.ins().urem(ua, d);
+                        self.fb.ins().select(z, ua, m)
+                    };
+                    (r, None)
+                }
+                _ => unreachable!(),
+            };
+            let sh = self.fb.ins().ishl_imm_s(r, 1);
+            let boxed = self.fb.ins().bor_imm_s(sh, 1);
+            match ovf {
+                Some(o) => {
+                    self.fb.ins().brif(o, slow, &[], done, &[boxed.into()]);
+                }
+                None => {
+                    self.fb.ins().jump(done, &[boxed.into()]);
+                }
+            }
+        }
+
+        self.fb.switch_to_block(slow);
+        let v = self.call_id(id, &[a, b]).expect("Nat 運算有回傳值");
+        self.fb.ins().jump(done, &[v.into()]);
+        self.fb.switch_to_block(done);
+        self.fb.block_params(done)[0]
     }
 
     fn use_var(&mut self, x: VarId) -> Value {
@@ -833,6 +990,13 @@ impl<'a, 'b> Lower<'a, 'b> {
                     .fns
                     .get(c)
                     .ok_or_else(|| format!("未編譯的宣告: {c}"))?;
+                if vals.len() == 2 {
+                    if let Some(op) = nat_fast_op(c) {
+                        if self.sh.prog.get(c).is_some_and(|d| matches!(d.kind, DeclKind::Extern)) {
+                            return Ok(self.nat_fast(op, vals[0], vals[1], id));
+                        }
+                    }
+                }
                 // 常數（無參數）呼叫的是取值函式，參數為空，正好符合
                 self.call_id(id, &vals).ok_or_else(|| format!("{c}: 沒有回傳值"))?
             }
@@ -925,9 +1089,20 @@ impl<'a, 'b> Lower<'a, 'b> {
                 self.rt_val("mk_string", &[ptr, len])
             }
             Expr::IsShared(x) => {
+                // 內聯（同 rt_is_shared）：純量視為共享；否則 rc != 1
                 let v = self.use_var(*x);
-                let r = self.rt_val("is_shared", &[v]);
-                self.fb.ins().ireduce(types::I8, r)
+                let obj = self.fb.create_block();
+                let done = self.fb.create_block();
+                self.fb.append_block_param(done, types::I8);
+                let low = self.fb.ins().band_imm_s(v, 1);
+                let one = self.fb.ins().iconst(types::I8, 1);
+                self.fb.ins().brif(low, done, &[one.into()], obj, &[]);
+                self.fb.switch_to_block(obj);
+                let rc = self.load_at(types::I32, v, 0);
+                let r = self.fb.ins().icmp_imm_s(IntCC::NotEqual, rc, 1);
+                self.fb.ins().jump(done, &[r.into()]);
+                self.fb.switch_to_block(done);
+                self.fb.block_params(done)[0]
             }
         })
     }
@@ -1088,7 +1263,7 @@ fn compile_with(
         if !seen.insert(n.clone()) {
             continue;
         }
-        let decl = prog.get(&n).ok_or_else(|| format!("找不到 IR 宣告: {n}"))?;
+        let decl = prog.try_get(&n)?.ok_or_else(|| format!("找不到 IR 宣告: {n}"))?;
         match &decl.kind {
             DeclKind::Extern => {
                 if ext::lookup(&n.to_string()).is_none() && !native.contains_key(&n.to_string()) {

@@ -139,6 +139,21 @@ extern "C" fn nat_dec_le(a: u64, b: u64) -> u8 {
     (nat_cmp(a, b) != std::cmp::Ordering::Greater) as u8
 }
 extern "C" fn nat_repr(a: u64) -> u64 {
+    if is_scalar(a) {
+        // 小數：直接轉十進位（不經 BigUint）
+        let mut buf = [0u8; 20];
+        let mut n = unbox(a);
+        let mut i = buf.len();
+        loop {
+            i -= 1;
+            buf[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        return unsafe { alloc_string(std::str::from_utf8_unchecked(&buf[i..])) };
+    }
     unsafe { alloc_string(&nat_big(a).to_string()) }
 }
 
@@ -1296,10 +1311,12 @@ extern "C" fn str_map(f: u64, s: u64) -> u64 {
 }
 
 extern "C" fn str_intercalate(sep: u64, xs: u64) -> u64 {
-    let sepv = unsafe { string_of(sep).to_string() };
-    let parts: Vec<String> = list_elems(xs).into_iter().map(|e| unsafe { string_of(e).to_string() }).collect();
+    let out = {
+        let parts: Vec<&str> = list_elems(xs).into_iter().map(|e| unsafe { string_of(e) }).collect();
+        parts.join(unsafe { string_of(sep) })
+    };
     rt_dec(xs);
-    unsafe { alloc_string(&parts.join(&sepv)) }
+    unsafe { alloc_string(&out) }
 }
 
 extern "C" fn str_join(xs: u64) -> u64 {

@@ -55,19 +55,28 @@ pub extern "C" fn rt_take_io_error(error_cidx: u64) -> u64 {
     io_error_result(&msg, error_cidx)
 }
 
+/// 所有執行緒中「有待處理錯誤」的執行緒數。生成的程式碼在每次呼叫後先讀這個值
+///（一次記憶體讀取），只有非零時才呼叫 `rt_pending` 查詢本執行緒的旗標。
+pub static PENDING_ANY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// 設定執行期錯誤。之後生成的程式碼會在每次呼叫後檢查旗標並逐層回傳。
 pub fn raise(msg: impl Into<String>) {
     PENDING.with(|p| {
         let mut p = p.borrow_mut();
         if p.is_none() {
             *p = Some(msg.into());
+            PENDING_ANY.fetch_add(1, Ordering::SeqCst);
         }
     });
 }
 
 /// 取出並清除待處理的錯誤。
 pub fn take_error() -> Option<String> {
-    PENDING.with(|p| p.borrow_mut().take())
+    let e = PENDING.with(|p| p.borrow_mut().take());
+    if e.is_some() {
+        PENDING_ANY.fetch_sub(1, Ordering::SeqCst);
+    }
+    e
 }
 
 /// 是否有待處理的錯誤（不取出）。
@@ -177,10 +186,27 @@ pub unsafe fn alloc_ctor_raw(tag: u8, size: usize) -> u64 {
 }
 
 /// 配置一塊 `size` 位元組的物件（不含前綴），回傳物件位址。
+/// 小物件（含前綴 ≤ 256 位元組）先從本執行緒的空閒串列取用，避免每次都進系統配置器。
 unsafe fn alloc_obj(size: usize) -> u64 {
     let total = size + PREFIX;
-    let layout = Layout::from_size_align(total, 8).expect("layout");
-    let base = alloc(layout);
+    let base = if total <= SMALL_MAX {
+        let cls = total / 8;
+        let head = FREE.with(|f| {
+            let h = f[cls].get();
+            if h != 0 {
+                // 空閒區塊的下一個指標存在前綴之後
+                f[cls].set(((h + PREFIX) as *const usize).read());
+            }
+            h
+        });
+        if head != 0 {
+            head as *mut u8
+        } else {
+            alloc(Layout::from_size_align(total, 8).expect("layout"))
+        }
+    } else {
+        alloc(Layout::from_size_align(total, 8).expect("layout"))
+    };
     if base.is_null() {
         fatal("記憶體不足");
     }
@@ -188,6 +214,13 @@ unsafe fn alloc_obj(size: usize) -> u64 {
     #[cfg(any(debug_assertions, feature = "rc-debug"))]
     LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     base as u64 + PREFIX as u64
+}
+
+/// 小物件的上限（含前綴）與各大小類別的空閒串列（每 8 位元組一類）。
+const SMALL_MAX: usize = 256;
+thread_local! {
+    static FREE: [std::cell::Cell<usize>; SMALL_MAX / 8 + 1] =
+        const { [const { std::cell::Cell::new(0) }; SMALL_MAX / 8 + 1] };
 }
 
 /// 存活物件數（RC 除錯模式：debug 組建或 `rc-debug` feature）。
@@ -221,6 +254,15 @@ unsafe fn free_obj(o: u64) {
     let total = (base as *const usize).read();
     #[cfg(any(debug_assertions, feature = "rc-debug"))]
     LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    if total <= SMALL_MAX {
+        // 放回本執行緒的空閒串列（在其他執行緒釋放也沒關係：區塊大小由前綴決定）
+        let cls = total / 8;
+        FREE.with(|f| {
+            ((base as usize + PREFIX) as *mut usize).write(f[cls].get());
+            f[cls].set(base as usize);
+        });
+        return;
+    }
     dealloc(base, Layout::from_size_align(total, 8).expect("layout"));
 }
 
@@ -359,6 +401,12 @@ unsafe fn drop_ref(o: u64) -> bool {
     }
 }
 
+/// 引用計數已由呼叫端（JIT 的原子減法）降到 0：直接釋放。
+pub extern "C" fn rt_release(o: u64) {
+    std::sync::atomic::fence(Ordering::Acquire);
+    unsafe { release(o) }
+}
+
 pub extern "C" fn rt_dec(o: u64) {
     check_null(o, "rt_dec");
     if is_scalar(o) {
@@ -471,16 +519,27 @@ pub fn apply_vec(f: u64, args: &[u64]) -> u64 {
         let fun = rd(f, 8);
         let arity = ((f + 16) as *const u16).read() as usize;
         let nfixed = closure_fixed(f);
-        let mut all: Vec<u64> = (0..nfixed as u64).map(|i| rd(f, 24 + 8 * i)).collect();
-        for &a in &all {
+        let total = nfixed + args.len();
+        // 常見情況（參數 ≤ 16）用堆疊緩衝區，不在每次套用時配置 Vec
+        let mut buf = [0u64; 16];
+        let mut heap: Vec<u64> = Vec::new();
+        let all: &mut [u64] = if total <= buf.len() {
+            &mut buf[..total]
+        } else {
+            heap.resize(total, 0);
+            &mut heap
+        };
+        for (i, slot) in all.iter_mut().enumerate().take(nfixed) {
+            let a = rd(f, 24 + 8 * i as u64);
             rt_inc(a, 1);
+            *slot = a;
         }
+        all[nfixed..].copy_from_slice(args);
         rt_dec(f);
-        all.extend_from_slice(args);
-        if all.len() == arity {
-            call_fn(fun, &all)
-        } else if all.len() < arity {
-            let c = alloc_closure(fun, arity as u16, all.len() as u16);
+        if total == arity {
+            call_fn(fun, all)
+        } else if total < arity {
+            let c = alloc_closure(fun, arity as u16, total as u16);
             for (i, &a) in all.iter().enumerate() {
                 wr(c, 24 + 8 * i as u64, a);
             }
