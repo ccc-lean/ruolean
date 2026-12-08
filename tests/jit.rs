@@ -4,7 +4,7 @@ fn compile() -> (extern "C" fn(i64, i64) -> i64, extern "C" fn(i64) -> i64) {
     let mut jit = Jit::new().expect("JIT");
     let add = jit.define_add().expect("add");
     let sum = jit.define_sum_to().expect("sum_to");
-    jit.finalize();
+    jit.finalize().expect("finalize");
     unsafe {
         (
             std::mem::transmute::<usize, extern "C" fn(i64, i64) -> i64>(jit.address(add) as usize),

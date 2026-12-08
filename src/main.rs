@@ -153,7 +153,7 @@ fn jit_demo() -> AnyResult {
     let mut jit = Jit::new()?;
     let add_id = jit.define_add()?;
     let sum_id = jit.define_sum_to()?;
-    jit.finalize();
+    jit.finalize()?;
     let add: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(jit.address(add_id)) };
     let sum_to: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(jit.address(sum_id)) };
     println!("add(2, 3)     = {}", add(2, 3));

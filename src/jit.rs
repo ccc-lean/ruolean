@@ -134,8 +134,10 @@ impl Jit {
     }
 
     /// 把所有待定的函式載入記憶體（重定位、設定權限），之後才能呼叫。
-    pub fn finalize(&mut self) {
-        self.module.finalize_definitions().expect("finalize");
+    pub fn finalize(&mut self) -> JitResult<()> {
+        self.module
+            .finalize_definitions()
+            .map_err(|e| e.to_string())
     }
 
     /// 取得已 finalize 的函式位址。

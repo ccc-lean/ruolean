@@ -126,8 +126,8 @@ impl Olean {
         let flags = data[6];
         let lean_version = c_string(&data[7..0x28]);
         let githash = c_string(&data[0x28..0x50]);
-        let base = read_u64(&data, 0x50);
-        let root = read_u64(&data, 0x58);
+        let base = read_u64(&data, 0x50)?;
+        let root = read_u64(&data, 0x58)?;
         let header = Header {
             version,
             flags,
@@ -177,14 +177,14 @@ impl Olean {
             return Ok(Obj::Scalar(v >> 1));
         }
         let off = self.offset_of(v)?;
-        let cs_sz = read_u16(&self.data, off + 4) as usize;
+        let cs_sz = read_u16(&self.data, off + 4)? as usize;
         let other = self.data[off + 6] as usize;
         let tag = self.data[off + 7];
         match tag {
             0..=MAX_CTOR_TAG => {
                 let fields = (0..other)
                     .map(|i| read_u64(&self.data, off + 8 + 8 * i))
-                    .collect();
+                    .collect::<Result<Vec<_>>>()?;
                 let scalar_start = off + 8 + 8 * other;
                 let scalar_end = off + cs_sz;
                 let scalars = self
@@ -198,15 +198,15 @@ impl Olean {
                 })
             }
             TAG_ARRAY => {
-                let size = read_u64(&self.data, off + 8) as usize;
+                let size = read_u64(&self.data, off + 8)? as usize;
                 let fields = (0..size)
                     .map(|i| read_u64(&self.data, off + 24 + 8 * i))
-                    .collect();
+                    .collect::<Result<Vec<_>>>()?;
                 Ok(Obj::Array(fields))
             }
             TAG_STRING => {
                 // 欄位：size（含結尾 NUL 的位元組數）、capacity、length（字元數）、資料
-                let size = read_u64(&self.data, off + 8) as usize;
+                let size = read_u64(&self.data, off + 8)? as usize;
                 if size == 0 {
                     return Err(OleanError::Malformed("字串長度為 0".into()));
                 }
@@ -221,11 +221,19 @@ impl Olean {
             }
             TAG_MPZ => {
                 // 佈局：header | alloc:i32 @8 | size:i32 @12 | limb 指標 @16（絕對位址）
-                let size = i32::from_le_bytes(self.data[off + 12..off + 16].try_into().expect("4 bytes"));
+                let size = i32::from_le_bytes(
+                    self.data
+                        .get(off + 12..off + 16)
+                        .ok_or(OleanError::OutOfRange { addr: v })?
+                        .try_into()
+                        .expect("4 bytes"),
+                );
                 let n = size.unsigned_abs() as usize;
-                let ptr = read_u64(&self.data, off + 16);
+                let ptr = read_u64(&self.data, off + 16)?;
                 let loff = self.offset_of(ptr)?;
-                let limbs = (0..n).map(|i| read_u64(&self.data, loff + 8 * i)).collect();
+                let limbs = (0..n)
+                    .map(|i| read_u64(&self.data, loff + 8 * i))
+                    .collect::<Result<Vec<_>>>()?;
                 Ok(Obj::Mpz { limbs })
             }
             _ => Ok(Obj::Other { tag }),
@@ -260,12 +268,18 @@ impl Olean {
     }
 }
 
-fn read_u64(data: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes(data[off..off + 8].try_into().expect("8 bytes"))
+fn read_u64(data: &[u8], off: usize) -> Result<u64> {
+    let b = data
+        .get(off..off + 8)
+        .ok_or(OleanError::Malformed(format!("偏移 0x{off:x} 超出檔案範圍")))?;
+    Ok(u64::from_le_bytes(b.try_into().expect("8 bytes")))
 }
 
-fn read_u16(data: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes(data[off..off + 2].try_into().expect("2 bytes"))
+fn read_u16(data: &[u8], off: usize) -> Result<u16> {
+    let b = data
+        .get(off..off + 2)
+        .ok_or(OleanError::Malformed(format!("偏移 0x{off:x} 超出檔案範圍")))?;
+    Ok(u16::from_le_bytes(b.try_into().expect("2 bytes")))
 }
 
 /// 讀取以 NUL 結尾的 C 字串（欄位內可能有後續的填充位元組）。

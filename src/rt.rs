@@ -436,8 +436,8 @@ unsafe fn call_fn(fun: u64, a: &[u64]) -> u64 {
 
 pub extern "C" fn rt_mk_string(ptr: u64, len: u64) -> u64 {
     let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) };
-    let s = std::str::from_utf8(bytes).expect("字串常數不是 UTF-8");
-    unsafe { alloc_string(s) }
+    let s = String::from_utf8_lossy(bytes);
+    unsafe { alloc_string(&s) }
 }
 
 pub extern "C" fn rt_is_shared(o: u64) -> u64 {

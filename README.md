@@ -93,6 +93,14 @@ cargo build && ./target/debug/ruolean ir-check "$LEAN_LIB/Init" 2>&1 | tail -3
 
 ## 版本紀錄
 
+- **v1.0（完成）：穩定性**
+  - 解碼路徑不再 panic：olean 物件圖的越界讀取改回傳 `Result`（`read_u64`/`read_u16`/mpz）、
+    `Jit::finalize` 回傳 `Result`、字串常數改用 lossy UTF-8。
+  - 新增 `tests/fuzz.rs`：決定性隨機輸入的差分測試（500 迭代 × 5 個函式），以及
+    `full_lib_decodes`（`cargo test -- --ignored`）：整個工具鏈 Init/Std/Lean/Lake
+    共 2,580 模組、113,702 條 IR 全部解碼，失敗數 0。
+  - `Cargo.toml` 版本號 1.0.0。
+
 - **v0.8（完成）：Cranelift 升級 0.104 → 0.138**
   - API 遷移：`MemFlags` → `MemFlagsData`、block 參數改為 `BlockArg`、`finalize` 需傳
     `target_config`、變數宣告改為 `declare_var(ty)` 自行配置索引（改用 vmap 對應 IR 變數編號）、

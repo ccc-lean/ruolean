@@ -14,6 +14,15 @@
 
 ## 里程碑
 
+### v1.0 — 穩定性 ✅（2026-12-08 完成）
+
+- [x] 解碼路徑不再 panic：olean 物件圖越界讀取改回傳 `Result`；`Jit::finalize` 回傳 `Result`。
+- [x] `tests/fuzz.rs`：決定性隨機輸入差分測試（500 迭代 × subSat/mulTwo/sumTo/greet/strLen）。
+- [x] `full_lib_decodes`（`--ignored` 長測試）：Init/Std/Lean/Lake 2,580 模組、113,702 條 IR，
+  失敗 0、無 panic。
+- [x] `Cargo.toml` 版本號 1.0.0。
+- [ ] 公開 API 的文件註解持續補齊（多數 pub 項目已有；隨新增補上）。
+
 ### v0.8 — Cranelift 升級 ✅（2026-12-08 完成）
 
 - [x] Cranelift 0.104 → 0.138、hashbrown/indexmap 解除鎖定；最低 rustc 提高至 1.97。
