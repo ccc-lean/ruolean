@@ -167,6 +167,8 @@ fn rt_helpers() -> Vec<RtHelper> {
         h("unbox_u64", rt::rt_unbox_u64 as *const () as usize, vec![i], Some(i)),
         h("box_f64", rt::rt_box_f64 as *const () as usize, vec![types::F64], Some(i)),
         h("unbox_f64", rt::rt_unbox_f64 as *const () as usize, vec![i], Some(types::F64)),
+        h("box_f32", rt::rt_box_f32 as *const () as usize, vec![types::F32], Some(i)),
+        h("unbox_f32", rt::rt_unbox_f32 as *const () as usize, vec![i], Some(types::F32)),
         h("mark_persistent", rt::rt_mark_persistent as *const () as usize, vec![i], None),
         h("mk_big", crate::ext::rt_mk_big as *const () as usize, vec![i, i], Some(i)),
         h("pending", rt::rt_pending as *const () as usize, vec![], Some(i)),
@@ -740,6 +742,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                     }
                     IrType::UInt64 | IrType::USize => self.rt_val("box_u64", &[v]),
                     IrType::Float => self.rt_val("box_f64", &[v]),
+                    IrType::Float32 => self.rt_val("box_f32", &[v]),
                     _ => v,
                 }
             }
@@ -752,6 +755,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                     }
                     IrType::UInt64 | IrType::USize => self.rt_val("unbox_u64", &[v]),
                     IrType::Float => self.rt("unbox_f64", &[v]).ok_or("unbox_f64")?,
+                    IrType::Float32 => self.rt("unbox_f32", &[v]).ok_or("unbox_f32")?,
                     _ => v,
                 }
             }

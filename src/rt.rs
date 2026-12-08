@@ -471,6 +471,18 @@ pub extern "C" fn rt_unbox_f64(o: u64) -> f64 {
     unsafe { ((o + 8) as *const f64).read() }
 }
 
+pub extern "C" fn rt_box_f32(v: f32) -> u64 {
+    unsafe {
+        let o = alloc_ctor(0, 0, 4);
+        ((o + 8) as *mut f32).write(v);
+        o
+    }
+}
+
+pub extern "C" fn rt_unbox_f32(o: u64) -> f32 {
+    unsafe { ((o + 8) as *const f32).read() }
+}
+
 /// 讀取 IO 錯誤結果中的訊息（`EStateM.Result.error (IO.Error.userError msg) _`）。
 pub fn io_error_message(r: u64) -> String {
     unsafe {

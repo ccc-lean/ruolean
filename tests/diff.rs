@@ -73,6 +73,12 @@ fn make_arg(spec: &str) -> Av {
         }
         "u" => Av::U(body.parse::<u64>().expect("UInt")),
         "b" => Av::U(body.parse::<u64>().expect("Bool")),
+        "i" => {
+            // Int：小整數是 box 的 32 位元二補數
+            let v: i64 = body.parse::<i64>().expect("Int");
+            assert!((i32::MIN as i64..=i32::MAX as i64).contains(&v), "Int 大數不支援");
+            Av::U(ruolean::rt::box_nat((v as i32) as u32 as u64))
+        }
         "ls" => {
             let items: Vec<u64> = if body.is_empty() {
                 Vec::new()
@@ -90,10 +96,11 @@ unsafe fn obj_nat(b: BigUint) -> u64 {
     nat_obj(b)
 }
 
-/// 依參數型別呼叫函式。支援：全部為 u64 參數（最多 4 個），以及 (Float, Float) → Float。
-unsafe fn call(p: *const u8, args: &[Av], ret_float: bool) -> Result<u64, f64> {
+/// 依參數型別呼叫函式。支援：全部為 u64 參數（最多 4 個）、(Float, Float) → Float（f64）、
+/// 以及含 Float32 參數的簽名（回傳寬度依結果種類決定）。
+unsafe fn call(p: *const u8, args: &[Av], kind: &str) -> Result<u64, f64> {
     let addr = p as usize;
-    if ret_float {
+    if kind == "float" {
         assert!(matches!(args, [Av::F(_), Av::F(_)]), "只支援 (Float, Float) → Float");
         let (a, b) = match (args[0], args[1]) {
             (Av::F(a), Av::F(b)) => (a, b),
@@ -101,6 +108,46 @@ unsafe fn call(p: *const u8, args: &[Av], ret_float: bool) -> Result<u64, f64> {
         };
         let f = std::mem::transmute::<usize, extern "C" fn(f64, f64) -> f64>(addr);
         return Err(f(a, b));
+    }
+    let has_f32 = args.iter().any(|a| matches!(a, Av::F(_)));
+    let f32_ret = kind == "f32bits";
+    if has_f32 || f32_ret {
+        macro_rules! abi {
+            ($addr:expr, $($t:ty),* => $r:ty) => {
+                std::mem::transmute::<usize, extern "C" fn($($t),*) -> $r>($addr)
+            };
+        }
+        // 回傳寬度：f32bits → f32（取位元）；uint → u32；bool → u8；其他 → u64
+        if f32_ret {
+            let bits: u32 = match args {
+                [] => abi!(addr, => f32)().to_bits(),
+                [Av::F(a)] => abi!(addr, f32 => f32)(*a as f32).to_bits(),
+                [Av::F(a), Av::F(b)] => abi!(addr, f32, f32 => f32)(*a as f32, *b as f32).to_bits(),
+                [Av::F(a), Av::F(b), Av::F(c)] => abi!(addr, f32, f32, f32 => f32)(*a as f32, *b as f32, *c as f32).to_bits(),
+                [Av::U(a)] => abi!(addr, u64 => f32)(*a).to_bits(),
+                [Av::U(a), Av::U(b)] => abi!(addr, u64, u64 => f32)(*a, *b).to_bits(),
+                [Av::F(a), Av::U(b)] => abi!(addr, f32, u64 => f32)(*a as f32, *b).to_bits(),
+                [Av::U(a), Av::F(b)] => abi!(addr, u64, f32 => f32)(*a, *b as f32).to_bits(),
+                [Av::F(a), Av::F(b), Av::U(c)] => abi!(addr, f32, f32, u64 => f32)(*a as f32, *b as f32, *c).to_bits(),
+                other => panic!("不支援的 f32bits 參數組合: {other:?}"),
+            };
+            return Ok(bits as u64);
+        }
+        let u64_ret: u64 = match kind {
+            "uint" => match args {
+                [Av::F(a)] => abi!(addr, f32 => u32)(*a as f32) as u64,
+                _ => panic!("不支援的 uint+Float32 參數組合: {args:?}"),
+            },
+            "bool" => match args {
+                [Av::F(a), Av::F(b)] => abi!(addr, f32, f32 => u8)(*a as f32, *b as f32) as u64,
+                _ => panic!("不支援的 bool+Float32 參數組合: {args:?}"),
+            },
+            _ => match args {
+                [Av::F(a)] => abi!(addr, f32 => u64)(*a as f32),
+                other => panic!("不支援的 Float32 參數組合: {other:?}"),
+            },
+        };
+        return Ok(u64_ret);
     }
     let u: Vec<u64> = args
         .iter()
@@ -132,6 +179,8 @@ unsafe fn render(kind: &str, r: Result<u64, f64>) -> String {
         }
         ("uint", Ok(v)) => v.to_string(),
         ("bool", Ok(v)) => if v & 0xff != 0 { "true" } else { "false" }.to_string(),
+        // Float32 位元（UInt32 的十進位表示）
+        ("f32bits", Ok(v)) => v.to_string(),
         ("str", Ok(o)) => string_of(o).to_string(),
         ("liststr", Ok(o)) => {
             let xs: Vec<String> = list_elems(o).into_iter().map(|e| string_of(e).to_string()).collect();
@@ -222,8 +271,7 @@ fn samples_match_lean_golden() {
                 }
                 let p = compiled.entry(&parse_name(&c.func)).expect("入口");
                 let args: Vec<Av> = c.args.iter().map(|s| make_arg(s)).collect();
-                let ret_float = c.kind == "float";
-                let got = unsafe { render(&c.kind, call(p, &args, ret_float)) };
+                let got = unsafe { render(&c.kind, call(p, &args, &c.kind)) };
                 if got == c.expected {
                     passed += 1;
                 } else {

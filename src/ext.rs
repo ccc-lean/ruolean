@@ -313,6 +313,213 @@ extern "C" fn f_of_scientific(m: u64, s: u64, e: u64) -> f64 {
     txt.parse::<f64>().unwrap_or(f64::NAN)
 }
 
+// ───────────────────── Float32 ─────────────────────
+
+extern "C" fn f32_add(a: f32, b: f32) -> f32 {
+    a + b
+}
+extern "C" fn f32_sub(a: f32, b: f32) -> f32 {
+    a - b
+}
+extern "C" fn f32_mul(a: f32, b: f32) -> f32 {
+    a * b
+}
+extern "C" fn f32_div(a: f32, b: f32) -> f32 {
+    a / b
+}
+extern "C" fn f32_neg(a: f32) -> f32 {
+    -a
+}
+extern "C" fn f32_sqrt(a: f32) -> f32 {
+    a.sqrt()
+}
+extern "C" fn f32_abs(a: f32) -> f32 {
+    a.abs()
+}
+extern "C" fn f32_floor(a: f32) -> f32 {
+    a.floor()
+}
+extern "C" fn f32_ceil(a: f32) -> f32 {
+    a.ceil()
+}
+extern "C" fn f32_round(a: f32) -> f32 {
+    a.round()
+}
+extern "C" fn f32_lt(a: f32, b: f32) -> u8 {
+    (a < b) as u8
+}
+extern "C" fn f32_le(a: f32, b: f32) -> u8 {
+    (a <= b) as u8
+}
+extern "C" fn f32_beq(a: f32, b: f32) -> u8 {
+    (a == b) as u8
+}
+extern "C" fn f32_is_nan(a: f32) -> u8 {
+    a.is_nan() as u8
+}
+extern "C" fn f32_is_inf(a: f32) -> u8 {
+    a.is_infinite() as u8
+}
+extern "C" fn f32_is_finite(a: f32) -> u8 {
+    a.is_finite() as u8
+}
+extern "C" fn f32_of_nat(a: u64) -> f32 {
+    nat_big(a).to_string().parse::<f32>().unwrap_or(f32::NAN)
+}
+extern "C" fn f32_of_scientific(m: u64, s: u64, e: u64) -> f32 {
+    let txt = format!("{}e{}{}", nat_big(m), if s & 0xff != 0 { "-" } else { "" }, nat_sat(e));
+    txt.parse::<f32>().unwrap_or(f32::NAN)
+}
+extern "C" fn f32_to_string(a: f32) -> u64 {
+    unsafe { alloc_string(&format!("{a:.6}")) }
+}
+extern "C" fn f32_to_f64(a: f32) -> f64 {
+    a as f64
+}
+extern "C" fn f64_to_f32(a: f64) -> f32 {
+    a as f32
+}
+/// 讀取 Int 的值（4.36 執行期表示：小整數是 box 的 32 位元二補數；大整數是 mpz）。
+fn int_big(o: u64) -> i64 {
+    if is_scalar(o) {
+        return (unbox(o) as u32) as i32 as i64;
+    }
+    let t = unsafe { tag_of(o) };
+    if t == TAG_MPZ {
+        let b = nat_big(o);
+        return b.to_i64().unwrap_or(i64::MAX);
+    }
+    // 大整數的建構子包裝：tag 1 = 負值（negSucc 類），欄位 0 是 mpz
+    let b = nat_big(unsafe { rd(o, 8) });
+    let v = b.to_i64().unwrap_or(i64::MAX);
+    if t == 1 {
+        -v
+    } else {
+        v
+    }
+}
+
+extern "C" fn f32_scale_b(a: f32, n: u64) -> f32 {
+    let k = int_big(n);
+    libm_scale_b(a, k)
+}
+/// IEEE 的 scaleB：以 2 的冪縮放，不用 pow（避免精度誤差）
+fn libm_scale_b(a: f32, k: i64) -> f32 {
+    if k.abs() > 1000 {
+        return if a == 0.0 { a } else if k > 0 { f32::INFINITY } else { 0.0 };
+    }
+    a * (2f32).powi(k as i32)
+}
+extern "C" fn f32_maximum(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        f32::NAN
+    } else if a > b || b.is_nan() {
+        a
+    } else {
+        b
+    }
+}
+extern "C" fn f32_minimum(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        f32::NAN
+    } else if a < b || b.is_nan() {
+        a
+    } else {
+        b
+    }
+}
+extern "C" fn f32_maximum_number(a: f32, b: f32) -> f32 {
+    if a.is_nan() {
+        b
+    } else if b.is_nan() {
+        a
+    } else {
+        a.max(b)
+    }
+}
+extern "C" fn f32_minimum_number(a: f32, b: f32) -> f32 {
+    if a.is_nan() {
+        b
+    } else if b.is_nan() {
+        a
+    } else {
+        a.min(b)
+    }
+}
+extern "C" fn f32_to_u8(a: f32) -> u8 {
+    a as u8
+}
+extern "C" fn f32_to_u16(a: f32) -> u16 {
+    a as u16
+}
+extern "C" fn f32_to_u32(a: f32) -> u32 {
+    a as u32
+}
+extern "C" fn f32_to_u64(a: f32) -> u64 {
+    a as u64
+}
+extern "C" fn f32_to_i8(a: f32) -> u8 {
+    a as i8 as u8
+}
+extern "C" fn f32_to_i16(a: f32) -> u16 {
+    a as i16 as u16
+}
+extern "C" fn f32_to_i32(a: f32) -> u32 {
+    a as i32 as u32
+}
+extern "C" fn f32_to_i64(a: f32) -> u64 {
+    a as i64 as u64
+}
+extern "C" fn f32_to_bits(a: f32) -> u32 {
+    a.to_bits()
+}
+extern "C" fn f32_of_bits(a: u32) -> f32 {
+    f32::from_bits(a)
+}
+extern "C" fn f32_to_model(a: f32) -> u32 {
+    a.to_bits()
+}
+extern "C" fn f32_of_model(a: u32) -> f32 {
+    f32::from_bits(a)
+}
+extern "C" fn f32_fma(a: f32, b: f32, c: f32) -> f32 {
+    a.mul_add(b, c)
+}
+extern "C" fn f32_nan() -> f32 {
+    f32::NAN
+}
+extern "C" fn f32_inf() -> f32 {
+    f32::INFINITY
+}
+extern "C" fn f32_of_nat_boxed(a: u64) -> u64 {
+    let v = f32_of_nat(a);
+    unsafe { rt_box_f32(v) }
+}
+extern "C" fn f32_of_scientific_boxed(m: u64, s: u64, e: u64) -> u64 {
+    let v = f32_of_scientific(m, s, e);
+    unsafe { rt_box_f32(v) }
+}
+extern "C" fn f32_pow(a: f32, b: f32) -> f32 {
+    a.powf(b)
+}
+extern "C" fn f32_atan2(a: f32, b: f32) -> f32 {
+    a.atan2(b)
+}
+
+macro_rules! f32_fn1 {
+    ($($name:ident => $method:ident),* $(,)?) => {
+        $(extern "C" fn $name(a: f32) -> f32 { a.$method() })*
+    };
+}
+f32_fn1! {
+    f32_sin => sin, f32_cos => cos, f32_tan => tan,
+    f32_asin => asin, f32_acos => acos, f32_atan => atan,
+    f32_sinh => sinh, f32_cosh => cosh, f32_tanh => tanh,
+    f32_asinh => asinh, f32_acosh => acosh, f32_atanh => atanh,
+    f32_exp => exp, f32_log => ln, f32_exp2 => exp2, f32_log2 => log2, f32_log10 => log10,
+    f32_cbrt => cbrt,
+}
+
 // ───────────────────── String ─────────────────────
 
 extern "C" fn str_append(a: u64, b: u64) -> u64 {
@@ -1148,6 +1355,73 @@ pub fn lookup(name: &str) -> Option<usize> {
         "Float.toString" => f_to_string as *const () as usize,
         "Float.toUInt64" => f_to_u64 as *const () as usize,
         "Float.ofScientific" => f_of_scientific as *const () as usize,
+        "Float32.add" => f32_add as *const () as usize,
+        "Float32.sub" => f32_sub as *const () as usize,
+        "Float32.mul" => f32_mul as *const () as usize,
+        "Float32.div" => f32_div as *const () as usize,
+        "Float32.neg" => f32_neg as *const () as usize,
+        "Float32.sqrt" => f32_sqrt as *const () as usize,
+        "Float32.abs" => f32_abs as *const () as usize,
+        "Float32.floor" => f32_floor as *const () as usize,
+        "Float32.ceil" => f32_ceil as *const () as usize,
+        "Float32.round" => f32_round as *const () as usize,
+        "Float32.lt" => f32_lt as *const () as usize,
+        "Float32.le" => f32_le as *const () as usize,
+        "Float32.beq" => f32_beq as *const () as usize,
+        "Float32.decLt" => f32_lt as *const () as usize,
+        "Float32.decLe" => f32_le as *const () as usize,
+        "Float32.isNaN" => f32_is_nan as *const () as usize,
+        "Float32.isInf" => f32_is_inf as *const () as usize,
+        "Float32.isFinite" => f32_is_finite as *const () as usize,
+        "Float32.ofNat" => f32_of_nat as *const () as usize,
+        "Float32.ofNat._boxed" => f32_of_nat_boxed as *const () as usize,
+        "Float32.ofScientific" => f32_of_scientific as *const () as usize,
+        "Float32.ofScientific._boxed" => f32_of_scientific_boxed as *const () as usize,
+        "Float32.toString" => f32_to_string as *const () as usize,
+        "Float32.toFloat" => f32_to_f64 as *const () as usize,
+        "Float.toFloat32" => f64_to_f32 as *const () as usize,
+        "Float32.scaleB" => f32_scale_b as *const () as usize,
+        "Float32.maximum" => f32_maximum as *const () as usize,
+        "Float32.minimum" => f32_minimum as *const () as usize,
+        "Float32.maximumNumber" => f32_maximum_number as *const () as usize,
+        "Float32.minimumNumber" => f32_minimum_number as *const () as usize,
+        "Float32.toUInt8" => f32_to_u8 as *const () as usize,
+        "Float32.toUInt16" => f32_to_u16 as *const () as usize,
+        "Float32.toUInt32" => f32_to_u32 as *const () as usize,
+        "Float32.toUInt64" => f32_to_u64 as *const () as usize,
+        "Float32.toUSize" => f32_to_u64 as *const () as usize,
+        "Float32.toInt8" => f32_to_i8 as *const () as usize,
+        "Float32.toInt16" => f32_to_i16 as *const () as usize,
+        "Float32.toInt32" => f32_to_i32 as *const () as usize,
+        "Float32.toInt64" => f32_to_i64 as *const () as usize,
+        "Float32.toISize" => f32_to_i64 as *const () as usize,
+        "Float32.toBits" => f32_to_bits as *const () as usize,
+        "Float32.ofBits" => f32_of_bits as *const () as usize,
+        "Float32.toModel" => f32_to_model as *const () as usize,
+        "Float32.ofModel" => f32_of_model as *const () as usize,
+        "Float32.fma" => f32_fma as *const () as usize,
+        "Float32.nan" => f32_nan as *const () as usize,
+        "Float32.inf" => f32_inf as *const () as usize,
+        "Float32.pow" => f32_pow as *const () as usize,
+        "Float32.atan2" => f32_atan2 as *const () as usize,
+        "Float32.sin" => f32_sin as *const () as usize,
+        "Float32.cos" => f32_cos as *const () as usize,
+        "Float32.tan" => f32_tan as *const () as usize,
+        "Float32.asin" => f32_asin as *const () as usize,
+        "Float32.acos" => f32_acos as *const () as usize,
+        "Float32.atan" => f32_atan as *const () as usize,
+        "Float32.sinh" => f32_sinh as *const () as usize,
+        "Float32.cosh" => f32_cosh as *const () as usize,
+        "Float32.tanh" => f32_tanh as *const () as usize,
+        "Float32.asinh" => f32_asinh as *const () as usize,
+        "Float32.acosh" => f32_acosh as *const () as usize,
+        "Float32.atanh" => f32_atanh as *const () as usize,
+        "Float32.exp" => f32_exp as *const () as usize,
+        "Float32.log" => f32_log as *const () as usize,
+        "Float32.exp2" => f32_exp2 as *const () as usize,
+        "Float32.log2" => f32_log2 as *const () as usize,
+        "Float32.log10" => f32_log10 as *const () as usize,
+        "Float32.cbrt" => f32_cbrt as *const () as usize,
         "String.append" => str_append as *const () as usize,
         "String.length" => str_length as *const () as usize,
         "String.push" => str_push as *const () as usize,

@@ -19,7 +19,7 @@ def main : IO Unit := pure ()
 
 #eval show IO Unit from do
   -- sumList / sumListAcc
-  for n in [0:12] do
+  for n in [0:30] do
     let xs := (List.range n).map (· * 3 + 1)
     emit s!"sumList_{n}" "sumList" "nat" (toString (sumList xs)) [s!"l:{csv xs}"]
     emit s!"sumListAcc_{n}" "sumListAcc" "nat" (toString (sumListAcc 7 xs)) [s!"n:7", s!"l:{csv xs}"]
@@ -47,9 +47,9 @@ def main : IO Unit := pure ()
   emit "greet_empty" "greet" "str" (greet "") ["s:"]
   emit "strLen_unicode" "strLen" "nat" (toString (strLen "héllo")) ["s:héllo"]
   -- Nat
-  for n in [0, 1, 10, 100] do
+  for n in [0, 1, 5, 10, 25, 50, 100, 1000] do
     emit s!"sumTo_{n}" "sumTo" "nat" (toString (sumTo n)) [s!"n:{n}"]
-  for (a, b) in [(3, 10), (10, 3), (0, 0), (5, 5)] do
+  for (a, b) in [(3, 10), (10, 3), (0, 0), (5, 5), (1, 1), (100, 99), (99, 100), (1000, 7)] do
     emit s!"subSat_{a}_{b}" "subSat" "nat" (toString (subSat a b)) [s!"n:{a}", s!"n:{b}"]
   emit "mulTwo_21" "mulTwo" "nat" (toString (mulTwo 21)) ["n:21"]
   -- Float
@@ -103,3 +103,57 @@ def main : IO Unit := pure ()
     emit s!"splitBy_{s.length}_{sep.length}" "splitBy" "liststr" (toString (splitBy s sep))
       [s!"s:{s}", s!"s:{sep}"]
 
+
+-- v0.6：Float32（回傳值以 toBits 的十進位做位元級比對）
+#eval show IO Unit from do
+  let pairs : List (Float32 × Float32) :=
+    [(1.5, 2.5), (3.0, 4.0), (0.1, 0.2), (-2.5, 1.5), (1.0, 0.0), (0.0, 0.0), (100.25, 0.5)]
+  for (a, b) in pairs do
+    emit s!"f32add_{a}_{b}" "f32add" "f32bits" (toString (f32add a b).toBits) [s!"f:{a}", s!"f:{b}"]
+    emit s!"f32sub_{a}_{b}" "f32sub" "f32bits" (toString (f32sub a b).toBits) [s!"f:{a}", s!"f:{b}"]
+    emit s!"f32mul_{a}_{b}" "f32mul" "f32bits" (toString (f32mul a b).toBits) [s!"f:{a}", s!"f:{b}"]
+    emit s!"f32div_{a}_{b}" "f32div" "f32bits" (toString (f32div a b).toBits) [s!"f:{a}", s!"f:{b}"]
+    emit s!"f32lt_{a}_{b}" "f32lt" "bool" (toString (f32lt a b)) [s!"f:{a}", s!"f:{b}"]
+    emit s!"f32le_{a}_{b}" "f32le" "bool" (toString (f32le a b)) [s!"f:{a}", s!"f:{b}"]
+    emit s!"f32eq_{a}_{b}" "f32eq" "bool" (toString (f32eq a b)) [s!"f:{a}", s!"f:{b}"]
+    emit s!"f32maxN_{a}_{b}" "f32maxN" "f32bits" (toString (f32maxN a b).toBits) [s!"f:{a}", s!"f:{b}"]
+    emit s!"f32minN_{a}_{b}" "f32minN" "f32bits" (toString (f32minN a b).toBits) [s!"f:{a}", s!"f:{b}"]
+    emit s!"f32max_{a}_{b}" "f32max" "f32bits" (toString (f32max a b).toBits) [s!"f:{a}", s!"f:{b}"]
+    emit s!"f32min_{a}_{b}" "f32min" "f32bits" (toString (f32min a b).toBits) [s!"f:{a}", s!"f:{b}"]
+  let singles : List Float32 := [2.0, 2.5, -3.7, 0.5, 100.125, 1e9, 0.0, -0.0]
+  for a in singles do
+    emit s!"f32neg_{a}" "f32neg" "f32bits" (toString (f32neg a).toBits) [s!"f:{a}"]
+    emit s!"f32sqrt_{a}" "f32sqrt" "f32bits" (toString (f32sqrt a).toBits) [s!"f:{a}"]
+    emit s!"f32abs_{a}" "f32abs" "f32bits" (toString (f32abs a).toBits) [s!"f:{a}"]
+    emit s!"f32floor_{a}" "f32floor" "f32bits" (toString (f32floor a).toBits) [s!"f:{a}"]
+    emit s!"f32ceil_{a}" "f32ceil" "f32bits" (toString (f32ceil a).toBits) [s!"f:{a}"]
+    emit s!"f32round_{a}" "f32round" "f32bits" (toString (f32round a).toBits) [s!"f:{a}"]
+    emit s!"f32bitsfn_{a}" "f32bits" "uint" (toString (f32bits a)) [s!"f:{a}"]
+    emit s!"f32str_{a}" "f32str" "str" (f32str a) [s!"f:{a}"]
+  for n in [0, 1, 7, 1000000, 4294967295] do
+    emit s!"f32ofnat_{n}" "f32ofnat" "f32bits" (toString (f32ofnat n).toBits) [s!"n:{n}"]
+  for (a, n) in [((1.5 : Float32), (3 : Int)), (1.5, -3), (2.0, 10), (3.5, 0)] do
+    emit s!"f32scale_{a}_{n}" "f32scale" "f32bits" (toString (f32scale a n).toBits) [s!"f:{a}", s!"i:{n}"]
+  -- 三角與超越函式（位元級比對）
+  for a in [0.5, 1.0, 2.25] do
+    emit s!"f32sin_{a}" "f32sin" "f32bits" (toString (f32sin a).toBits) [s!"f:{a}"]
+    emit s!"f32cos_{a}" "f32cos" "f32bits" (toString (f32cos a).toBits) [s!"f:{a}"]
+    emit s!"f32exp_{a}" "f32exp" "f32bits" (toString (f32exp a).toBits) [s!"f:{a}"]
+    emit s!"f32log_{a}" "f32log" "f32bits" (toString (f32log a).toBits) [s!"f:{a}"]
+  emit "f32pow_2_10" "f32pow" "f32bits" (toString (f32pow 2.0 10.0).toBits) ["f:2.0", "f:10.0"]
+  emit "f32fma_1" "f32fma" "f32bits" (toString (f32fma 2.5 4.0 1.5).toBits) ["f:2.5", "f:4.0", "f:1.5"]
+
+-- v0.6：UInt8/UInt64 邊界與大數運算
+#eval show IO Unit from do
+  for v in [0, 1, 127, 128, 255] do
+    emit s!"wrap8_{v}b" "wrap8" "uint" (toString (wrap8 v)) [s!"u:{v}"]
+  for (a, b) in [(0, 0), (1, 63), (63, 63), (32, 32)] do
+    emit s!"mixU64_{a}_{b}" "mixU64" "uint" (toString (mixU64 a b)) [s!"u:{a}", s!"u:{b}"]
+  for n in [36, 40, 100] do
+    emit s!"bigAdd_{n}p" "bigAdd" "nat" (toString (bigAdd (2 ^ n))) [s!"n:{2 ^ n}"]
+  for (a, b) in [(7, 3), (100, 33), (123456789, 987654321)] do
+    emit s!"bigMul_{a}_{b}" "bigAdd" "nat" (toString (bigAdd (a * b))) [s!"n:{a * b}"]
+  for s in ["a b", "  x  ", "「中文」", "tab\there"] do
+    emit s!"greet_{s.length}_{(s.map fun c => c).length}" "greet" "str" (greet s) [s!"s:{s}"]
+  for (s, sep) in [("a.b.c", "."), ("x", "."), ("...", "."), ("a,,b", ",")] do
+    emit s!"splitBy_{s.length}_{sep.length}" "splitBy" "liststr" (toString (splitBy s sep)) [s!"s:{s}", s!"s:{sep}"]

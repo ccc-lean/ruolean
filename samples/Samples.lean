@@ -143,3 +143,32 @@ def tryFallback (e : Nat) : IO Unit := do
     IO.println s
   catch err =>
     IO.println s!"caught {err} len={s.length}"
+
+-- v0.6：Float32（golden 以 toBits 的十進位做位元級比對）
+def f32add (a b : Float32) : Float32 := a + b
+def f32sub (a b : Float32) : Float32 := a - b
+def f32mul (a b : Float32) : Float32 := a * b
+def f32div (a b : Float32) : Float32 := a / b
+def f32neg (a : Float32) : Float32 := -a
+def f32sqrt (a : Float32) : Float32 := a.sqrt
+def f32abs (a : Float32) : Float32 := a.abs
+def f32floor (a : Float32) : Float32 := a.floor
+def f32ceil (a : Float32) : Float32 := a.ceil
+def f32round (a : Float32) : Float32 := a.round
+def f32bits (a : Float32) : UInt32 := a.toBits
+def f32lt (a b : Float32) : Bool := a < b
+def f32le (a b : Float32) : Bool := a ≤ b
+def f32eq (a b : Float32) : Bool := a == b
+def f32ofnat (n : Nat) : Float32 := Float32.ofNat n
+def f32scale (a : Float32) (n : Int) : Float32 := a.scaleB n
+def f32maxN (a b : Float32) : Float32 := a.maximumNumber b
+def f32minN (a b : Float32) : Float32 := a.minimumNumber b
+def f32max (a b : Float32) : Float32 := max a b
+def f32min (a b : Float32) : Float32 := min a b
+def f32str (a : Float32) : String := a.toString
+def f32sin (a : Float32) : Float32 := Float32.sin a
+def f32cos (a : Float32) : Float32 := Float32.cos a
+def f32exp (a : Float32) : Float32 := Float32.exp a
+def f32log (a : Float32) : Float32 := Float32.log a
+def f32pow (a b : Float32) : Float32 := Float32.pow a b
+def f32fma (a b c : Float32) : Float32 := Float32.fma a b c
