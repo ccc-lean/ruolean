@@ -1,20 +1,52 @@
 # ruolean 版本計劃（Roadmap）
 
-> 更新日期：2026-12-08。基於 v1.1 進行中的狀態（macOS/Lean 4.36.0/arm64 全綠，Cranelift 0.138，
+> 更新日期：2026-12-09。基於 v1.2（macOS/Lean 4.36.0/arm64 全綠，Cranelift 0.138，
 > 已能以 JIT 執行 leangui 的 GUI 應用）。細節與背景見 `README.md` 的「版本紀錄」與「未完成的項目」。
 
 ## 現況摘要
 
 - **已達成**：olean 讀取（含 mpz）、Name/ModuleData 解碼、Lean 4.36 IR 解碼與顯示、IR → Cranelift 降階與 JIT、
   執行期物件模型（引用計數、錯誤旗標）、核心 extern 原生實作（Nat/大數/UInt/Float/String/Array/List/IO/Name）、
-  名稱雜湊與 Lean 一致、差分測試框架（220 案例）、try/catch 錯誤攔截（4.36 的 `EST.Out` 語意）、
-  macOS Apple arm64（arm64 ABI 與 MAP_JIT 實機驗證通過）。
-- **主要缺口**：只支援 Lean 4.36（舊版 olean 明確報錯）；`Float32`、`Struct`/`Union`、
-  其餘 Init 函式覆蓋不足；`String.Slice` 型別未支援；依賴鎖在 Rust 1.75 相容的舊版。
+  名稱雜湊與 Lean 一致、差分測試框架（469 案例）、try/catch 錯誤攔截（4.36 的 `EST.Out` 語意）、
+  macOS Apple arm64（arm64 ABI 與 MAP_JIT 實機驗證通過），
+  並以 `ruolean run --native` 執行 leangui 的 Hello 範例（點擊 → Lean handler → eval 回頁面）。
+- **主要缺口**：Lean 4.36 模組系統的 `.ir` 檔尚未支援（`Lean.*` 函式庫如 `Lean.Data.Json` 的函式本體在 `.ir`，`.olean` 只剩簽名）；`BaseIO.asTask` 等執行緒 API 未實作；`IO.sleep`、`IO.FS.readFile` 等 IO 缺口；依賴的 olean 需手動逐一列出；`String.Slice` 型別、`Struct`/`Union` 未支援。
 
 ## 里程碑
 
-### v1.1 — 跑實際專案（leangui）🔨（進行中）
+### v1.5 — 可攜性與通用 FFI
+
+- [ ] Linux 驗證（WebKitGTK），CI 加入 nativert 組建。
+- [ ] 通用 FFI：評估讓專案原本的 C shim（以 `lean.h` 撰寫）直接連結 ruolean 執行期（提供 lean.h 相容的 inline 函式/符號），不必為每個專案手寫 Rust 版膠水層。
+- [ ] `String.Slice` 型別完整支援、`Struct`/`Union`（視 olean 是否出現）。
+- [ ] 效能：與原生 `lean` 編譯版比較基準（例如 Progress 的素數計算），找出降階熱點。
+
+### v1.4 — 跑完整 leangui（Progress 範例）
+
+- [ ] 解碼 Lean 4.36 模組系統的 `.ir` 檔（與 `.olean` 同格式、不同根結構；目前 `ruolean ir X.ir` 報「位址超出檔案範圍」），合併進程式的 IR 表——`Lean.Data.Json` 等 `Lean.*` 函式才有本體。
+- [ ] 依 olean 的 `imports` 自動載入依賴（搜尋 `$LEAN_LIB` 與專案 `.lake/build/lib/lean`，或 `LEAN_PATH`），不再手動列出 olean。
+- [ ] 執行緒：`BaseIO.asTask`（`.dedicated` 優先級）、`Task.get`、`IO.wait` 等，以 std::thread 實作（引用計數已原子化）；解除「不在本計劃內」中的多執行緒項目，只做 Task API 不做多執行緒 JIT 編譯。
+- [ ] IO 缺口：`IO.sleep`、`IO.FS.readFile`（及常用的 `IO.FS.*`）。
+- [ ] `runJson`（JSON 協定）與 Progress 範例（`background`/`onMain`、資源目錄 CSS）實測。
+
+### v1.3 — 原生層與執行期正確性 🔨（下一版）
+
+目標：讓 FFI 膠水層的所有權錯誤在測試中就被抓到。
+
+- [ ] `nativert` 回呼的迴歸測試：把 `examples/t4.rs`（模擬點擊）改成 `tests/` 下的整合測試，經過 `CompatVtable` 走與 Tauri 相同的回呼路徑。
+- [ ] 自動化 GUI 煙霧測試：頁面載入後以 JS 自動點擊（腳本化驅動視窗），檢查回傳值與行程結束碼；可在 CI（macOS）跑。
+- [ ] 引用計數除錯模式：以 feature 或環境變數開啟——記錄存活物件數、結束時報告洩漏；`rt_inc`/`rt_dec` 的 null 檢查只在此模式啟用（目前在熱路徑上無條件執行）。
+- [ ] 清理：`nativert/src/lib.rs` 多餘的 `use std::ffi::CStr as _CStr`；`examples/` 的除錯程式（t4/t5/leancall）整理或移入測試。
+- [ ] `leangui.sh` 改用 release 組建並以參數指定範例。
+
+### v1.2 — leangui 點擊閃退修正 ✅（2026-12-09 完成）
+
+- [x] `nativert` 的 `lean_callback` 重複釋放 IO 結果：`io_take_value` 已消耗 r，之後又 `dec(r)`，破壞 malloc freelist（點按鈕即閃退）。
+- [x] 同處修正：多餘的 `inc(f)`（vtable 的 `apply1/apply2` 是借用 f，不同於 C 的 `lean_apply_*`）每次呼叫漏一個引用；取出的值 v 未釋放。
+- [x] `CompatVtable` 註解標明各函式的所有權語意。
+- [x] 驗證：自動點擊 60 次（+1 與問候交替）回傳全部正確、無崩潰。
+
+### v1.1 — 跑實際專案（leangui）✅（2026-12-09 完成主要目標）
 
 目標：用 JIT 執行 `/Users/Shared/ccc/lean/leangui` 的 GUI 應用。
 
@@ -26,9 +58,9 @@
   `String.Slice.trimAscii/toString/pos!/slice!/posGE`、KMP buildTable 等 14 個 extern。
 - [x] 引用計數原子化。
 - [x] 實測：Hello 視窗在 macOS 開啟（Tauri + WebKit XPC 啟動、事件迴圈運行）。
-- [ ] 差分/煙霧測試：以腳本驅動視窗（點擊 → handler → eval 回頁面）。
-- [ ] JSON 協定（`runJson`）與 Progress 示範（`background`/`onMain`、Json）。
-- [ ] Linux 驗證（WebKitGTK）。
+- [x] 點擊 → handler → eval 回頁面（v1.2 修正閃退後）。
+
+未完成項目移至 v1.3–v1.5。
 
 ### v1.0 — 穩定性 ✅（2026-12-08 完成）
 
@@ -46,6 +78,35 @@
   自行配置索引（新增 vmap 對應 IR 變數）、`StackSlotData` align_shift、`*_imm_s`。
 - [x] `cargo test` 40 全綠、clippy 0 警告、`ir-check` Init 0 失敗。
 
+### v0.7 — 工程化與發佈 ✅（2026-12-08 完成）
+
+- [x] 生成的函式簽名標註 `uext`（小於 32 位元的整數參數與回傳值，Apple ABI）。
+- [x] GitHub Actions：Linux + macOS 矩陣（clippy + lake build + cargo test）、tag 觸發的 release binary。
+- [x] `cargo clippy` 全清（lib 與 tests 0 警告）。
+- [x] `Cargo.toml` 版本號對齊里程碑（0.7.0）。
+- [x] README 補英文 CLI 用法。
+
+驗收：`cargo test` 40 全綠、clippy 0 警告；push 後 CI 矩陣應全綠；打 tag 有 binary artifact。
+
+### v0.6 — 覆蓋率擴充 ✅（2026-12-08 完成）
+
+- [x] `Float32` 外部函式 70+（算術、比較、轉換、scaleB、三角/超越、toBits/ofBits、fma、nan/inf）；
+  `box_f32`/`unbox_f32` 執行期輔助；Int 執行期表示（4.36 小整數 = box 的 32 位元二補數）。
+- [x] 差分案例 220 → 469（Float32 164 個，含三角函式的位元級比對；Nat/UInt/String 邊界）。
+- [x] `coverage` 盤點：其餘缺口是 tactic 證明（`Lean.mkAtom`，41 個 `._auto_N`）與 macro 展開器
+  （`Lean.Syntax.*` 等）——非執行期目標，不處理。
+- [ ] `String.Slice` 型別（`trimAscii` 等回傳 Slice 的函式）→ 視需求另立版本。
+- [ ] `Struct`/`Union`（4.36 的 Init olean 仍未出現，暫緩）。
+
+驗收：差分測試 469/469 全綠；coverage 的核心缺口僅剩上述非執行期項目。
+
+### v0.5 — Apple arm64 / macOS 執行 ✅（隨 v0.4 完成）
+
+- [x] `cranelift-jit` 0.104 在 Apple Silicon（MAP_JIT）實機運作正常。
+- [x] 差分測試 220 案例與 `tests/run.rs` 在 macOS arm64 全綠。
+- [ ] 生成的函式簽名標註 `uext`/`sext`（小於 32 位元的整數參數）——目前未標註但實機全綠，
+  移到 v0.7 一併處理（防禦性修正）。
+
 ### v0.4 — Lean 4.36 支援 ✅（2026-12-08 完成）
 
 決策：只支援 4.36，不做多版本解碼（舊版 olean 在解碼時明確報錯）。
@@ -61,47 +122,11 @@
 
 驗收：`cargo test` 40 全綠；`ir-check` 於 4.36 的 Init/Std/Lean/Lake（2,581 模組、113,702 宣告）0 失敗。
 
-### v0.5 — Apple arm64 / macOS 執行 ✅（隨 v0.4 完成）
-
-- [x] `cranelift-jit` 0.104 在 Apple Silicon（MAP_JIT）實機運作正常。
-- [x] 差分測試 220 案例與 `tests/run.rs` 在 macOS arm64 全綠。
-- [ ] 生成的函式簽名標註 `uext`/`sext`（小於 32 位元的整數參數）——目前未標註但實機全綠，
-  移到 v0.7 一併處理（防禦性修正）。
-
-### v0.6 — 覆蓋率擴充 ✅（2026-12-08 完成）
-
-- [x] `Float32` 外部函式 70+（算術、比較、轉換、scaleB、三角/超越、toBits/ofBits、fma、nan/inf）；
-  `box_f32`/`unbox_f32` 執行期輔助；Int 執行期表示（4.36 小整數 = box 的 32 位元二補數）。
-- [x] 差分案例 220 → 469（Float32 164 個，含三角函式的位元級比對；Nat/UInt/String 邊界）。
-- [x] `coverage` 盤點：其餘缺口是 tactic 證明（`Lean.mkAtom`，41 個 `._auto_N`）與 macro 展開器
-  （`Lean.Syntax.*` 等）——非執行期目標，不處理。
-- [ ] `String.Slice` 型別（`trimAscii` 等回傳 Slice 的函式）→ 視需求另立版本。
-- [ ] `Struct`/`Union`（4.36 的 Init olean 仍未出現，暫緩）。
-
-驗收：差分測試 469/469 全綠；coverage 的核心缺口僅剩上述非執行期項目。
-
-### v0.7 — 工程化與發佈 ✅（2026-12-08 完成）
-
-- [x] 生成的函式簽名標註 `uext`（小於 32 位元的整數參數與回傳值，Apple ABI）。
-- [x] GitHub Actions：Linux + macOS 矩陣（clippy + lake build + cargo test）、tag 觸發的 release binary。
-- [x] `cargo clippy` 全清（lib 與 tests 0 警告）。
-- [x] `Cargo.toml` 版本號對齊里程碑（0.7.0）。
-- [x] README 補英文 CLI 用法。
-
-驗收：`cargo test` 40 全綠、clippy 0 警告；push 後 CI 矩陣應全綠；打 tag 有 binary artifact。
-
-### v1.0 — 穩定性
-
-- [ ] 連續跑 `ir-check` 於整個 `$LEAN_LIB`（Init + Std + Lean）無 panic、錯誤有清楚訊息。
-- [ ] 差分測試含隨機生成案例（fuzz），長時間執行無當機或記憶體異常。
-- [ ] 錯誤處理全面改為 `Result`（不再用 panic 回報解碼失敗）。
-- [ ] 公開 API（lib crate）穩定並有文件註解。
-
 ## 不在本計劃內（暫緩）
 
 - Lean 4.36 之前版本的 olean 支援（已決策放棄；升級 Lean 時重新查證佈局即可）。
 - 完整 Lean 型別系統/dependent type 的表示——只解碼執行所需的 IR。
-- 多執行緒 JIT（Lean runtime 的執行緒語意）。
+- 多執行緒的 JIT 編譯（Task API 本身在 v1.4 實作）。
 - Windows 支援。
 
 ## 風險
@@ -110,5 +135,5 @@
 |---|---|---|
 | Lean 新版又改 IR 格式或執行期語意 | 升級成本（如 v0.4） | 以 `ir-check` 全函式庫掃描快速定位；版本差異記錄在 README |
 | Lean 新版的 samples 編譯失敗（API 變更） | 測試無法重建 | samples 盡量用穩定 API；golden 可重新產生 |
-| Cranelift 升級破壞降階邏輯 | v0.7 延後 | 升級放 v0.7 單獨做，先以差分測試鎖住行為 |
+| FFI 膠水層的所有權語意與 lean.h 不同 | 重複釋放/洩漏，症狀是隨機閃退（如 v1.2） | vtable 註明所有權；v1.3 的回呼迴歸測試與 RC 除錯模式 |
 | Apple arm64 只有單機可測 | 無法穩定驗證 | 以差分測試（golden 檔不需 Lean）做迴歸防護 |
