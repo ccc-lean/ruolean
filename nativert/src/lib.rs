@@ -6,9 +6,10 @@
 //!
 //! 目前支援 leangui（Tauri）：`leangui_run_lean`、`leangui_eval_lean`、`leangui_dispatch_lean`。
 
+// 這些 extern "C" 函式只由 C/宿主依 FFI 約定呼叫，安全條件即「參數為有效的 Lean 物件/C 字串」
+#![allow(clippy::missing_safety_doc)]
+
 use std::ffi::{c_char, c_void, CStr, CString};
-#[allow(unused_imports)]
-use std::ffi::CStr as _CStr;
 
 /// 宿主執行期函式表（與 ruolean `src/native.rs` 的 `CompatVtable` 保持一致）。
 #[repr(C)]
@@ -31,8 +32,8 @@ pub struct CompatVtable {
 static mut VT: Option<CompatVtable> = None;
 
 #[no_mangle]
-pub extern "C" fn ruolean_compat_init(vt: *const CompatVtable) {
-    unsafe {
+pub unsafe extern "C" fn ruolean_compat_init(vt: *const CompatVtable) {
+    {
         VT = Some(*vt);
     }
 }
@@ -59,7 +60,9 @@ unsafe extern "C" {
 }
 
 /// 由 Rust（Tauri）呼叫：把訊息交給 Lean 的處理函式，回傳 C 字串（宿主負責釋放）。
-unsafe extern "C" fn lean_callback(ctx: *mut c_void, msg: *const c_char) -> *mut c_char {
+/// 匯出為 `ruolean_compat_lean_callback`，讓 ruolean 的測試能走同一條回呼路徑。
+#[export_name = "ruolean_compat_lean_callback"]
+pub unsafe extern "C" fn lean_callback(ctx: *mut c_void, msg: *const c_char) -> *mut c_char {
     let f = ctx as u64;
     let s = (vt().mk_string)(msg);
     // 注意：宿主的 apply2 是「借用」f（內部自己 inc），不同於 C 的 lean_apply_2，
@@ -76,7 +79,16 @@ unsafe extern "C" fn lean_callback(ctx: *mut c_void, msg: *const c_char) -> *mut
         (vt().dec)(r, 1);
         CString::new("error: Lean handler failed").unwrap()
     };
+    if trace_enabled() {
+        eprintln!("[ruolean_compat] {:?} -> {:?}", CStr::from_ptr(msg), out);
+    }
     out.into_raw() as *mut c_char
+}
+
+/// `RUOLEAN_TRACE_CALLBACK=1` 時把每次回呼的訊息與結果印到 stderr（GUI 煙霧測試用）。
+fn trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUOLEAN_TRACE_CALLBACK").is_some_and(|v| v != "0"))
 }
 
 /// 對應 `leangui_shim.c` 的 `leangui_run_lean`。

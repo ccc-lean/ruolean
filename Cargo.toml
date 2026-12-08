@@ -1,6 +1,6 @@
 [package]
 name = "ruolean"
-version = "1.0.0"
+version = "1.3.0"
 edition = "2021"
 description = "讀取（之後執行）Lean 4 的 .olean 檔案"
 
@@ -18,3 +18,7 @@ num-traits = "0.2"
 
 [profile.release]
 debug = false
+
+[features]
+# 在 release 組建也開啟 RC 除錯模式（存活物件計數、空指標檢查）；debug 組建預設開啟
+rc-debug = []

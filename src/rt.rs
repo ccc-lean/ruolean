@@ -13,6 +13,7 @@
 //! `rc == 0` 表示持久物件（常數、永不釋放），inc/dec 對它無作用。
 
 use std::alloc::{alloc, dealloc, Layout};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::cell::RefCell;
 
 thread_local! {
@@ -182,12 +183,29 @@ unsafe fn alloc_obj(size: usize) -> u64 {
         fatal("記憶體不足");
     }
     (base as *mut usize).write(total);
+    #[cfg(any(debug_assertions, feature = "rc-debug"))]
+    LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     base as u64 + PREFIX as u64
+}
+
+/// 存活物件數（RC 除錯模式：debug 組建或 `rc-debug` feature）。
+#[cfg(any(debug_assertions, feature = "rc-debug"))]
+static LIVE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// 目前存活的堆積物件數；未開啟 RC 除錯模式時回傳 `None`。
+/// 用於偵測洩漏（數字持續上升）與重複釋放（數字低於預期）。
+pub fn live_objects() -> Option<i64> {
+    #[cfg(any(debug_assertions, feature = "rc-debug"))]
+    return Some(LIVE.load(std::sync::atomic::Ordering::Relaxed));
+    #[cfg(not(any(debug_assertions, feature = "rc-debug")))]
+    None
 }
 
 unsafe fn free_obj(o: u64) {
     let base = (o - PREFIX as u64) as *mut u8;
     let total = (base as *const usize).read();
+    #[cfg(any(debug_assertions, feature = "rc-debug"))]
+    LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     dealloc(base, Layout::from_size_align(total, 8).expect("layout"));
 }
 
@@ -269,50 +287,64 @@ unsafe fn release(root: u64) {
         }
         free_obj(o);
         for &c in &kids {
-            if is_scalar(c) {
-                continue;
-            }
-            let rc = rc_of(c);
-            if rc > 1 {
-                set_rc(c, rc - 1);
-            } else if rc == 1 {
+            if !is_scalar(c) && drop_ref(c) {
                 stack.push(c);
             }
         }
     }
 }
 
-pub extern "C" fn rt_inc(o: u64, n: u64) {
+/// RC 除錯模式下檢查空指標（正常組建不在熱路徑上做這個檢查）。
+#[inline(always)]
+fn check_null(o: u64, what: &str) {
+    #[cfg(any(debug_assertions, feature = "rc-debug"))]
     if o == 0 {
-        eprintln!("rt_inc(null, {n})!\n{}", std::backtrace::Backtrace::force_capture());
+        eprintln!("{what}(null)!\n{}", std::backtrace::Backtrace::force_capture());
         std::process::abort();
     }
+    let _ = (o, what);
+}
+
+pub extern "C" fn rt_inc(o: u64, n: u64) {
+    check_null(o, "rt_inc");
     if is_scalar(o) {
         return;
     }
     unsafe {
-        // 原子 RC：物件可能跨執行緒共享（GUI 派送、背景工作）
-        let a = &*(o as *const std::sync::atomic::AtomicI32);
-        if a.load(std::sync::atomic::Ordering::Relaxed) > 0 {
-            a.fetch_add(n as i32, std::sync::atomic::Ordering::Relaxed);
+        // 原子 RC：物件可能跨執行緒共享（GUI 派送、背景工作）；rc 0 = 永久物件
+        let a = &*(o as *const AtomicI32);
+        if a.load(Ordering::Relaxed) > 0 {
+            a.fetch_add(n as i32, Ordering::Relaxed);
+        }
+    }
+}
+
+/// 放掉一個引用；回傳 true 表示這是最後一個引用、呼叫端應釋放物件。
+/// 以 fetch_sub 判斷，兩個執行緒同時放掉時恰好一方負責釋放。
+#[inline]
+unsafe fn drop_ref(o: u64) -> bool {
+    let a = &*(o as *const AtomicI32);
+    match a.load(Ordering::Relaxed) {
+        rc if rc <= 0 => false, // 永久物件
+        1 => true,              // 唯一擁有者：其他執行緒不可能同時持有
+        _ => {
+            if a.fetch_sub(1, Ordering::Release) == 1 {
+                std::sync::atomic::fence(Ordering::Acquire);
+                true
+            } else {
+                false
+            }
         }
     }
 }
 
 pub extern "C" fn rt_dec(o: u64) {
-    if o == 0 {
-        eprintln!("rt_dec(null)!\n{}", std::backtrace::Backtrace::force_capture());
-        std::process::abort();
-    }
+    check_null(o, "rt_dec");
     if is_scalar(o) {
         return;
     }
     unsafe {
-        let a = &*(o as *const std::sync::atomic::AtomicI32);
-        let rc = a.load(std::sync::atomic::Ordering::Relaxed);
-        if rc > 1 {
-            a.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        } else if rc == 1 {
+        if drop_ref(o) {
             release(o);
         }
     }

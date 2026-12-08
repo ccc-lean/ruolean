@@ -1,6 +1,6 @@
 # ruolean 版本計劃（Roadmap）
 
-> 更新日期：2026-12-09。基於 v1.2（macOS/Lean 4.36.0/arm64 全綠，Cranelift 0.138，
+> 更新日期：2026-12-09。基於 v1.3（macOS/Lean 4.36.0/arm64 全綠，Cranelift 0.138，
 > 已能以 JIT 執行 leangui 的 GUI 應用）。細節與背景見 `README.md` 的「版本紀錄」與「未完成的項目」。
 
 ## 現況摘要
@@ -29,15 +29,23 @@
 - [ ] IO 缺口：`IO.sleep`、`IO.FS.readFile`（及常用的 `IO.FS.*`）。
 - [ ] `runJson`（JSON 協定）與 Progress 範例（`background`/`onMain`、資源目錄 CSS）實測。
 
-### v1.3 — 原生層與執行期正確性 🔨（下一版）
+### v1.3 — 原生層與執行期正確性 ✅（2026-12-09 完成）
 
 目標：讓 FFI 膠水層的所有權錯誤在測試中就被抓到。
 
-- [ ] `nativert` 回呼的迴歸測試：把 `examples/t4.rs`（模擬點擊）改成 `tests/` 下的整合測試，經過 `CompatVtable` 走與 Tauri 相同的回呼路徑。
-- [ ] 自動化 GUI 煙霧測試：頁面載入後以 JS 自動點擊（腳本化驅動視窗），檢查回傳值與行程結束碼；可在 CI（macOS）跑。
-- [ ] 引用計數除錯模式：以 feature 或環境變數開啟——記錄存活物件數、結束時報告洩漏；`rt_inc`/`rt_dec` 的 null 檢查只在此模式啟用（目前在熱路徑上無條件執行）。
-- [ ] 清理：`nativert/src/lib.rs` 多餘的 `use std::ffi::CStr as _CStr`；`examples/` 的除錯程式（t4/t5/leancall）整理或移入測試。
-- [ ] `leangui.sh` 改用 release 組建並以參數指定範例。
+- [x] `tests/native.rs`：經 nativert 匯出的 `ruolean_compat_lean_callback` 走與 Tauri 點擊相同的回呼路徑，
+  150 次呼叫（inc / greet 錯誤路徑 / 未知命令）檢查回傳值、handler 閉包 RC 不變、存活物件數不變。
+  已驗證：換回 v1.2 之前的錯誤寫法時此測試崩潰。
+- [x] `scripts/gui-smoke.sh [N]`：產生自動點擊版 Hello（只編譯到暫存目錄），開視窗點擊 N 輪，
+  以 `RUOLEAN_TRACE_CALLBACK=1` 的回呼紀錄檢查次數與結果、確認沒有崩潰（需圖形環境，未放進 CI）。
+- [x] RC 除錯模式（debug 組建或 `--features rc-debug`）：`rt::live_objects()` 存活物件計數；
+  `rt_inc`/`rt_dec` 的 null 檢查只在此模式啟用。
+- [x] `rt_dec` 改為以 `fetch_sub` 判斷最後一個引用（含 release 的子物件），兩個執行緒同時放掉引用時
+  恰好一方釋放——為 v1.4 的 Task API 做準備。
+- [x] 清理：移除 nativert 多餘的 import、clippy 全清；刪除 `examples/t4.rs`（由 tests/native.rs 取代）與 `t5.rs`。
+- [x] `leangui.sh [範例] [--debug]`：預設 release 組建，可指定範例，工作目錄切到 leangui 專案。
+- [x] CI 的 Rust 版本由 1.75 改為 1.97（v0.8 起 Cranelift 0.138 需要 1.97，CI 之前無法建置）。
+- [x] 版本號 1.3.0。
 
 ### v1.2 — leangui 點擊閃退修正 ✅（2026-12-09 完成）
 
