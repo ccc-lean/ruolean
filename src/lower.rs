@@ -33,6 +33,8 @@ use std::path::Path;
 #[derive(Default)]
 pub struct Program {
     decls: HashMap<Name, Decl>,
+    /// extern 宣告 → `@[extern "…"]` 指定的 C 符號名
+    extern_syms: HashMap<Name, String>,
 }
 
 impl Program {
@@ -50,6 +52,13 @@ impl Program {
         let addrs = olean.array(entries).map_err(|e| format!("{}: {e}", path.display()))?;
         for &a in &addrs {
             let d = decode_decl(&olean, a).map_err(|e| format!("{}: {e}", path.display()))?;
+            if matches!(d.kind, DeclKind::Extern) {
+                if let Some(sym) = crate::ir::extern_symbol(&olean, a)
+                    .map_err(|e| format!("{}: {e}", path.display()))?
+                {
+                    self.extern_syms.insert(d.name.clone(), sym);
+                }
+            }
             self.decls.insert(d.name.clone(), d);
         }
         Ok(addrs.len())
@@ -81,6 +90,11 @@ impl Program {
 
     pub fn names(&self) -> Vec<Name> {
         self.decls.keys().cloned().collect()
+    }
+
+    /// extern 宣告的 C 符號名（`@[extern "…"]`）；沒有記錄時回傳宣告名本身。
+    pub fn extern_symbol(&self, n: &Name) -> String {
+        self.extern_syms.get(n).cloned().unwrap_or_else(|| n.to_string())
     }
 }
 
@@ -204,6 +218,11 @@ impl Compiled {
         }
         self.fns.get(name).map(|id| self.module.get_finalized_function(*id))
     }
+}
+
+/// 收集一段 IR 中呼叫到的宣告名稱（fap 與 pap）。
+pub fn callees_pub(body: &FnBody, out: &mut Vec<Name>) {
+    callees(body, out)
 }
 
 /// 收集一段 IR 中呼叫到的宣告名稱（fap 與 pap）。
@@ -923,15 +942,29 @@ fn define_getter(
 
 /// 嚴格編譯：若有未實作的外部函式，回傳錯誤並列出名稱（不會等到執行時才失敗）。
 pub fn compile(prog: &Program, roots: &[Name]) -> Result<Compiled, String> {
-    compile_with(prog, roots, false)
+    compile_native(prog, roots, &HashMap::new())
+}
+
+/// 編譯，並把 `native` 中的符號位址（來自 dlsym 的 dylib）當作外部函式實作。
+pub fn compile_native(
+    prog: &Program,
+    roots: &[Name],
+    native: &HashMap<String, usize>,
+) -> Result<Compiled, String> {
+    compile_with(prog, roots, false, native)
 }
 
 /// 寬鬆編譯：未實作的外部函式變成 stub，被呼叫時才設定「未實作」的執行期錯誤。
 pub fn compile_lenient(prog: &Program, roots: &[Name]) -> Result<Compiled, String> {
-    compile_with(prog, roots, true)
+    compile_with(prog, roots, true, &HashMap::new())
 }
 
-fn compile_with(prog: &Program, roots: &[Name], lenient: bool) -> Result<Compiled, String> {
+fn compile_with(
+    prog: &Program,
+    roots: &[Name],
+    lenient: bool,
+    native: &HashMap<String, usize>,
+) -> Result<Compiled, String> {
     // 1. 收集可達宣告
     let mut order: Vec<Name> = Vec::new();
     let mut seen: HashSet<Name> = HashSet::new();
@@ -944,7 +977,7 @@ fn compile_with(prog: &Program, roots: &[Name], lenient: bool) -> Result<Compile
         let decl = prog.get(&n).ok_or_else(|| format!("找不到 IR 宣告: {n}"))?;
         match &decl.kind {
             DeclKind::Extern => {
-                if ext::lookup(&n.to_string()).is_none() {
+                if ext::lookup(&n.to_string()).is_none() && !native.contains_key(&n.to_string()) {
                     missing.push(n.to_string());
                 }
             }
@@ -961,7 +994,11 @@ fn compile_with(prog: &Program, roots: &[Name], lenient: bool) -> Result<Compile
     }
     let stubs: HashSet<Name> = order
         .iter()
-        .filter(|n| matches!(prog.get(n).map(|d| &d.kind), Some(DeclKind::Extern)) && ext::lookup(&n.to_string()).is_none())
+        .filter(|n| {
+            matches!(prog.get(n).map(|d| &d.kind), Some(DeclKind::Extern))
+                && ext::lookup(&n.to_string()).is_none()
+                && !native.contains_key(&n.to_string())
+        })
         .cloned()
         .collect();
 
@@ -981,7 +1018,13 @@ fn compile_with(prog: &Program, roots: &[Name], lenient: bool) -> Result<Compile
     let mut externs: HashMap<Name, usize> = HashMap::new();
     for n in &order {
         if prog.get(n).is_some_and(|d| matches!(d.kind, DeclKind::Extern)) && !stubs.contains(n) {
-            let p = ext::lookup(&n.to_string()).expect("檢查過");
+            // 優先使用內建實作，其次 dylib（dlsym）的符號位址
+            let p = match ext::lookup(&n.to_string()) {
+                Some(p) => p,
+                None => *native
+                    .get(&n.to_string())
+                    .ok_or_else(|| format!("缺少外部函式實作: {n}"))?,
+            };
             jb.symbol(format!("ext:{n}"), p as *const u8);
             externs.insert(n.clone(), p);
         }

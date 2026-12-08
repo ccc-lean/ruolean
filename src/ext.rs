@@ -612,6 +612,206 @@ extern "C" fn char_of_nat(n: u64) -> u32 {
     }
 }
 
+// ───────────────────── String.Slice（4.36） ─────────────────────
+
+/// Slice 的欄位：str @8、startInclusive（相對位元組偏移）@16、endExclusive @24。
+/// `Slice.Pos` 的單欄位包裝被 Lean 消去，執行期就是位元組偏移的 `Nat`。
+#[inline]
+unsafe fn slice_str(s: u64) -> u64 {
+    rd(s, 8)
+}
+#[inline]
+unsafe fn slice_start(s: u64) -> usize {
+    nat_sat(rd(s, 16)) as usize
+}
+#[inline]
+unsafe fn slice_end(s: u64) -> usize {
+    nat_sat(rd(s, 24)) as usize
+}
+
+/// 4.36 的 `String.Slice.pos! (s) (off)`：off 必須是切片內的字元邊界，否則執行期錯誤。
+extern "C" fn slice_pos_bang(s: u64, off: u64) -> u64 {
+    let (st, start, end) = unsafe { (string_of(slice_str(s)), slice_start(s), slice_end(s)) };
+    let o = nat_sat(off) as usize;
+    if o > end - start || !st.is_char_boundary(start + o) {
+        raise("Slice.pos!：位置不是切片內的有效字元邊界");
+        return box_nat(0);
+    }
+    box_nat(o as u64)
+}
+
+/// 4.36 的 `String.Slice.slice! (s) (newStart) (newEnd)`：同一底層字串、新邊界的切片（s 是 owned）。
+extern "C" fn slice_slice_bang(s: u64, ns: u64, ne: u64) -> u64 {
+    let len = unsafe { slice_end(s) } - unsafe { slice_start(s) };
+    let (a, b) = (nat_sat(ns), nat_sat(ne));
+    unsafe {
+        let strv = rd(s, 8);
+        if a > b || b as usize > len {
+            raise("Slice.slice!：起點必須 ≤ 終點，且終點不得超出切片");
+            rt_dec(s);
+            let r = alloc_ctor(0, 3, 0);
+            wr(r, 8, strv);
+            wr(r, 16, box_nat(0));
+            wr(r, 24, box_nat(0));
+            return r;
+        }
+        rt_inc(strv, 1);
+        rt_dec(s);
+        let r = alloc_ctor(0, 3, 0);
+        wr(r, 8, strv);
+        wr(r, 16, box_nat(a));
+        wr(r, 24, box_nat(b));
+        r
+    }
+}
+
+/// 4.36 的 `String.Slice.posGE._redArg (s) (off)`：≥ off 的最小字元邊界（相對偏移）。
+extern "C" fn slice_pos_ge(s: u64, off: u64) -> u64 {
+    let (st, start, end) = unsafe { (string_of(slice_str(s)), slice_start(s), slice_end(s)) };
+    let len = end - start;
+    let mut o = nat_sat(off) as usize;
+    while o < len && !st.is_char_boundary(start + o) {
+        o += 1;
+    }
+    box_nat(o as u64)
+}
+
+/// 4.36 的 `ForwardSliceSearcher.buildTable (needle)`：KMP 失敗表（`Vector Nat`，
+/// 執行期消去為 Array 物件；演算法照 `String.Slice.Pattern.ForwardSliceSearcher.buildTable`）。
+extern "C" fn slice_build_table(needle: u64) -> u64 {
+    let (st, start, end) = unsafe { (string_of(slice_str(needle)), slice_start(needle), slice_end(needle)) };
+    let pat = &st.as_bytes()[start..end];
+    let n = pat.len();
+    let mut table: Vec<u64> = Vec::with_capacity(n);
+    if n > 0 {
+        table.push(0);
+        while table.len() < n {
+            let pat_byte = pat[table.len()];
+            let mut guess = table[table.len() - 1] as usize;
+            let dist;
+            loop {
+                if pat[guess] == pat_byte {
+                    dist = guess as u64 + 1;
+                    break;
+                }
+                if guess == 0 {
+                    dist = 0;
+                    break;
+                }
+                guess = table[guess - 1] as usize;
+            }
+            table.push(dist);
+        }
+    }
+    unsafe {
+        let arr = alloc_array(n);
+        for (i, v) in table.iter().enumerate() {
+            wr(arr, (24 + 8 * i) as u64, box_nat(*v));
+        }
+        wr(arr, 8, n as u64);
+        arr
+    }
+}
+
+/// 4.36 的 `Nat.ble (a) (b)`：a ≤ b。
+extern "C" fn nat_ble(a: u64, b: u64) -> u8 {
+    (nat_cmp(a, b) != std::cmp::Ordering::Greater) as u8
+}
+
+/// 4.36 的 `String.Pos.next (s) (pos) (h)`：下一個字元邊界（Pos 執行期是位元組偏移）。
+extern "C" fn str_pos_next(s: u64, pos: u64, _h: u64) -> u64 {
+    let p = nat_sat(pos) as usize;
+    let st = unsafe { string_of(s) };
+    match st.get(p..).and_then(|t| t.chars().next()) {
+        Some(c) => box_nat((p + c.len_utf8()) as u64),
+        None => box_nat(p as u64 + 1),
+    }
+}
+
+/// 4.36 的 `String.getUTF8Byte (s) (i) (h)`：位元組偏移 i 的位元組。
+extern "C" fn str_get_utf8_byte(s: u64, i: u64, _h: u64) -> u8 {
+    let p = nat_sat(i) as usize;
+    let st = unsafe { string_of(s) };
+    st.as_bytes().get(p).copied().unwrap_or(0)
+}
+
+/// 4.36 的 `Array.getInternalBorrowed (t) (arr) (i) (p)`：借用版元素讀取（參數都是借用）。
+extern "C" fn arr_get_internal_borrowed(_t: u64, a: u64, i: u64, _p: u64) -> u64 {
+    let e = unsafe { rd(a, 24 + 8 * nat_sat(i)) };
+    rt_inc(e, 1);
+    e
+}
+
+// ───────────────────── IO.Ref（ST.Prim.Ref，4.36） ─────────────────────
+
+/// Ref 的欄位：只有值 @8（單欄位建構子）。所有存取都在主執行緒上（GUI 模型）。
+extern "C" fn st_prim_mk_ref(_a: u64, _b: u64, v: u64, _w: u64) -> u64 {
+    unsafe {
+        let c = alloc_ctor(0, 1, 0);
+        wr(c, 8, v);
+        c
+    }
+}
+extern "C" fn st_ref_get(_a: u64, _b: u64, r: u64, _w: u64) -> u64 {
+    let v = unsafe { rd(r, 8) };
+    rt_inc(v, 1);
+    v
+}
+extern "C" fn st_ref_take(_a: u64, _b: u64, r: u64, _w: u64) -> u64 {
+    // 取出值；cell 保留原值（put 會立即覆寫，期間無人讀取）
+    st_ref_get(_a, _b, r, _w)
+}
+extern "C" fn st_ref_put(_a: u64, _b: u64, r: u64, v: u64, _w: u64) -> u64 {
+    unsafe {
+        let old = rd(r, 8);
+        wr(r, 8, v);
+        rt_dec(old);
+        box_nat(0)
+    }
+}
+extern "C" fn st_ref_swap(_a: u64, _b: u64, r: u64, v: u64, _w: u64) -> u64 {
+    unsafe {
+        let old = rd(r, 8);
+        wr(r, 8, v);
+        old
+    }
+}
+extern "C" fn st_ref_ptr_eq(_a: u64, _b: u64, r1: u64, r2: u64, _w: u64) -> u8 {
+    (r1 == r2) as u8
+}
+
+/// 4.36 的 `String.Slice.trimAscii (s)`：去除頭尾空白（Char.isWhitespace：空格、\t、\n、\r）。
+extern "C" fn slice_trim_ascii(s: u64) -> u64 {
+    let (st, start, end) = unsafe { (string_of(slice_str(s)), slice_start(s), slice_end(s)) };
+    let is_ws = |c: u8| c == b' ' || c == b'\t' || c == b'\n' || c == b'\r';
+    let bytes = st.as_bytes();
+    let mut a = start;
+    let mut b = end;
+    while a < b && is_ws(bytes[a]) {
+        a += 1;
+    }
+    while b > a && is_ws(bytes[b - 1]) {
+        b -= 1;
+    }
+    unsafe {
+        let strv = rd(s, 8);
+        rt_inc(strv, 1);
+        rt_dec(s);
+        let r = alloc_ctor(0, 3, 0);
+        wr(r, 8, strv);
+        wr(r, 16, box_nat((a - start) as u64));
+        wr(r, 24, box_nat((b - start) as u64));
+        r
+    }
+}
+
+/// 4.36 的 `String.Slice.toString (s)`：切片內容複製成新字串（s 是借用）。
+extern "C" fn slice_to_string(s: u64) -> u64 {
+    let (st, start, end) = unsafe { (string_of(slice_str(s)), slice_start(s), slice_end(s)) };
+    let text = &st[start..end.min(st.len())];
+    unsafe { alloc_string(text) }
+}
+
 // ───────────────────── List 與 Array ─────────────────────
 
 /// 走訪堆積上的 List，回傳元素（不改變引用計數）。
@@ -840,7 +1040,7 @@ extern "C" fn list_to_array_aux(_t: u64, xs: u64, arr: u64) -> u64 {
 
 /// `EStateM.Result.ok v w`
 /// `EST.Out.ok`（4.22 為 `EStateM.Result.ok`）：world 是 Void，執行期被消去，只剩值欄位。
-unsafe fn io_ok(v: u64, _w: u64) -> u64 {
+pub unsafe fn io_ok(v: u64, _w: u64) -> u64 {
     let r = alloc_ctor(0, 1, 0);
     wr(r, 8, v);
     r
@@ -989,12 +1189,12 @@ extern "C" fn str_to_substring(s: u64) -> u64 {
 // ───────────────────── 核心 List / String 函式（v0.2.2，對應 Lean runtime 的原生實作） ─────────────────────
 
 /// 以 owned 方式呼叫閉包一次：閉包本身保留（先增加計數），參數交給被呼叫者。
-fn apply1(f: u64, x: u64) -> u64 {
+pub fn apply1(f: u64, x: u64) -> u64 {
     rt_inc(f, 1);
     apply_vec(f, &[x])
 }
 
-fn apply2(f: u64, a: u64, b: u64) -> u64 {
+pub fn apply2(f: u64, a: u64, b: u64) -> u64 {
     rt_inc(f, 1);
     apply_vec(f, &[a, b])
 }
@@ -1418,6 +1618,22 @@ pub fn lookup(name: &str) -> Option<usize> {
         "Float32.log2" => f32_log2 as *const () as usize,
         "Float32.log10" => f32_log10 as *const () as usize,
         "Float32.cbrt" => f32_cbrt as *const () as usize,
+        "String.Slice.pos!" => slice_pos_bang as *const () as usize,
+        "String.Slice.slice!" => slice_slice_bang as *const () as usize,
+        "String.Slice.posGE._redArg" => slice_pos_ge as *const () as usize,
+        "String.Slice.Pattern.ForwardSliceSearcher.buildTable" => slice_build_table as *const () as usize,
+        "Nat.ble" => nat_ble as *const () as usize,
+        "String.Pos.next" => str_pos_next as *const () as usize,
+        "String.getUTF8Byte" => str_get_utf8_byte as *const () as usize,
+        "Array.getInternalBorrowed" => arr_get_internal_borrowed as *const () as usize,
+        "ST.Prim.mkRef" => st_prim_mk_ref as *const () as usize,
+        "ST.Prim.Ref.get" => st_ref_get as *const () as usize,
+        "ST.Prim.Ref.take" => st_ref_take as *const () as usize,
+        "ST.Prim.Ref.put" => st_ref_put as *const () as usize,
+        "ST.Prim.Ref.swap" => st_ref_swap as *const () as usize,
+        "ST.Prim.Ref.ptrEq" => st_ref_ptr_eq as *const () as usize,
+        "String.Slice.trimAscii" => slice_trim_ascii as *const () as usize,
+        "String.Slice.toString" => slice_to_string as *const () as usize,
         "String.append" => str_append as *const () as usize,
         "String.length" => str_length as *const () as usize,
         "String.push" => str_push as *const () as usize,

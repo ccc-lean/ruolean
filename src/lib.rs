@@ -10,5 +10,6 @@ pub mod jit;
 pub mod lower;
 pub mod module;
 pub mod name;
+pub mod native;
 pub mod olean;
 pub mod rt;

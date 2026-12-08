@@ -544,6 +544,49 @@ pub fn decode_decl(o: &Olean, v: u64) -> Result<Decl> {
     }
 }
 
+/// 解碼 extern 宣告的 C 符號名（`@[extern "名稱"]` 的字串）。
+///
+/// extern 宣告的第 4 欄是 `ExternAttrData { entries : List ExternEntry }`；
+/// 單欄位結構被 Lean 消去，執行期就是 List 本身：cons = ctor tag 1 [entry, tail]、
+/// nil = box(0)。`ExternEntry`：adhoc(backend)=0、inline(backend, pattern)=1、
+/// standard(backend, fn)=2、opaque=3（只出現為裝箱純量）。取 backend `all` 的
+/// standard 條目；沒有則取第一個 standard 條目。
+pub fn extern_symbol(o: &Olean, v: u64) -> Result<Option<String>> {
+    let (tag, fs, _) = parts(o, v)?;
+    if tag != 1 {
+        return Ok(None); // 只有 extern 宣告有 ExternAttrData
+    }
+    let Some(data) = fs.get(3).copied() else {
+        return Ok(None);
+    };
+    let mut cur = data;
+    let mut first: Option<String> = None;
+    loop {
+        match o.obj(cur)? {
+            Obj::Scalar(_) => break, // nil（box(0)）或其他純量
+            Obj::Ctor { tag: 1, fields, .. } => {
+                // cons [entry, tail]
+                let entry = *fields.first().unwrap_or(&0);
+                cur = *fields.get(1).unwrap_or(&0);
+                if let Obj::Ctor { tag: 2, fields: ef, .. } = o.obj(entry)? {
+                    // standard (backend : Name) (fn : String)
+                    let backend = read_name(o, field(&ef, 0)?)?.to_string();
+                    let sym = o.string(field(&ef, 1)?)?.to_string();
+                    if backend == "all" {
+                        return Ok(Some(sym));
+                    }
+                    if first.is_none() {
+                        first = Some(sym);
+                    }
+                }
+            }
+            Obj::Ctor { tag, .. } => return malformed(format!("ExternAttrData 的標籤異常: {tag}")),
+            _ => break,
+        }
+    }
+    Ok(first)
+}
+
 // ───────────────────────── 顯示（對照 Lean 的 IR 輸出） ─────────────────────────
 
 impl fmt::Display for IrType {

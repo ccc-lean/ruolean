@@ -1,7 +1,7 @@
 # ruolean 版本計劃（Roadmap）
 
-> 更新日期：2026-12-08。基於 v0.8 完成後的狀態（`cargo test` 40 通過，macOS/Lean 4.36.0/arm64 全綠，Cranelift 0.138）。
-> 細節與背景見 `README.md` 的「版本紀錄」與「未完成的項目」。
+> 更新日期：2026-12-08。基於 v1.1 進行中的狀態（macOS/Lean 4.36.0/arm64 全綠，Cranelift 0.138，
+> 已能以 JIT 執行 leangui 的 GUI 應用）。細節與背景見 `README.md` 的「版本紀錄」與「未完成的項目」。
 
 ## 現況摘要
 
@@ -13,6 +13,22 @@
   其餘 Init 函式覆蓋不足；`String.Slice` 型別未支援；依賴鎖在 Rust 1.75 相容的舊版。
 
 ## 里程碑
+
+### v1.1 — 跑實際專案（leangui）🔨（進行中）
+
+目標：用 JIT 執行 `/Users/Shared/ccc/lean/leangui` 的 GUI 應用。
+
+- [x] `ruolean run --native <dylib>`：dlopen + dlsym 解析專案的 FFI extern；
+  `ruolean_compat_init` 注入執行期函式表（閉包、IO 結果、字串）。
+- [x] `nativert/`（`ruolean_compat` cdylib）：接上 leangui 的 Tauri 原生層。
+- [x] `ExternAttrData` 解碼（`@[extern "…"]` 的 C 符號名；List 消去編碼）。
+- [x] 4.36 核心缺口：IO.Ref（`ST.Prim.mkRef`/get/take/put/swap/ptrEq）、
+  `String.Slice.trimAscii/toString/pos!/slice!/posGE`、KMP buildTable 等 14 個 extern。
+- [x] 引用計數原子化。
+- [x] 實測：Hello 視窗在 macOS 開啟（Tauri + WebKit XPC 啟動、事件迴圈運行）。
+- [ ] 差分/煙霧測試：以腳本驅動視窗（點擊 → handler → eval 回頁面）。
+- [ ] JSON 協定（`runJson`）與 Progress 示範（`background`/`onMain`、Json）。
+- [ ] Linux 驗證（WebKitGTK）。
 
 ### v1.0 — 穩定性 ✅（2026-12-08 完成）
 

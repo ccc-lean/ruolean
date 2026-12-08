@@ -145,7 +145,9 @@ pub unsafe fn rc_of(o: u64) -> i32 {
 }
 #[inline]
 unsafe fn set_rc(o: u64, rc: i32) {
-    (o as *mut i32).write(rc)
+    // Relaxed 即可：同步由上層（mutex、channel）保證，這裡只求計數本身的原子性
+    let a = &mut *(o as *mut std::sync::atomic::AtomicI32);
+    a.store(rc, std::sync::atomic::Ordering::Relaxed)
 }
 #[inline]
 pub unsafe fn tag_of(o: u64) -> u8 {
@@ -285,9 +287,10 @@ pub extern "C" fn rt_inc(o: u64, n: u64) {
         return;
     }
     unsafe {
-        let rc = rc_of(o);
-        if rc > 0 {
-            set_rc(o, rc + n as i32);
+        // 原子 RC：物件可能跨執行緒共享（GUI 派送、背景工作）
+        let a = &*(o as *const std::sync::atomic::AtomicI32);
+        if a.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            a.fetch_add(n as i32, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -297,9 +300,10 @@ pub extern "C" fn rt_dec(o: u64) {
         return;
     }
     unsafe {
-        let rc = rc_of(o);
+        let a = &*(o as *const std::sync::atomic::AtomicI32);
+        let rc = a.load(std::sync::atomic::Ordering::Relaxed);
         if rc > 1 {
-            set_rc(o, rc - 1);
+            a.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         } else if rc == 1 {
             release(o);
         }

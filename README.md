@@ -93,6 +93,22 @@ cargo build && ./target/debug/ruolean ir-check "$LEAN_LIB/Init" 2>&1 | tail -3
 
 ## 版本紀錄
 
+- **v1.1（進行中）：跑實際專案（leangui）**
+  - `ruolean run --native <dylib>`：dlopen 原生函式庫，把缺少的外部函式連到 dlsym 的符號；
+    dylib 可匯出 `ruolean_compat_init` 接收執行期函式表（閉包套用、IO 結果、字串等），
+    避免執行期被複製兩份（`src/native.rs`）。
+  - `nativert/`：`ruolean_compat` cdylib，接上 leangui（Tauri/WebKit）的
+    `leangui_run_lean`/`leangui_eval_lean`/`leangui_dispatch_lean`。
+  - `@[extern "…"]` 的 C 符號名現在會從 olean 解碼（`ExternAttrData` 的消去編碼：
+    List 本身 = cons[entry, tail]、nil = box(0)、opaque 條目 = 裝箱純量）。
+  - 補上 4.36 核心的缺口：`ST.Prim.mkRef`/`Ref.get/take/put/swap/ptrEq`（IO.Ref）、
+    `String.Slice.trimAscii/toString/pos!/slice!/posGE`、KMP `buildTable`、
+    `Nat.ble`、`String.Pos.next`、`String.getUTF8Byte`、`Array.getInternalBorrowed`。
+  - 引用計數改為原子操作（GUI 跨執行緒共享物件）。
+  - 實測：macOS 上以 JIT 執行 leangui 的 `examples/Hello.lean` 的 `main`——
+    Tauri/WebKit 視窗正常開啟（WebKit WebContent/Networking XPC 隨行程啟動）。
+    注意：`--native` 時直接在主執行緒執行（GUI 事件迴圈的要求）。
+
 - **v1.0（完成）：穩定性**
   - 解碼路徑不再 panic：olean 物件圖的越界讀取改回傳 `Result`（`read_u64`/`read_u16`/mpz）、
     `Jit::finalize` 回傳 `Result`、字串常數改用 lossy UTF-8。

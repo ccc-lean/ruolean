@@ -11,7 +11,7 @@ fn usage() -> ExitCode {
     eprintln!("  ruolean ir <檔案.olean> [函式名稱前綴]");
     eprintln!("  ruolean ir-check <目錄>");
     eprintln!("  ruolean jit-demo");
-    eprintln!("  ruolean run <olean檔或目錄>... <函式名稱> [自然數參數...]");
+    eprintln!("  ruolean run [--native <dylib>] <olean檔或目錄>... <函式名稱> [自然數參數...]");
     eprintln!("  ruolean check <olean檔或目錄>... <函式名稱>...");
     ExitCode::from(2)
 }
@@ -19,6 +19,10 @@ fn usage() -> ExitCode {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let argv = args.clone();
+    if argv.iter().any(|a| a == "--native") {
+        // 原生 GUI（Tauri 等）要求在行程的主執行緒上執行，不另開大棧執行緒
+        return run(&argv);
+    }
     // 遞迴解碼需要較大的棧空間
     let handle = std::thread::Builder::new()
         .stack_size(512 * 1024 * 1024)
@@ -164,13 +168,30 @@ fn jit_demo() -> AnyResult {
 /// 以 JIT 執行一個函式。用法：run <olean檔或目錄>... <函式> [自然數參數...]
 /// 若函式的參數比給定的自然數多一個，最後一個視為 IO 世界狀態（傳入 box(0)）。
 fn run_entry(args: &[String]) -> AnyResult {
-    use ruolean::lower::{compile, Program};
+    use ruolean::lower::Program;
     use ruolean::name::parse_name;
     use ruolean::rt;
+    // --native <dylib>：載入原生函式庫，把缺少的外部函式連到 dlsym 的符號
+    let mut natives: Vec<String> = Vec::new();
+    let mut rest: Vec<&String> = Vec::new();
+    let mut j = 0;
+    while j < args.len() {
+        if args[j] == "--native" {
+            j += 1;
+            natives.push(args.get(j).ok_or("--native 缺少路徑")?.clone());
+        } else {
+            rest.push(&args[j]);
+        }
+        j += 1;
+    }
+    let mut libs = ruolean::native::NativeLibs::new();
+    for path in &natives {
+        libs.load(path).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    }
     let mut prog = Program::new();
     let mut i = 0;
-    while i < args.len() && (args[i].ends_with(".olean") || Path::new(&args[i]).is_dir()) {
-        let p = Path::new(&args[i]);
+    while i < rest.len() && (rest[i].ends_with(".olean") || Path::new(rest[i]).is_dir()) {
+        let p = Path::new(rest[i]);
         if p.is_dir() {
             prog.add_dir(p)?;
         } else {
@@ -178,9 +199,9 @@ fn run_entry(args: &[String]) -> AnyResult {
         }
         i += 1;
     }
-    let entry_name = args.get(i).ok_or("缺少函式名稱")?;
+    let entry_name = rest.get(i).ok_or("缺少函式名稱")?;
     let entry = parse_name(entry_name);
-    let nat_args: Vec<num_bigint::BigUint> = args[i + 1..]
+    let nat_args: Vec<num_bigint::BigUint> = rest[i + 1..]
         .iter()
         .map(|a| num_bigint::BigUint::parse_bytes(a.as_bytes(), 10).ok_or_else(|| format!("不是自然數: {a}")))
         .collect::<Result<_, _>>()?;
@@ -193,7 +214,11 @@ fn run_entry(args: &[String]) -> AnyResult {
     if arity != call_args.len() {
         return Err(format!("{entry_name} 需要 {arity} 個參數，但給了 {}", call_args.len()).into());
     }
-    let compiled = compile(&prog, std::slice::from_ref(&entry))?;
+    let still = libs.resolve_missing(&prog, std::slice::from_ref(&entry));
+    if !still.is_empty() {
+        return Err(format!("dylib 缺少外部函式: {}", still.join(", ")).into());
+    }
+    let compiled = ruolean::lower::compile_native(&prog, std::slice::from_ref(&entry), libs.symbols())?;
     let p = compiled.entry(&entry).ok_or("無法取得入口位址")?;
     let result = unsafe { invoke(p, &call_args) };
     if arity == nat_args_len_plus_world(&args[i + 1..]) {
