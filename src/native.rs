@@ -21,9 +21,9 @@ const RTLD_GLOBAL: c_int = 0x100;
 /// 宿主執行期提供的函式表（與 nativert 的定義保持 C ABI 一致）。
 #[repr(C)]
 pub struct CompatVtable {
-    /// 對單參數閉包套用（會增加 f 的引用計數）
+    /// 對單參數閉包套用（借用 f：內部自行增加引用計數，呼叫端不必先 inc）
     pub apply1: extern "C" fn(f: u64, x: u64) -> u64,
-    /// 對雙參數閉包套用
+    /// 對雙參數閉包套用（同上，借用 f）
     pub apply2: extern "C" fn(f: u64, a: u64, b: u64) -> u64,
     pub inc: extern "C" fn(o: u64, n: u64),
     pub dec: extern "C" fn(o: u64, n: u64),

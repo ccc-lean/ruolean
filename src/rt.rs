@@ -283,6 +283,10 @@ unsafe fn release(root: u64) {
 }
 
 pub extern "C" fn rt_inc(o: u64, n: u64) {
+    if o == 0 {
+        eprintln!("rt_inc(null, {n})!\n{}", std::backtrace::Backtrace::force_capture());
+        std::process::abort();
+    }
     if is_scalar(o) {
         return;
     }
@@ -296,6 +300,10 @@ pub extern "C" fn rt_inc(o: u64, n: u64) {
 }
 
 pub extern "C" fn rt_dec(o: u64) {
+    if o == 0 {
+        eprintln!("rt_dec(null)!\n{}", std::backtrace::Backtrace::force_capture());
+        std::process::abort();
+    }
     if is_scalar(o) {
         return;
     }

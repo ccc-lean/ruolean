@@ -7,6 +7,8 @@
 //! 目前支援 leangui（Tauri）：`leangui_run_lean`、`leangui_eval_lean`、`leangui_dispatch_lean`。
 
 use std::ffi::{c_char, c_void, CStr, CString};
+#[allow(unused_imports)]
+use std::ffi::CStr as _CStr;
 
 /// 宿主執行期函式表（與 ruolean `src/native.rs` 的 `CompatVtable` 保持一致）。
 #[repr(C)]
@@ -60,21 +62,25 @@ unsafe extern "C" {
 unsafe extern "C" fn lean_callback(ctx: *mut c_void, msg: *const c_char) -> *mut c_char {
     let f = ctx as u64;
     let s = (vt().mk_string)(msg);
-    (vt().inc)(f, 1);
+    // 注意：宿主的 apply2 是「借用」f（內部自己 inc），不同於 C 的 lean_apply_2，
+    // 所以這裡不能先 inc f（否則每次呼叫都漏一個引用）。
     let r = (vt().apply2)(f, s, (vt().box0)());
     let out = if (vt().io_is_ok)(r) != 0 {
+        // io_take_value 會消耗 r 並轉交 v 的所有權：之後不可再 dec r，但要 dec v
         let v = (vt().io_take_value)(r);
-        let cstr = (vt().string_data)(v);
         // 複製一份（宿主會以 free 釋放）
-        CStr::from_ptr(cstr).to_owned()
+        let o = CStr::from_ptr((vt().string_data)(v)).to_owned();
+        (vt().dec)(v, 1);
+        o
     } else {
+        (vt().dec)(r, 1);
         CString::new("error: Lean handler failed").unwrap()
     };
-    (vt().dec)(r, 1);
     out.into_raw() as *mut c_char
 }
 
 /// 對應 `leangui_shim.c` 的 `leangui_run_lean`。
+/// 參數 title/html/asset_dir 是 Lean String 物件（不是 C 字串）。
 #[no_mangle]
 pub unsafe extern "C" fn leangui_run_lean(
     title: *const c_char,
@@ -83,9 +89,19 @@ pub unsafe extern "C" fn leangui_run_lean(
     handler: *mut c_void,
     _w: u64,
 ) -> u64 {
-    let has_assets = !asset_dir.is_null() && !CStr::from_ptr(asset_dir).to_bytes().is_empty();
-    let dir = if has_assets { asset_dir } else { std::ptr::null() };
-    let rc = leangui_run(title, html, dir, lean_callback as *mut c_void, handler);
+    // 對應 shim：`lean_string_size(asset_dir) > 1` 時才帶資源目錄（空字串 → null）
+    let dir = if !asset_dir.is_null() && unsafe { *(asset_dir as *const u64).add(1) } > 1 {
+        lean_str(asset_dir as u64)
+    } else {
+        std::ptr::null()
+    };
+    let rc = leangui_run(
+        lean_str(title as u64),
+        lean_str(html as u64),
+        dir,
+        lean_callback as *mut c_void,
+        handler,
+    );
     (vt().dec)(handler as u64, 1);
     if rc == 0 {
         (vt().io_ok)((vt().box0)())
@@ -97,12 +113,18 @@ pub unsafe extern "C" fn leangui_run_lean(
 /// 對應 `leangui_shim.c` 的 `leangui_eval_lean`。
 #[no_mangle]
 pub unsafe extern "C" fn leangui_eval_lean(js: *const c_char, _w: u64) -> u64 {
-    let rc = leangui_eval(js);
+    let rc = leangui_eval(lean_str(js as u64));
     if rc == 0 {
         (vt().io_ok)((vt().box0)())
     } else {
         (vt().io_error)(c"leangui: eval failed (not on the main thread or no window)".as_ptr())
     }
+}
+
+/// Lean String 物件 → C 字串（資料在偏移 32，NUL 結尾）。
+/// 對應原始 shim 的 `lean_string_cstr`。
+unsafe fn lean_str(o: u64) -> *const c_char {
+    (o + 32) as *const c_char
 }
 
 /// 派送到主執行緒的工作：執行 IO Unit 閉包；錯誤印到 stderr。
