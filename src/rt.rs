@@ -194,6 +194,19 @@ unsafe fn alloc_obj(size: usize) -> u64 {
 #[cfg(any(debug_assertions, feature = "rc-debug"))]
 static LIVE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
+/// 給 lean.h 編譯的 C 程式用的原始配置（`lean_alloc_small_object_core` / `lean_alloc_object`）：
+/// 只配置記憶體並設 `m_cs_sz`，標頭其餘部分由呼叫端（`lean_set_st_header`）設定。
+pub unsafe fn alloc_raw(size: usize) -> u64 {
+    let o = alloc_obj(round8(size));
+    set_hdr(o, 0, if size <= u16::MAX as usize { size as u16 } else { 0 }, 0, 0);
+    o
+}
+
+/// 只釋放物件本身的記憶體（`lean_free_object`）。
+pub unsafe fn free_raw(o: u64) {
+    free_obj(o)
+}
+
 /// 目前存活的堆積物件數；未開啟 RC 除錯模式時回傳 `None`。
 /// 用於偵測洩漏（數字持續上升）與重複釋放（數字低於預期）。
 pub fn live_objects() -> Option<i64> {

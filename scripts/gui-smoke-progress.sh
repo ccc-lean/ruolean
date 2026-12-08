@@ -1,6 +1,7 @@
 #!/bin/sh
 # GUI 煙霧測試（Progress 範例）：JSON 協定 + 背景 Task + onMain 派送 + 資源目錄。
 # 在暫存目錄複製 examples/progress（注入自動點擊與回報），執行後檢查進度 0..100 與素數個數。
+# 環境變數 RUOLEAN_FFI=nativert（預設，手寫 Rust 膠水層）或 leanffi（通用 lean.h 相容層）。
 # 用法：scripts/gui-smoke-progress.sh
 set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -22,11 +23,17 @@ setTimeout(() => document.getElementById('start').click(), 1000);
 open(p, 'w').write(s)
 PY
 
-(cd "$ROOT" && cargo build -q && cd nativert && cargo build -q)
+# 原生層：RUOLEAN_FFI=leanffi 改用通用 lean.h 相容層（連結 leangui 原本的 C shim）
+FFI=${RUOLEAN_FFI:-nativert}
+case "$FFI" in
+  leanffi) NATIVE="$ROOT/leanffi/target/debug/libruolean_leanffi.$EXT" ;;
+  *) NATIVE="$ROOT/nativert/target/debug/libruolean_compat.$EXT" ;;
+esac
+(cd "$ROOT" && cargo build -q && cd "$FFI" && cargo build -q)
 cd "$TMP"
 set +e
 RUOLEAN_TRACE_CALLBACK=1 timeout 60 "$ROOT/target/debug/ruolean" run \
-  --native "$ROOT/nativert/target/debug/libruolean_compat.$EXT" \
+  --native "$NATIVE" \
   "$LEANGUI_DIR/.lake/build/lib/lean/examples/Progress.olean" main 2>"$TMP/err.txt" >/dev/null &
 PID=$!
 # 等到結果回報（或逾時）

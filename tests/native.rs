@@ -16,6 +16,9 @@ use std::path::PathBuf;
 mod common;
 use common::lib_dir;
 
+/// 存活物件數是行程全域的：這些測試必須依序執行。
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 type Callback = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char;
 
 fn nativert_dylib() -> Option<PathBuf> {
@@ -42,6 +45,7 @@ unsafe fn call(cb: Callback, f: u64, msg: &str) -> String {
 
 #[test]
 fn hello_callback_ownership() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (Some(lib), Some(dylib), Some(gui)) = (lib_dir(), nativert_dylib(), leangui_lib()) else {
         eprintln!("略過：缺 LEAN_LIB、nativert dylib 或 leangui olean");
         return;
@@ -86,6 +90,82 @@ fn hello_callback_ownership() {
         assert_eq!(rc_of(f), rc0, "handler 閉包的引用計數改變（回呼漏了/多放了引用）");
         if let (Some(a), Some(b)) = (live0, live_objects()) {
             assert_eq!(b, a, "存活物件數改變：{a} → {b}（洩漏或重複釋放）");
+        }
+    }
+}
+
+fn leanffi_dylib() -> Option<PathBuf> {
+    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("leanffi/target/debug/libruolean_leanffi.{ext}"));
+    p.exists().then_some(p)
+}
+
+/// leanffi 的 lean.h 相容符號：所有權語意與 lean.h 一致（lean_apply_2 擁有 f），
+/// C 端配置的物件可由 ruolean 釋放，且沒有洩漏。
+#[test]
+fn leanffi_lean_h_ownership() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (Some(lib), Some(dylib), Some(gui)) = (lib_dir(), leanffi_dylib(), leangui_lib()) else {
+        eprintln!("略過：缺 LEAN_LIB、leanffi dylib 或 leangui olean");
+        return;
+    };
+    let mut prog = Program::new();
+    prog.add_dir(&lib.join("Init")).unwrap();
+    for m in ["GUI/Native.olean", "GUI.olean", "examples/Hello.olean"] {
+        prog.add_olean(&gui.join(m)).unwrap();
+    }
+    let mut libs = NativeLibs::new();
+    libs.load(dylib.to_str().unwrap()).unwrap();
+    let sym = |libs: &mut NativeLibs, n: &str| libs.resolve(n).unwrap_or_else(|| panic!("缺符號 {n}"));
+    unsafe {
+        let apply2: extern "C" fn(u64, u64, u64) -> u64 = std::mem::transmute(sym(&mut libs, "lean_apply_2"));
+        let mk_string: extern "C" fn(*const c_char) -> u64 = std::mem::transmute(sym(&mut libs, "lean_mk_string"));
+        let alloc: extern "C" fn(u32) -> u64 = std::mem::transmute(sym(&mut libs, "lean_alloc_small_object_core"));
+        let dec_cold: extern "C" fn(u64) = std::mem::transmute(sym(&mut libs, "lean_dec_ref_cold"));
+        let user_err: extern "C" fn(u64) -> u64 = std::mem::transmute(sym(&mut libs, "lean_mk_io_user_error"));
+
+        let roots: Vec<_> = ["ST.Prim.mkRef", "GUI.run._lam_0._boxed", "main._lam_0._boxed"].iter().map(|n| parse_name(n)).collect();
+        assert!(libs.resolve_missing(&prog, &roots).is_empty());
+        let c = compile_native(&prog, &roots, libs.symbols()).expect("編譯");
+        let entry = |n: &str| c.entry(&parse_name(n)).unwrap() as usize;
+        let mkref: extern "C" fn(u64, u64, u64, u64) -> u64 = std::mem::transmute(entry("ST.Prim.mkRef"));
+        let cell = mkref(1, 1, box_nat(0), box_nat(0));
+        let user = alloc_closure(entry("main._lam_0._boxed") as u64, 5, 2);
+        wr(user, 24, box_nat(0));
+        wr(user, 32, cell);
+        let f = alloc_closure(entry("GUI.run._lam_0._boxed") as u64, 3, 1);
+        wr(f, 24, user);
+
+        // 同 leangui_shim.c 的回呼：lean_inc(f); r = lean_apply_2(f, mk_string(msg), box(0)); …; lean_dec(r)
+        let call = |msg: &str| -> String {
+            ruolean::rt::rt_inc(f, 1);
+            let m = CString::new(msg).unwrap();
+            let r = apply2(f, mk_string(m.as_ptr()), box_nat(0));
+            let out = if ruolean::rt::tag_of(r) == 0 { ruolean::rt::string_of(ruolean::rt::rd(r, 8)).to_string() } else { "error".into() };
+            ruolean::rt::rt_dec(r);
+            out
+        };
+        call("inc\t");
+        call("greet\tx");
+        let rc0 = rc_of(f);
+        let live0 = live_objects();
+        for i in 2..=40 {
+            assert_eq!(call("inc\t"), i.to_string());
+            assert_eq!(call("greet\tx"), "error");
+        }
+        assert_eq!(rc_of(f), rc0, "lean_apply_2 應擁有 f（呼叫端先 inc）");
+
+        // C 端配置建構子（lean_alloc_ctor 的展開）→ 由 lean_dec_ref_cold 釋放（含欄位）
+        for _ in 0..20 {
+            let o = alloc(16);
+            (o as *mut i32).write(1); // lean_set_st_header：rc = 1
+            ((o + 6) as *mut u8).write(1); // other = 欄位數
+            ((o + 7) as *mut u8).write(0); // tag
+            wr(o, 8, user_err(mk_string(c"boom".as_ptr())));
+            dec_cold(o);
+        }
+        if let (Some(a), Some(b)) = (live0, live_objects()) {
+            assert_eq!(b, a, "存活物件數改變：{a} → {b}");
         }
     }
 }

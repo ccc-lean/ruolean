@@ -2,6 +2,7 @@
 # GUI 煙霧測試：開啟 leangui 的 Hello 視窗，頁面載入後以 JS 自動點擊 N 次
 #（+1 與問候交替），檢查每次回呼的結果，並確認行程沒有崩潰。
 # 需要 macOS（或 Linux + WebKitGTK）的圖形環境、Lean 4.36 與已建置的 leangui。
+# 環境變數 RUOLEAN_FFI=nativert（預設，手寫 Rust 膠水層）或 leanffi（通用 lean.h 相容層）。
 # 用法：scripts/gui-smoke.sh [點擊輪數，預設 30]
 set -e
 N=${1:-30}
@@ -19,11 +20,17 @@ sed -e "s|^</script></body></html>\"|$CLICK\n</script></body></html>\"|" "$LEANG
 (cd "$LEANGUI_DIR" && lake env lean --root="$TMP" -o "$TMP/AutoHello.olean" "$TMP/AutoHello.lean")
 
 # 2. 建置並執行；點擊完成後由逾時結束視窗
-(cd "$ROOT" && cargo build -q && cd nativert && cargo build -q)
+# 原生層：RUOLEAN_FFI=leanffi 改用通用 lean.h 相容層（連結 leangui 原本的 C shim）
+FFI=${RUOLEAN_FFI:-nativert}
+case "$FFI" in
+  leanffi) NATIVE="$ROOT/leanffi/target/debug/libruolean_leanffi.$EXT" ;;
+  *) NATIVE="$ROOT/nativert/target/debug/libruolean_compat.$EXT" ;;
+esac
+(cd "$ROOT" && cargo build -q && cd "$FFI" && cargo build -q)
 SECS=$((N / 4 + 8))
 set +e
 RUOLEAN_TRACE_CALLBACK=1 timeout "$SECS" "$ROOT/target/debug/ruolean" run \
-  --native "$ROOT/nativert/target/debug/libruolean_compat.$EXT" \
+  --native "$NATIVE" \
   "$LEAN_LIB/Init" "$P/GUI/Native.olean" "$P/GUI.olean" "$TMP/AutoHello.olean" main \
   2>"$TMP/err.txt" >/dev/null
 CODE=$?

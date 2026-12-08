@@ -43,6 +43,20 @@ pub struct CompatVtable {
     pub io_error: extern "C" fn(cstr: *const c_char) -> u64,
     /// 釋放回呼結果字串（與 `CString::into_raw` 配對，由宿主 free）
     pub free_cstring: extern "C" fn(ptr: *mut c_char),
+    // ── v1.5：lean.h 相容層（leanffi）用；只能附加在尾端，舊的 dylib 只讀前面的欄位 ──
+    /// 對閉包套用 n 個參數（**擁有** f，同 lean_apply_n）
+    pub apply_n: extern "C" fn(f: u64, args: *const u64, n: usize) -> u64,
+    /// 原始配置（設 m_cs_sz；標頭其餘由 C 端設定）
+    pub alloc_object: extern "C" fn(size: usize) -> u64,
+    /// 只釋放物件記憶體
+    pub free_object: extern "C" fn(o: u64),
+    pub mark_persistent: extern "C" fn(o: u64),
+    /// 由位元組建立 String（不需 NUL 結尾）
+    pub mk_string_bytes: extern "C" fn(p: *const u8, len: usize) -> u64,
+    /// `IO.Error.userError msg`（擁有 msg）
+    pub mk_user_error: extern "C" fn(msg: u64) -> u64,
+    /// 把 IO 錯誤結果印到 stderr（借用 r）
+    pub io_show_error: extern "C" fn(r: u64),
 }
 
 /// 已載入的原生函式庫。
@@ -166,6 +180,13 @@ fn vtable() -> CompatVtable {
         io_take_value: v_io_take_value,
         io_error: v_io_error,
         free_cstring: v_free_cstring,
+        apply_n: v_apply_n,
+        alloc_object: v_alloc_object,
+        free_object: v_free_object,
+        mark_persistent: v_mark_persistent,
+        mk_string_bytes: v_mk_string_bytes,
+        mk_user_error: v_mk_user_error,
+        io_show_error: v_io_show_error,
     }
 }
 
@@ -216,4 +237,32 @@ extern "C" fn v_free_cstring(ptr: *mut c_char) {
     if !ptr.is_null() {
         unsafe { drop(CString::from_raw(ptr)) };
     }
+}
+
+extern "C" fn v_apply_n(f: u64, args: *const u64, n: usize) -> u64 {
+    let a = unsafe { std::slice::from_raw_parts(args, n) };
+    crate::rt::apply_vec(f, a)
+}
+extern "C" fn v_alloc_object(size: usize) -> u64 {
+    unsafe { crate::rt::alloc_raw(size) }
+}
+extern "C" fn v_free_object(o: u64) {
+    unsafe { crate::rt::free_raw(o) }
+}
+extern "C" fn v_mark_persistent(o: u64) {
+    crate::rt::rt_mark_persistent(o)
+}
+extern "C" fn v_mk_string_bytes(p: *const u8, len: usize) -> u64 {
+    let b = unsafe { std::slice::from_raw_parts(p, len) };
+    unsafe { crate::rt::alloc_string(&String::from_utf8_lossy(b)) }
+}
+extern "C" fn v_mk_user_error(msg: u64) -> u64 {
+    unsafe {
+        let e = crate::rt::alloc_ctor(18, 1, 0); // IO.Error.userError
+        crate::rt::wr(e, 8, msg);
+        e
+    }
+}
+extern "C" fn v_io_show_error(r: u64) {
+    eprintln!("uncaught exception: {}", crate::rt::io_error_message(r));
 }

@@ -1,6 +1,6 @@
 # ruolean 版本計劃（Roadmap）
 
-> 更新日期：2026-12-09。基於 v1.4（macOS/Lean 4.36.0/arm64 全綠，Cranelift 0.138，
+> 更新日期：2026-12-09。基於 v1.5（macOS/Lean 4.36.0/arm64 全綠，Cranelift 0.138，
 > 已能以 JIT 執行 leangui 的 GUI 應用）。細節與背景見 `README.md` 的「版本紀錄」與「未完成的項目」。
 
 ## 現況摘要
@@ -10,17 +10,53 @@
   名稱雜湊與 Lean 一致、差分測試框架（469 案例）、try/catch 錯誤攔截（4.36 的 `EST.Out` 語意）、
   macOS Apple arm64（arm64 ABI 與 MAP_JIT 實機驗證通過），
   並以 `ruolean run --native` 執行 leangui 的 Hello 與 Progress 範例（JSON 協定、背景 Task、主執行緒派送）。
-- **主要缺口**：只在 macOS arm64 實測（Linux 未驗證）；每個原生專案要手寫 Rust 版 FFI 膠水層；
-  `String.Slice` 型別、`Struct`/`Union` 未支援；Task 不支援取消與優先度排程；未做效能基準。
+- **主要缺口**：只在 macOS arm64 實測（Linux 未驗證）；JIT 執行速度約為 leanc -O3 的 1/4～1/5、啟動約 1.8 秒；
+  Task 不支援取消與優先度排程；`Struct`/`Union` 未支援。
 
 ## 里程碑
 
-### v1.5 — 可攜性與通用 FFI
+### v1.7 — 可攜性（規劃）
 
-- [ ] Linux 驗證（WebKitGTK），CI 加入 nativert 組建。
-- [ ] 通用 FFI：評估讓專案原本的 C shim（以 `lean.h` 撰寫）直接連結 ruolean 執行期（提供 lean.h 相容的 inline 函式/符號），不必為每個專案手寫 Rust 版膠水層。
-- [ ] `String.Slice` 型別完整支援、`Struct`/`Union`（視 olean 是否出現）。
-- [ ] 效能：與原生 `lean` 編譯版比較基準（例如 Progress 的素數計算），找出降階熱點。
+- [ ] Linux 實測：CI 的 ubuntu 矩陣（Rust 1.97 已修正）push 後確認全綠；本機以 Docker 跑 `cargo test`。
+- [ ] Linux GUI：WebKitGTK 下跑 `scripts/gui-smoke*.sh`（nativert 與 leanffi）。
+- [ ] CI 加入 leanffi：以不需 GUI 的測試 shim（`RUOLEAN_FFI_GUI=0`）建置並跑 `tests/native.rs` 的相容層測試。
+- [ ] Task：取消（`IO.cancel`/`checkCanceled`）與執行緒池/優先度；`ST.Prim.Ref` 跨執行緒的原子操作。
+- [ ] `Struct`/`Union`（視 olean 是否出現）。
+
+### v1.6 — 效能（規劃）
+
+基準（v1.5，`bench/run.sh`，n = 300000，macOS arm64）：
+
+| 工作 | leanc -O3 | ruolean JIT | 倍數 |
+|---|---|---|---|
+| countPrimes（Nat 迴圈） | 64 ms | 260 ms | ~4× |
+| listWork（List/String/閉包配置） | 15 ms | 78 ms | ~5× |
+| 啟動（載入 + 編譯，含 Init 的 `.ir`） | — | ~1.8 s | — |
+
+- [ ] 啟動：只解碼從入口可達的宣告（目前載入整個 Init 的 `.ir`）；或快取解碼結果。
+- [ ] 小 Nat 的算術與比較在 JIT 內聯快速路徑（目前每次都呼叫 extern）。
+- [ ] `inc`/`dec` 內聯快速路徑（純量檢查與 rc > 1 的情況不呼叫執行期）。
+- [ ] 目標：兩項工作 ≤ 2×、啟動 < 0.5 s。
+
+### v1.5 — 通用 FFI、String.Slice、效能基準 ✅（2026-12-09 完成）
+
+- [x] `leanffi/`（`ruolean_leanffi` cdylib）：匯出 lean.h 需要的 `lean_*` 執行期符號（配置、`lean_dec_ref_cold`、
+  `lean_apply_1..4/n`、字串、IO 錯誤、panic/assert），轉接 ruolean 執行期；`build.rs` 以 `cc` 編譯專案**原本的
+  C shim**（`RUOLEAN_FFI_C`）並 whole-archive 連結、把 shim 的全域符號加入匯出清單。leangui 的
+  `leangui_shim.c` 不改一行即可執行——不必再為每個專案手寫 Rust 膠水層。
+  - 相容性：物件標頭、裝箱、建構子/閉包/陣列/字串佈局與 lean.h 相同；ruolean 的 RC 一律正數且原子，
+    `lean_mark_mt` 不改成負數（C 端 inline 的正數 inc/dec 是非原子的，見 `leanffi/src/lib.rs` 說明）。
+  - `CompatVtable` 尾端附加 7 個欄位（`apply_n`、`alloc_object` …），舊的 nativert 仍相容。
+  - `RUOLEAN_TRACE_CALLBACK=1` 追蹤 C 端的 `lean_apply_2` 字串回呼（與 nativert 相同格式）。
+- [x] 驗證：`RUOLEAN_FFI=leanffi scripts/gui-smoke.sh`（60 次點擊）與 `scripts/gui-smoke-progress.sh`
+  （進度 0..100、17984）皆通過；`tests/native.rs` 新增 `leanffi_lean_h_ownership`（lean_apply_2 擁有 f、
+  C 端配置的物件由 ruolean 釋放、存活物件數不變）。`leangui.sh` 以 `RUOLEAN_FFI` 選擇原生層。
+- [x] `String.Slice`：載入 `.ir` 後 Slice 函式有本體即可執行（drop/split/takeWhile/replace/startsWith），
+  samples 與 `tests/run.rs::string_slice_functions` 鎖定。
+- [x] 效能基準 `bench/run.sh`（`bench/Bench.lean`，規模由 `BENCH_N` 讀入以免被編譯期預先計算），結果見 v1.6。
+- [x] 新增 IO：`IO.getEnv`、`IO.monoMsNow`、`IO.monoNanosNow`。
+- [ ] Linux 驗證：本機 Docker daemon 未啟動，未能實測 → 移到 v1.7。
+- [x] 版本號 1.5.0。
 
 ### v1.4 — 跑完整 leangui（Progress 範例）✅（2026-12-09 完成）
 

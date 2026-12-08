@@ -582,3 +582,23 @@ fn read_file_and_missing_file_error() {
         assert_eq!(unsafe { ruolean::rt::tag_of(r) }, 1, "不存在的檔案應回傳 IO 錯誤");
     });
 }
+
+#[test]
+fn string_slice_functions() {
+    let Some(prog) = program() else { return };
+    big(move || {
+        let s = |name: &str, arg: &str| -> String {
+            let c = compile_one(&prog, name);
+            let f: extern "C" fn(u64) -> u64 = fnptr(&c, name);
+            unsafe { string_of(f(alloc_string(arg))).to_string() }
+        };
+        assert_eq!(s("sliceDrop", "hello"), "llo");
+        assert_eq!(s("sliceWords", "a bb ccc"), "a, bb, ccc");
+        assert_eq!(s("sliceTakeWhile", "123abc"), "123");
+        assert_eq!(s("sliceReplace", "banana"), "bxynxynxy");
+        let c = compile_one(&prog, "sliceStarts");
+        let f: extern "C" fn(u64) -> u8 = fnptr(&c, "sliceStarts");
+        assert_eq!(f(unsafe { alloc_string("abc") }), 1);
+        assert_eq!(f(unsafe { alloc_string("xbc") }), 0);
+    });
+}

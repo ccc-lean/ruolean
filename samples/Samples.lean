@@ -208,3 +208,10 @@ def taskError : IO String := do
 /-- 讀檔（長度）。 -/
 def readLen (path : String) : IO Nat := do
   return (← IO.FS.readFile path).length
+
+-- v1.5：String.Slice（.ir 的本體）
+def sliceDrop (s : String) : String := (s.toSlice.drop 2).toString
+def sliceWords (s : String) : String := ", ".intercalate ((s.split ' ').toList.map (·.toString))
+def sliceTakeWhile (s : String) : String := (s.toSlice.takeWhile Char.isDigit).toString
+def sliceReplace (s : String) : String := s.replace "a" "xy"
+def sliceStarts (s : String) : Bool := s.startsWith "ab"

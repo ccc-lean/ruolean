@@ -166,6 +166,34 @@ pub(crate) extern "C" fn io_fs_read_file(path: u64, w: u64) -> u64 {
     }
 }
 
+/// 單調時鐘的起點（行程內第一次取用時）。
+fn mono_origin() -> std::time::Instant {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *T0.get_or_init(std::time::Instant::now)
+}
+
+/// `IO.monoMsNow : BaseIO Nat`
+pub(crate) extern "C" fn io_mono_ms_now(_w: u64) -> u64 {
+    box_nat(mono_origin().elapsed().as_millis() as u64)
+}
+
+/// `IO.monoNanosNow : BaseIO Nat`
+pub(crate) extern "C" fn io_mono_nanos_now(_w: u64) -> u64 {
+    box_nat(mono_origin().elapsed().as_nanos() as u64)
+}
+
+/// `IO.getEnv (var : @& String) : BaseIO (Option String)`
+pub(crate) extern "C" fn io_get_env(var: u64, _w: u64) -> u64 {
+    match std::env::var(unsafe { string_of(var) }) {
+        Ok(v) => unsafe {
+            let o = alloc_ctor(1, 1, 0); // Option.some
+            wr(o, 8, crate::rt::alloc_string(&v));
+            o
+        },
+        Err(_) => box_nat(0), // Option.none
+    }
+}
+
 /// ext::lookup 的 Task/IO 部分。
 pub(crate) fn lookup(name: &str) -> Option<usize> {
     Some(match name {
@@ -187,6 +215,9 @@ pub(crate) fn lookup(name: &str) -> Option<usize> {
         "IO.cancel" => io_cancel as *const () as usize,
         "IO.checkCanceled" => io_check_canceled as *const () as usize,
         "IO.sleep" => io_sleep as *const () as usize,
+        "IO.getEnv" => io_get_env as *const () as usize,
+        "IO.monoMsNow" => io_mono_ms_now as *const () as usize,
+        "IO.monoNanosNow" => io_mono_nanos_now as *const () as usize,
         "IO.FS.readFile" => io_fs_read_file as *const () as usize,
         _ => return None,
     })

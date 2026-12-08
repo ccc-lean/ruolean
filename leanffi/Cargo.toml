@@ -1,0 +1,9 @@
+[package]
+name = "ruolean_leanffi"
+version = "1.5.0"
+edition = "2021"
+description = "通用 FFI 相容層：匯出 lean.h 需要的 lean_* 執行期函式（轉接 ruolean 的執行期），並連結專案原本的 C shim"
+
+[lib]
+crate-type = ["cdylib"]
+name = "ruolean_leanffi"
