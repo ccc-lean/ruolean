@@ -144,6 +144,10 @@ impl Olean {
         self.data.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
     /// 原始位元組（除錯用）。
     pub fn bytes(&self) -> &[u8] {
         &self.data
@@ -157,7 +161,7 @@ impl Olean {
     /// 把絕對位址轉成檔案偏移。
     fn offset_of(&self, addr: u64) -> Result<usize> {
         let base = self.header.base;
-        if addr < base || addr % 8 != 0 {
+        if addr < base || !addr.is_multiple_of(8) {
             return Err(OleanError::OutOfRange { addr });
         }
         let off = (addr - base) as usize;

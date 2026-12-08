@@ -193,7 +193,7 @@ fn run_entry(args: &[String]) -> AnyResult {
     if arity != call_args.len() {
         return Err(format!("{entry_name} 需要 {arity} 個參數，但給了 {}", call_args.len()).into());
     }
-    let compiled = compile(&prog, &[entry.clone()])?;
+    let compiled = compile(&prog, std::slice::from_ref(&entry))?;
     let p = compiled.entry(&entry).ok_or("無法取得入口位址")?;
     let result = unsafe { invoke(p, &call_args) };
     if arity == nat_args_len_plus_world(&args[i + 1..]) {
@@ -323,7 +323,7 @@ fn coverage(dir: &Path) -> AnyResult {
     }
     println!("有本體的（非特化）函式: {total}，外部函式已全部實作: {ok}");
     let mut v: Vec<_> = by_name.into_iter().collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
     println!("最常見的缺口（會阻擋的函式數）:");
     for (name, cnt) in v.iter().take(40) {
         println!("  {cnt:>5}  {name}");

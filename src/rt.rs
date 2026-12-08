@@ -17,9 +17,9 @@ use std::cell::RefCell;
 
 thread_local! {
     /// 目前待處理的執行期錯誤（同一執行緒內，第一個錯誤優先）。
-    static PENDING: RefCell<Option<String>> = RefCell::new(None);
+    static PENDING: RefCell<Option<String>> = const { RefCell::new(None) };
     /// 標準輸出的擷取緩衝區（測試用；None 表示直接輸出）。
-    static STDOUT_CAPTURE: RefCell<Option<String>> = RefCell::new(None);
+    static STDOUT_CAPTURE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// 開始擷取標準輸出（測試用）。

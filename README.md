@@ -34,6 +34,20 @@ ruolean coverage <目錄>                # 統計核心前綴函式的外部函�
 ruolean run <目錄或olean>... <函式> [自然數參數...]   # JIT 執行
 ```
 
+### CLI (English)
+
+```bash
+ruolean inspect <file.olean>            # header, imports, environment extensions
+ruolean ir <file.olean> [prefix]        # print decoded IR
+ruolean ir-check <dir>                  # decode all oleans under a directory, report failures
+ruolean check <dir or olean>... <fn>    # compile a single function (lenient mode)
+ruolean coverage <dir>                  # extern coverage gaps of core-prefix functions
+ruolean run <dir or olean>... <fn> [nat args...]     # JIT-execute a function
+```
+
+`LEAN_LIB` points at the Lean library directory (`lean --print-libdir`; defaults to elan's
+v4.36.0 toolchain). Tests skip silently when the toolchain or `samples/.lake/build/` is missing.
+
 ## 程式結構
 
 | 檔案 | 內容 |
@@ -67,8 +81,8 @@ cargo build && ./target/debug/ruolean ir-check "$LEAN_LIB/Init" 2>&1 | tail -3
 
 ## 已知的 Apple arm64 注意事項
 
-- Apple arm64 的 ABI 要求呼叫端把小於 32 位元的整數參數做擴充。目前生成的簽名沒有標註 `uext`/`sext`；實機上差分測試全綠，但理論上仍有風險。
-- JIT 記憶體的寫入/執行切換（`MAP_JIT`）在 Apple Silicon 上目前運作正常（cranelift-jit 0.104）。
+- Apple arm64 的 ABI 要求小於 32 位元的整數參數做擴充；生成的簽名已標註 `uext`（v0.7），實機差分測試全綠。
+- JIT 記憶體的寫入/執行切換（`MAP_JIT`）在 Apple Silicon 上運作正常（cranelift-jit 0.104）。
 
 ## 除錯經驗
 

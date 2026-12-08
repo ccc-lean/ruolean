@@ -7,8 +7,8 @@ fn compile() -> (extern "C" fn(i64, i64) -> i64, extern "C" fn(i64) -> i64) {
     jit.finalize();
     unsafe {
         (
-            std::mem::transmute(jit.address(add)),
-            std::mem::transmute(jit.address(sum)),
+            std::mem::transmute::<usize, extern "C" fn(i64, i64) -> i64>(jit.address(add) as usize),
+            std::mem::transmute::<usize, extern "C" fn(i64) -> i64>(jit.address(sum) as usize),
         )
     }
 }

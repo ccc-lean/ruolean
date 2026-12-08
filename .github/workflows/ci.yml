@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安裝 Rust（1.75 相容）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.75"
+          components: clippy
+
+      - name: 快取 elan
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan
+            ~/.cargo
+          key: elan-${{ runner.os }}-v4.36.0
+
+      - name: 安裝 elan 與 Lean 4.36.0
+        run: |
+          curl https://elan.lean-lang.org/elan-init.sh -sSf | sh -s -- -y --default-toolchain leanprover/lean4:v4.36.0
+          echo "$HOME/.elan/bin" >> $GITHUB_PATH
+
+      - name: clippy
+        run: cargo clippy --quiet --tests -- -D warnings
+
+      - name: 建置 samples（產生 Samples.olean）
+        run: (cd samples && lake build)
+
+      - name: 測試
+        run: |
+          export LEAN_LIB="$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/lib/lean"
+          cargo test

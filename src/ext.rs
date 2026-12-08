@@ -88,10 +88,10 @@ extern "C" fn nat_mul(a: u64, b: u64) -> u64 {
     nat_bin(a, b, |x, y| x.checked_mul(y), |x, y| x * y)
 }
 extern "C" fn nat_div(a: u64, b: u64) -> u64 {
-    nat_bin(a, b, |x, y| Some(if y == 0 { 0 } else { x / y }), |x, y| if y.bits() == 0 { BigUint::from(0u32) } else { x / y })
+    nat_bin(a, b, |x, y| x.checked_div(y), |x, y| if y.bits() == 0 { BigUint::from(0u32) } else { x / y })
 }
 extern "C" fn nat_mod(a: u64, b: u64) -> u64 {
-    nat_bin(a, b, |x, y| Some(if y == 0 { x } else { x % y }), |x, y| if y.bits() == 0 { x.clone() } else { x % y })
+    nat_bin(a, b, |x, y| if y == 0 { Some(x) } else { x.checked_rem(y) }, |x, y| if y.bits() == 0 { x.clone() } else { x % y })
 }
 extern "C" fn nat_pow(a: u64, b: u64) -> u64 {
     let (x, y) = (nat_big(a), nat_sat(b));
@@ -174,11 +174,7 @@ extern "C" fn umul<const B: u32>(a: u64, b: u64) -> u64 {
 extern "C" fn udiv<const B: u32>(a: u64, b: u64) -> u64 {
     let m = mask(B);
     let (x, y) = (a & m, b & m);
-    if y == 0 {
-        0
-    } else {
-        x / y
-    }
+    x.checked_div(y).unwrap_or(0)
 }
 extern "C" fn umod<const B: u32>(a: u64, b: u64) -> u64 {
     let m = mask(B);
@@ -493,11 +489,11 @@ extern "C" fn f32_inf() -> f32 {
 }
 extern "C" fn f32_of_nat_boxed(a: u64) -> u64 {
     let v = f32_of_nat(a);
-    unsafe { rt_box_f32(v) }
+    rt_box_f32(v)
 }
 extern "C" fn f32_of_scientific_boxed(m: u64, s: u64, e: u64) -> u64 {
     let v = f32_of_scientific(m, s, e);
-    unsafe { rt_box_f32(v) }
+    rt_box_f32(v)
 }
 extern "C" fn f32_pow(a: f32, b: f32) -> f32 {
     a.powf(b)
@@ -881,19 +877,19 @@ extern "C" fn rust_stdin_get_line(w: u64) -> u64 {
 extern "C" fn io_get_stdout(_w: u64) -> u64 {
     unsafe {
         // 4.36：getStdout 直接回傳 Stream（BaseIO 的包裝在編譯後被消去）
-        let put = alloc_closure(rust_stdout_put as usize as u64, 2, 0);
+        let put = alloc_closure(rust_stdout_put as *const () as usize as u64, 2, 0);
         mk_stream(put, box_nat(0))
     }
 }
 extern "C" fn io_get_stderr(_w: u64) -> u64 {
     unsafe {
-        let put = alloc_closure(rust_stderr_put as usize as u64, 2, 0);
+        let put = alloc_closure(rust_stderr_put as *const () as usize as u64, 2, 0);
         mk_stream(put, box_nat(0))
     }
 }
 extern "C" fn io_get_stdin(_w: u64) -> u64 {
     unsafe {
-        let get = alloc_closure(rust_stdin_get_line as usize as u64, 1, 0);
+        let get = alloc_closure(rust_stdin_get_line as *const () as usize as u64, 1, 0);
         mk_stream(box_nat(0), get)
     }
 }

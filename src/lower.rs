@@ -75,6 +75,10 @@ impl Program {
         self.decls.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.decls.is_empty()
+    }
+
     pub fn names(&self) -> Vec<Name> {
         self.decls.keys().cloned().collect()
     }
@@ -133,10 +137,19 @@ fn var(x: VarId) -> Variable {
 
 fn signature(module: &JITModule, params: &[Param], result: &IrType) -> Result<Signature, String> {
     let mut sig = module.make_signature();
+    // Apple arm64 的 ABI 要求小於 32 位元的整數參數與回傳值做擴充；
+    // 我們的純量型別都是無號數，一律用 uext。
+    let abi = |t: &IrType| -> Result<AbiParam, String> {
+        let a = AbiParam::new(cl(t)?);
+        Ok(match a.value_type {
+            types::I8 | types::I16 | types::I32 => a.uext(),
+            _ => a,
+        })
+    };
     for p in params {
-        sig.params.push(AbiParam::new(cl(&p.ty)?));
+        sig.params.push(abi(&p.ty)?);
     }
-    sig.returns.push(AbiParam::new(cl(result)?));
+    sig.returns.push(abi(result)?);
     Ok(sig)
 }
 
@@ -793,7 +806,9 @@ impl<'a, 'b> Lower<'a, 'b> {
 }
 
 /// 定義一個函式本體（一般函式，或常數的取值本體）。
+#[allow(clippy::too_many_arguments)]
 fn define_body(
+#[allow(clippy::too_many_arguments)]
     module: &mut JITModule,
     ctx: &mut Context,
     fbctx: &mut FunctionBuilderContext,
@@ -1235,9 +1250,7 @@ fn find_error_target(b: &FnBody) -> Option<(u64, &FnBody)> {
             | FnBody::USet { b: nb, .. }
             | FnBody::SSet { b: nb, .. } => cur = nb,
             FnBody::Case { x, alts, .. } => {
-                let Some(cidx) = io_result_error_cidx(alts) else {
-                    return None;
-                };
+                let cidx = io_result_error_cidx(alts)?;
                 // scrutinee 由錯誤路徑重新提供，不算「被跳過的定義」
                 defined.remove(x);
                 let mut used = HashSet::new();

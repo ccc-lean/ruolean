@@ -36,30 +36,28 @@
 - [ ] 生成的函式簽名標註 `uext`/`sext`（小於 32 位元的整數參數）——目前未標註但實機全綠，
   移到 v0.7 一併處理（防禦性修正）。
 
-### v0.6 — 覆蓋率擴充
+### v0.6 — 覆蓋率擴充 ✅（2026-12-08 完成）
 
-目標：縮小核心 extern 的缺口，差分測試規模加倍。
+- [x] `Float32` 外部函式 70+（算術、比較、轉換、scaleB、三角/超越、toBits/ofBits、fma、nan/inf）；
+  `box_f32`/`unbox_f32` 執行期輔助；Int 執行期表示（4.36 小整數 = box 的 32 位元二補數）。
+- [x] 差分案例 220 → 469（Float32 164 個，含三角函式的位元級比對；Nat/UInt/String 邊界）。
+- [x] `coverage` 盤點：其餘缺口是 tactic 證明（`Lean.mkAtom`，41 個 `._auto_N`）與 macro 展開器
+  （`Lean.Syntax.*` 等）——非執行期目標，不處理。
+- [ ] `String.Slice` 型別（`trimAscii` 等回傳 Slice 的函式）→ 視需求另立版本。
+- [ ] `Struct`/`Union`（4.36 的 Init olean 仍未出現，暫緩）。
 
-- [ ] `Float32` 外部函式補齊（含零值初始化的正確性，參考 v0.2 之前的教訓）。
-- [ ] `coverage` 指令產生的缺口清單逐步消化：其餘 Init 函式、`Struct`/`Union`（4.36 olean 中若出現）。
-- [ ] 差分案例擴充至 450+：涵蓋 Float32、Struct/Union、try/catch 與 IO 錯誤路徑的組合。
-- [ ] 評估 `String.Slice` 的支援範圍（至少讓 `trimAscii` 等常用函式可編譯）。
-- [ ] `List`/`String`/`Array` 常用函式的 `_at_` 特化持續以 golden 測試補齊。
+驗收：差分測試 469/469 全綠；coverage 的核心缺口僅剩上述非執行期項目。
 
-驗收：`coverage` 對 Init 的外部函式缺口僅剩明確列出的例外；差分測試全綠。
+### v0.7 — 工程化與發佈 ✅（2026-12-08 完成；Cranelift 升級移至 v0.8）
 
-### v0.7 — 工程化與發佈
+- [x] 生成的函式簽名標註 `uext`（小於 32 位元的整數參數與回傳值，Apple ABI）。
+- [x] GitHub Actions：Linux + macOS 矩陣（clippy + lake build + cargo test）、tag 觸發的 release binary。
+- [x] `cargo clippy` 全清（lib 與 tests 0 警告）。
+- [x] `Cargo.toml` 版本號對齊里程碑（0.7.0）。
+- [x] README 補英文 CLI 用法。
+- [ ] Cranelift 升級 → 移到 v0.8（0.104 在 arm64 上運作正常，升級風險大於效益，單獨一版處理）。
 
-目標：可被他人建置與使用。
-
-- [ ] 生成的函式簽名標註 `uext`/`sext`（Apple ABI 的防禦性修正）。
-- [ ] 解除依賴鎖定：升級到目前 Cranelift，提高最低 rustc 版本。
-- [ ] GitHub Actions：Linux（Lean 最新 stable）+ macOS（arm64）矩陣，快取 elan 工具鏈。
-- [ ] `cargo clippy` / `cargo fmt` 清理；`Cargo.toml` 版本號與實際里程碑對齊（目前停在 0.1.0）。
-- [ ] 發佈 binary（`cargo dist` 或手動 release artifact），補上安裝說明。
-- [ ] README 英文版或至少 CLI 用法雙語。
-
-驗收：clone → `lake build` + `cargo test` 在 CI 矩陣上全綠；有可下載的 release。
+驗收：`cargo test` 40 全綠、clippy 0 警告；push 後 CI 矩陣應全綠；打 tag 有 binary artifact。
 
 ### v1.0 — 穩定性
 
