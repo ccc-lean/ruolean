@@ -15,8 +15,8 @@ use crate::module::ModuleData;
 use crate::name::Name;
 use crate::olean::Olean;
 use crate::rt;
-use cranelift_codegen::ir::{
-    condcodes::IntCC, types, AbiParam, Block, FuncRef, InstBuilder, MemFlags, Signature,
+use cranelift_codegen::ir::{ BlockArg,
+    condcodes::IntCC, types, AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, Signature,
     StackSlotData, StackSlotKind, Type, Value,
 };
 use cranelift_codegen::settings::{self, Configurable};
@@ -129,10 +129,6 @@ fn zero_of(fb: &mut FunctionBuilder, t: Type) -> Value {
         types::F32 => fb.ins().f32const(0.0),
         _ => fb.ins().iconst(t, 0),
     }
-}
-
-fn var(x: VarId) -> Variable {
-    Variable::from_u32(x as u32)
 }
 
 fn signature(module: &JITModule, params: &[Param], result: &IrType) -> Result<Signature, String> {
@@ -300,6 +296,8 @@ struct Lower<'a, 'b> {
     refs: HashMap<FuncId, FuncRef>,
     jps: HashMap<u64, (Block, Vec<Type>)>,
     case_blocks: HashMap<usize, Block>,
+    /// IR 變數編號 → Cranelift Variable（0.138 的 declare_var 自行配置索引）
+    vmap: HashMap<VarId, Variable>,
 }
 
 impl<'a, 'b> Lower<'a, 'b> {
@@ -358,7 +356,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let blk = self.case_block(node);
                 let c = self.fb.ins().iconst(types::I64, cidx as i64);
                 let e = self.rt_val("take_io_error", &[c]);
-                self.fb.ins().jump(blk, &[e]);
+                self.fb.ins().jump(blk, &[e.into()]);
             }
             None => {
                 let d = self.default_ret();
@@ -366,7 +364,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             }
         }
         self.fb.switch_to_block(okb);
-        self.fb.ins().jump(join, &[v]);
+        self.fb.ins().jump(join, &[v.into()]);
         self.fb.switch_to_block(join);
         self.fb.block_params(join)[0]
     }
@@ -398,14 +396,14 @@ impl<'a, 'b> Lower<'a, 'b> {
         let cont = self.fb.create_block();
         let chk = self.fb.create_block();
         let upd = self.fb.create_block();
-        let low = self.fb.ins().band_imm(v, 1);
+        let low = self.fb.ins().band_imm_s(v, 1);
         self.fb.ins().brif(low, cont, &[], chk, &[]);
         self.fb.switch_to_block(chk);
         let rc = self.load_at(types::I32, v, 0);
-        let pos = self.fb.ins().icmp_imm(IntCC::SignedGreaterThan, rc, 0);
+        let pos = self.fb.ins().icmp_imm_s(IntCC::SignedGreaterThan, rc, 0);
         self.fb.ins().brif(pos, upd, &[], cont, &[]);
         self.fb.switch_to_block(upd);
-        let nrc = self.fb.ins().iadd_imm(rc, n as i64);
+        let nrc = self.fb.ins().iadd_imm_s(rc, n as i64);
         self.store_at(nrc, v, 0);
         self.fb.ins().jump(cont, &[]);
         self.fb.switch_to_block(cont);
@@ -418,18 +416,18 @@ impl<'a, 'b> Lower<'a, 'b> {
         let c2 = self.fb.create_block();
         let dec1 = self.fb.create_block();
         let slow = self.fb.create_block();
-        let low = self.fb.ins().band_imm(v, 1);
+        let low = self.fb.ins().band_imm_s(v, 1);
         self.fb.ins().brif(low, cont, &[], chk, &[]);
         self.fb.switch_to_block(chk);
         let rc = self.load_at(types::I32, v, 0);
-        let gt1 = self.fb.ins().icmp_imm(IntCC::SignedGreaterThan, rc, 1);
+        let gt1 = self.fb.ins().icmp_imm_s(IntCC::SignedGreaterThan, rc, 1);
         self.fb.ins().brif(gt1, dec1, &[], c2, &[]);
         self.fb.switch_to_block(dec1);
-        let nrc = self.fb.ins().iadd_imm(rc, -1);
+        let nrc = self.fb.ins().iadd_imm_s(rc, -1);
         self.store_at(nrc, v, 0);
         self.fb.ins().jump(cont, &[]);
         self.fb.switch_to_block(c2);
-        let eq1 = self.fb.ins().icmp_imm(IntCC::Equal, rc, 1);
+        let eq1 = self.fb.ins().icmp_imm_s(IntCC::Equal, rc, 1);
         self.fb.ins().brif(eq1, slow, &[], cont, &[]);
         self.fb.switch_to_block(slow);
         self.rt("dec", &[v]);
@@ -438,7 +436,8 @@ impl<'a, 'b> Lower<'a, 'b> {
     }
 
     fn use_var(&mut self, x: VarId) -> Value {
-        self.fb.use_var(var(x))
+        let v = self.vmap[&x];
+        self.fb.use_var(v)
     }
 
     fn arg(&mut self, a: &Arg) -> Value {
@@ -453,11 +452,11 @@ impl<'a, 'b> Lower<'a, 'b> {
     }
 
     fn store_at(&mut self, v: Value, base: Value, off: u64) {
-        self.fb.ins().store(MemFlags::trusted(), v, base, off as i32);
+        self.fb.ins().store(MemFlagsData::trusted(), v, base, off as i32);
     }
 
     fn load_at(&mut self, ty: Type, base: Value, off: u64) -> Value {
-        self.fb.ins().load(ty, MemFlags::trusted(), base, off as i32)
+        self.fb.ins().load(ty, MemFlagsData::trusted(), base, off as i32)
     }
 
     fn run(&mut self, body: &FnBody) -> Result<(), String> {
@@ -466,8 +465,12 @@ impl<'a, 'b> Lower<'a, 'b> {
             tys.insert(p.x, cl(&p.ty)?);
         }
         collect_vars(body, &mut tys)?;
-        for (x, t) in &tys {
-            self.fb.declare_var(var(*x), *t);
+        // 依變數編號排序宣告（0.138 的 declare_var 依宣告順序配置 Variable 索引）
+        let mut sorted: Vec<(VarId, Type)> = tys.iter().map(|(x, t)| (*x, *t)).collect();
+        sorted.sort_by_key(|(x, _)| *x);
+        for (x, t) in sorted {
+            let v = self.fb.declare_var(t);
+            self.vmap.insert(x, v);
         }
 
         let entry = self.fb.create_block();
@@ -480,12 +483,13 @@ impl<'a, 'b> Lower<'a, 'b> {
         for t in &ptys {
             self.fb.append_block_param(self.header, *t);
         }
-        self.fb.ins().jump(self.header, &arg_vals);
+        let ba: Vec<BlockArg> = arg_vals.iter().map(|v| BlockArg::Value(*v)).collect();
+        self.fb.ins().jump(self.header, &ba);
         self.fb.switch_to_block(self.header);
         let hv: Vec<Value> = self.fb.block_params(self.header).to_vec();
         for (i, v) in hv.into_iter().enumerate() {
             let x = self.params[i].x;
-            self.fb.def_var(var(x), v);
+            self.fb.def_var(self.vmap[&x], v);
         }
 
         self.lower_body(body)?;
@@ -499,7 +503,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 // 自我尾呼叫：改成跳回函式開頭
                 if let (Expr::Fap(c, args), FnBody::Ret(Arg::Var(r))) = (e, b.as_ref()) {
                     if r == x && *c == self.self_name && !self.is_const && args.len() == self.params.len() {
-                        let vals = self.arg_vals(args);
+                        let vals: Vec<BlockArg> = self.arg_vals(args).iter().map(|v| BlockArg::Value(*v)).collect();
                         let h = self.header;
                         self.fb.ins().jump(h, &vals);
                         return Ok(());
@@ -509,7 +513,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 if matches!(e, Expr::Fap(..) | Expr::Ap(..)) {
                     v = self.check_call(v, b);
                 }
-                self.fb.def_var(var(*x), v);
+                self.fb.def_var(self.vmap[x], v);
                 self.lower_body(b)
             }
             FnBody::JDecl { j, params, v, b } => {
@@ -523,7 +527,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 self.fb.switch_to_block(jb);
                 let pv: Vec<Value> = self.fb.block_params(jb).to_vec();
                 for (p, val) in params.iter().zip(pv) {
-                    self.fb.def_var(var(p.x), val);
+                    self.fb.def_var(self.vmap[&p.x], val);
                 }
                 self.lower_body(v)
             }
@@ -571,10 +575,10 @@ impl<'a, 'b> Lower<'a, 'b> {
             {
                 let blk = self.case_block(body);
                 let cur = self.use_var(*x);
-                self.fb.ins().jump(blk, &[cur]);
+                self.fb.ins().jump(blk, &[cur.into()]);
                 self.fb.switch_to_block(blk);
                 let scrut = self.fb.block_params(blk)[0];
-                self.fb.def_var(var(*x), scrut);
+                self.fb.def_var(self.vmap[x], scrut);
                 self.lower_case(*x, xty, alts)
             }
             FnBody::Case { x, xty, alts, .. } => self.lower_case(*x, xty, alts),
@@ -589,7 +593,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                     .get(j)
                     .cloned()
                     .ok_or_else(|| format!("未宣告的 join point block_{j}"))?;
-                let vals = self.arg_vals(ys);
+                let vals: Vec<BlockArg> = self.arg_vals(ys).iter().map(|v| BlockArg::Value(*v)).collect();
                 self.fb.ins().jump(jb, &vals);
                 Ok(())
             }
@@ -608,15 +612,15 @@ impl<'a, 'b> Lower<'a, 'b> {
             self.fb.append_block_param(join, types::I64);
             let sc = self.fb.create_block();
             let ob = self.fb.create_block();
-            let low = self.fb.ins().band_imm(xv, 1);
+            let low = self.fb.ins().band_imm_s(xv, 1);
             self.fb.ins().brif(low, sc, &[], ob, &[]);
             self.fb.switch_to_block(sc);
-            let t1 = self.fb.ins().ushr_imm(xv, 1);
-            self.fb.ins().jump(join, &[t1]);
+            let t1 = self.fb.ins().ushr_imm_s(xv, 1);
+            self.fb.ins().jump(join, &[t1.into()]);
             self.fb.switch_to_block(ob);
             let t8 = self.load_at(types::I8, xv, 7);
             let t2 = self.fb.ins().uextend(types::I64, t8);
-            self.fb.ins().jump(join, &[t2]);
+            self.fb.ins().jump(join, &[t2.into()]);
             self.fb.switch_to_block(join);
             self.fb.block_params(join)[0]
         } else {
@@ -634,7 +638,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 Alt::Ctor(info, body) => {
                     let yes = self.fb.create_block();
                     let no = self.fb.create_block();
-                    let c = self.fb.ins().icmp_imm(IntCC::Equal, tag, info.cidx as i64);
+                    let c = self.fb.ins().icmp_imm_s(IntCC::Equal, tag, info.cidx as i64);
                     self.fb.ins().brif(c, yes, &[], no, &[]);
                     self.fb.switch_to_block(yes);
                     self.lower_body(body)?;
@@ -737,7 +741,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let n = vals.len().max(1) as u32;
                 let slot = self
                     .fb
-                    .create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8 * n));
+                    .create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8 * n, 0));
                 let base = self.fb.ins().stack_addr(i, slot, 0);
                 for (k, v) in vals.iter().enumerate() {
                     self.store_at(*v, base, 8 * k as u64);
@@ -750,8 +754,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                 match src {
                     IrType::UInt8 | IrType::UInt16 | IrType::UInt32 => {
                         let e64 = self.fb.ins().uextend(i, v);
-                        let sh = self.fb.ins().ishl_imm(e64, 1);
-                        self.fb.ins().bor_imm(sh, 1)
+                        let sh = self.fb.ins().ishl_imm_s(e64, 1);
+                        self.fb.ins().bor_imm_s(sh, 1)
                     }
                     IrType::UInt64 | IrType::USize => self.rt_val("box_u64", &[v]),
                     IrType::Float => self.rt_val("box_f64", &[v]),
@@ -763,7 +767,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let v = self.use_var(*x);
                 match ty {
                     IrType::UInt8 | IrType::UInt16 | IrType::UInt32 => {
-                        let sh = self.fb.ins().ushr_imm(v, 1);
+                        let sh = self.fb.ins().ushr_imm_s(v, 1);
                         self.fb.ins().ireduce(cl(ty)?, sh)
                     }
                     IrType::UInt64 | IrType::USize => self.rt_val("unbox_u64", &[v]),
@@ -835,9 +839,10 @@ fn define_body(
             refs: HashMap::new(),
             jps: HashMap::new(),
             case_blocks: HashMap::new(),
+            vmap: HashMap::new(),
         };
         l.run(body).map_err(|e| format!("{name}: {e}"))?;
-        l.fb.finalize();
+        l.fb.finalize(module.target_config());
     }
     module
         .define_function(id, ctx)
@@ -872,10 +877,10 @@ fn define_getter(
         let comp = fb.create_block();
         fb.switch_to_block(entry);
         let fa = fb.ins().iconst(i, flag_addr);
-        let flag = fb.ins().load(i, MemFlags::trusted(), fa, 0);
+        let flag = fb.ins().load(i, MemFlagsData::trusted(), fa, 0);
         let va = fb.ins().iconst(i, val_addr);
-        let cached = fb.ins().load(t, MemFlags::trusted(), va, 0);
-        fb.ins().brif(flag, done, &[cached], comp, &[]);
+        let cached = fb.ins().load(t, MemFlagsData::trusted(), va, 0);
+        fb.ins().brif(flag, done, &[cached.into()], comp, &[]);
 
         fb.switch_to_block(comp);
         let bref = module.declare_func_in_func(body_id, fb.func);
@@ -898,16 +903,16 @@ fn define_getter(
             let r = module.declare_func_in_func(mp, fb.func);
             fb.ins().call(r, &[v]);
         }
-        fb.ins().store(MemFlags::trusted(), v, va, 0);
+        fb.ins().store(MemFlagsData::trusted(), v, va, 0);
         let one = fb.ins().iconst(i, 1);
-        fb.ins().store(MemFlags::trusted(), one, fa, 0);
-        fb.ins().jump(done, &[v]);
+        fb.ins().store(MemFlagsData::trusted(), one, fa, 0);
+        fb.ins().jump(done, &[v.into()]);
 
         fb.switch_to_block(done);
         let r = fb.block_params(done)[0];
         fb.ins().return_(&[r]);
         fb.seal_all_blocks();
-        fb.finalize();
+        fb.finalize(module.target_config());
     }
     module
         .define_function(id, ctx)
@@ -1125,7 +1130,7 @@ fn define_stub(
         };
         fb.ins().return_(&[d]);
         fb.seal_all_blocks();
-        fb.finalize();
+        fb.finalize(module.target_config());
     }
     module
         .define_function(id, ctx)

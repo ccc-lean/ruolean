@@ -9,8 +9,8 @@
 
 ## 需求
 
-- Rust（目前在 1.75 上驗證；Cranelift 與部分依賴鎖在舊版，見 `Cargo.toml` 的註解）
-- Lean 工具鏈（elan 安裝即可），`LEAN_LIB` 指向 `lean --print-libdir`
+- Rust ≥ 1.97（Cranelift 0.138）
+- Lean 工具鏈（elan 安裝即可，需 4.36+），`LEAN_LIB` 指向 `lean --print-libdir`
 
 ## 建置與測試
 
@@ -92,6 +92,12 @@ cargo build && ./target/debug/ruolean ir-check "$LEAN_LIB/Init" 2>&1 | tail -3
 - `RUOLEAN_TRACE=1 cargo test ... -- --nocapture` 會印出測試中每個被編譯的函式名稱。
 
 ## 版本紀錄
+
+- **v0.8（完成）：Cranelift 升級 0.104 → 0.138**
+  - API 遷移：`MemFlags` → `MemFlagsData`、block 參數改為 `BlockArg`、`finalize` 需傳
+    `target_config`、變數宣告改為 `declare_var(ty)` 自行配置索引（改用 vmap 對應 IR 變數編號）、
+    `StackSlotData::new` 加 align_shift、`*_imm` 改用 `_s` 變體。
+  - 最低 rustc 提高至 1.97；hashbrown/indexmap 解除鎖定。
 
 - **v0.4（完成）：Lean 4.36 支援（macOS arm64 全綠）**
   - IR 解碼改依 4.36 佈局（見上方「Lean 4.36 的 IR 佈局」），`ir-check` 在 4.36 的

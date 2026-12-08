@@ -1,6 +1,6 @@
 # ruolean 版本計劃（Roadmap）
 
-> 更新日期：2026-12-08。基於 v0.4 完成後的狀態（`cargo test` 40 通過，macOS/Lean 4.36.0/arm64 全綠）。
+> 更新日期：2026-12-08。基於 v0.8 完成後的狀態（`cargo test` 40 通過，macOS/Lean 4.36.0/arm64 全綠，Cranelift 0.138）。
 > 細節與背景見 `README.md` 的「版本紀錄」與「未完成的項目」。
 
 ## 現況摘要
@@ -13,6 +13,13 @@
   其餘 Init 函式覆蓋不足；`String.Slice` 型別未支援；依賴鎖在 Rust 1.75 相容的舊版。
 
 ## 里程碑
+
+### v0.8 — Cranelift 升級 ✅（2026-12-08 完成）
+
+- [x] Cranelift 0.104 → 0.138、hashbrown/indexmap 解除鎖定；最低 rustc 提高至 1.97。
+- [x] API 遷移：`MemFlagsData`、`BlockArg`、`finalize(target_config)`、`declare_var(ty)`
+  自行配置索引（新增 vmap 對應 IR 變數）、`StackSlotData` align_shift、`*_imm_s`。
+- [x] `cargo test` 40 全綠、clippy 0 警告、`ir-check` Init 0 失敗。
 
 ### v0.4 — Lean 4.36 支援 ✅（2026-12-08 完成）
 
@@ -48,14 +55,13 @@
 
 驗收：差分測試 469/469 全綠；coverage 的核心缺口僅剩上述非執行期項目。
 
-### v0.7 — 工程化與發佈 ✅（2026-12-08 完成；Cranelift 升級移至 v0.8）
+### v0.7 — 工程化與發佈 ✅（2026-12-08 完成）
 
 - [x] 生成的函式簽名標註 `uext`（小於 32 位元的整數參數與回傳值，Apple ABI）。
 - [x] GitHub Actions：Linux + macOS 矩陣（clippy + lake build + cargo test）、tag 觸發的 release binary。
 - [x] `cargo clippy` 全清（lib 與 tests 0 警告）。
 - [x] `Cargo.toml` 版本號對齊里程碑（0.7.0）。
 - [x] README 補英文 CLI 用法。
-- [ ] Cranelift 升級 → 移到 v0.8（0.104 在 arm64 上運作正常，升級風險大於效益，單獨一版處理）。
 
 驗收：`cargo test` 40 全綠、clippy 0 警告；push 後 CI 矩陣應全綠；打 tag 有 binary artifact。
 

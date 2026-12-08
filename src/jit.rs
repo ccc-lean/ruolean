@@ -60,7 +60,7 @@ impl Jit {
             let b = fb.block_params(entry)[1];
             let r = fb.ins().iadd(a, b);
             fb.ins().return_(&[r]);
-            fb.finalize();
+            fb.finalize(self.module.target_config());
         }
         self.finish_function(id)?;
         Ok(id)
@@ -96,19 +96,19 @@ impl Jit {
             fb.seal_block(entry);
             let n = fb.block_params(entry)[0];
             let zero = fb.ins().iconst(types::I64, 0);
-            fb.ins().jump(header, &[zero, zero]);
+            fb.ins().jump(header, &[zero.into(), zero.into()]);
 
             fb.switch_to_block(header);
             let i = fb.block_params(header)[0];
             let acc = fb.block_params(header)[1];
             let cond = fb.ins().icmp(IntCC::SignedLessThanOrEqual, i, n);
-            fb.ins().brif(cond, body, &[], exit, &[acc]);
+            fb.ins().brif(cond, body, &[], exit, &[acc.into()]);
 
             fb.switch_to_block(body);
             fb.seal_block(body);
             let acc2 = fb.ins().iadd(acc, i);
-            let i2 = fb.ins().iadd_imm(i, 1);
-            fb.ins().jump(header, &[i2, acc2]);
+            let i2 = fb.ins().iadd_imm_s(i, 1);
+            fb.ins().jump(header, &[i2.into(), acc2.into()]);
 
             // header 的兩個前驅（entry 與 body）都已經確定，才能封閉
             fb.seal_block(header);
@@ -118,7 +118,7 @@ impl Jit {
             let result = fb.block_params(exit)[0];
             fb.ins().return_(&[result]);
 
-            fb.finalize();
+            fb.finalize(self.module.target_config());
         }
         self.finish_function(id)?;
         Ok(id)
