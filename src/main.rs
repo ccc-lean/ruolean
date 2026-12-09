@@ -210,12 +210,22 @@ fn run_entry(args: &[String]) -> AnyResult {
     }
     let entry_name = rest.get(i).ok_or("缺少函式名稱")?;
     let entry = parse_name(entry_name);
-    let nat_args: Vec<num_bigint::BigUint> = rest[i + 1..]
-        .iter()
-        .map(|a| num_bigint::BigUint::parse_bytes(a.as_bytes(), 10).ok_or_else(|| format!("不是自然數: {a}")))
-        .collect::<Result<_, _>>()?;
     let decl = prog.get(&entry).ok_or_else(|| format!("找不到 IR 宣告: {entry_name}"))?;
     let arity = decl.params.len();
+    // Lean 的 `main (args : List String) : IO _`：其餘命令列參數以字串清單傳入
+    let main_with_args = entry_name.as_str() == "main"
+        && arity == 2
+        && matches!(decl.params[1].ty, ruolean::ir::IrType::Void)
+        && !matches!(decl.params[0].ty, ruolean::ir::IrType::Void);
+    let str_args: Vec<String> = if main_with_args { rest[i + 1..].iter().map(|a| a.to_string()).collect() } else { Vec::new() };
+    let nat_args: Vec<num_bigint::BigUint> = if main_with_args {
+        vec![num_bigint::BigUint::from(0u32)] // 佔位：實際傳字串清單
+    } else {
+        rest[i + 1..]
+            .iter()
+            .map(|a| num_bigint::BigUint::parse_bytes(a.as_bytes(), 10).ok_or_else(|| format!("不是自然數: {a}")))
+            .collect::<Result<_, _>>()?
+    };
     let n_args = nat_args.len() + usize::from(arity == nat_args.len() + 1);
     if arity != n_args {
         return Err(format!("{entry_name} 需要 {arity} 個參數，但給了 {}", nat_args.len()).into());
@@ -225,12 +235,34 @@ fn run_entry(args: &[String]) -> AnyResult {
     if ruolean::leanmode::enable_if_needed(&prog, &still)? && timing {
         eprintln!("[timing] 啟用 Lean 執行期模式（libleanshared）");
     }
-    let mut call_args: Vec<u64> = nat_args.into_iter().map(ruolean::ext::nat_obj).collect();
+    // IO 入口（最後一個參數是世界）；注意 args 還含 --native 等旗標，不能用它的長度判斷
+    let is_io = arity == nat_args.len() + 1;
+    let mut call_args: Vec<u64> = if main_with_args {
+        let elems: Vec<u64> = str_args.iter().map(|a| unsafe { rt::alloc_string(a) }).collect();
+        vec![unsafe { ruolean::ext::build_list(&elems, rt::box_nat(0)) }]
+    } else {
+        nat_args.into_iter().map(ruolean::ext::nat_obj).collect()
+    };
     if arity == call_args.len() + 1 {
         call_args.push(rt::box_nat(0)); // IO 世界狀態
     }
     let t1 = std::time::Instant::now();
-    let compiled = ruolean::lower::compile_native(&prog, std::slice::from_ref(&entry), libs.symbols())?;
+    // 專案模組的 `initialize` 也一起編譯，並在 main 之前依 import 順序執行（同 Lean 編譯出的執行檔）
+    let inits: Vec<ruolean::name::Name> = prog.project_inits().iter().map(|(d, _)| d.clone()).collect();
+    let mut roots = vec![entry.clone()];
+    roots.extend(inits.iter().cloned());
+    let compiled = if std::env::var("RUOLEAN_LENIENT").as_deref() == Ok("1") {
+        ruolean::lower::compile_native_lenient(&prog, &roots, libs.symbols())?
+    } else {
+        ruolean::lower::compile_native(&prog, &roots, libs.symbols())?
+    };
+    for d in &inits {
+        let g = compiled.entry(d).ok_or_else(|| format!("無法取得 {d} 的取值函式"))?;
+        let _ = unsafe { std::mem::transmute::<*const u8, extern "C" fn() -> u64>(g)() };
+        if let Some(msg) = ruolean::rt::take_error() {
+            return Err(format!("初始化 {d} 失敗: {msg}").into());
+        }
+    }
     let p = compiled.entry(&entry).ok_or("無法取得入口位址")?;
     if timing {
         // RUOLEAN_TIMING=1：啟動時間分解（載入 IR / JIT 編譯）
@@ -243,7 +275,7 @@ fn run_entry(args: &[String]) -> AnyResult {
         );
     }
     let result = unsafe { invoke(p, &call_args) };
-    if arity == nat_args_len_plus_world(&args[i + 1..]) {
+    if is_io {
         // IO 入口：執行期錯誤轉成 Lean 的 IO 錯誤結果
         let r = ruolean::rt::finish_io(result, rt::box_nat(0));
         if unsafe { rt::tag_of(r) } == 1 {
@@ -252,6 +284,14 @@ fn run_entry(args: &[String]) -> AnyResult {
         }
         // 印出 IO 的值（ok 的欄位）；Unit（裝箱的 0）不印
         let v = unsafe { rt::rd(r, 8) };
+        if entry_name.as_str() == "main" && rt::is_scalar(v) {
+            // `main : IO UInt32` 的回傳值是行程的結束碼（同 Lean 編譯出的執行檔）
+            let code = rt::unbox(v) as i32;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return Ok(());
+        }
         if v != rt::box_nat(0) {
             println!("{}", describe(v));
         }
@@ -340,8 +380,25 @@ fn full_check(dir: &Path) -> AnyResult {
     use ruolean::lower::{check_lowering, missing_externs, Program};
     use std::collections::BTreeMap;
     let mut prog = Program::new();
-    prog.add_dir(dir)?;
+    // 專案的建置目錄（不在工具鏈下）：連同 import 一起載入，只檢查專案自己的宣告
+    let project = !ruolean::lower::is_toolchain_dir(dir);
+    if project {
+        let mut files = Vec::new();
+        collect_oleans(dir, &mut files)?;
+        files.sort();
+        let refs: Vec<&Path> = files.iter().map(|f| f.as_path()).collect();
+        let search = ruolean::lower::default_search_path(&refs);
+        for f in &files {
+            prog.add_olean_with_deps(f, &search)?;
+        }
+        println!("專案模式：{} 個模組（含依賴共 {} 條宣告）", files.len(), prog.len());
+    } else {
+        prog.add_dir(dir)?;
+    }
     let mut names = prog.names();
+    if project {
+        names.retain(|n| !prog.is_toolchain(n));
+    }
     names.sort_by_key(|n| n.to_string());
     let t0 = std::time::Instant::now();
     let mut errors = Vec::new();
@@ -372,7 +429,19 @@ fn full_check(dir: &Path) -> AnyResult {
             eprintln!("{n}: {e}");
         }
     }
-    let missing = missing_externs(&prog);
+    // 專案模式：從專案宣告可達、沒有實作的 extern（含工具鏈的）
+    let missing: Vec<ruolean::name::Name> = if project {
+        let mut v: Vec<ruolean::name::Name> = ruolean::lower::unimplemented_externs(&prog, &names)
+            .into_iter()
+            .filter(|m| !m.ends_with("（找不到）"))
+            .map(|m| ruolean::name::parse_name(&m))
+            .collect();
+        v.sort_by_key(|n| n.to_string());
+        v.dedup();
+        v
+    } else {
+        missing_externs(&prog)
+    };
     println!("宣告: {}；降階失敗: {}（{:?}）", names.len(), errors.len(), t0.elapsed());
     for (k, c) in &kinds {
         println!("  {c:>6}  {k}");
@@ -442,7 +511,3 @@ fn coverage(dir: &Path) -> AnyResult {
     Ok(())
 }
 
-/// 參數數量（不含世界狀態）加一，用來判斷入口是否為 IO 動作。
-fn nat_args_len_plus_world(args: &[String]) -> usize {
-    args.len() + 1
-}

@@ -45,6 +45,11 @@ pub struct Program {
     toolchain_files: Vec<bool>,
     /// C 符號 → 帶 `@[export 符號]` 的宣告（第一次需要時才讀取）
     exports: std::sync::OnceLock<HashMap<String, Name>>,
+    /// 專案模組（非工具鏈）的 `initialize` 項目：(宣告, 初始化函式)，依載入（import）順序
+    project_inits: Vec<(Name, Name)>,
+    /// 宣告 → 初始化函式（專案模組在載入時填入；工具鏈的在需要時才從 .olean 讀取）
+    init_fns: HashMap<Name, Name>,
+    toolchain_inits: std::sync::OnceLock<HashMap<Name, Name>>,
     /// 在不同模組重複定義的名稱（例如兩個執行檔的 `main` 模組各自的私有特化）；
     /// 真正的程式不會同時載入它們，全函式庫檢查時分開報告。
     duplicates: HashSet<Name>,
@@ -128,6 +133,17 @@ impl Program {
             }
             self.decls.insert(name, Entry { file, addr: a, native, decl: std::sync::OnceLock::new() });
         }
+        // `initialize` 項目（非模組系統的專案 olean 直接帶有；工具鏈的在 .olean，需要時才讀）
+        // （模組系統的檔案：項目可能在 .olean、.olean.private 或 .ir，視可見性而定）
+        if let Ok(es) = crate::module::init_entries(&olean) {
+            let project = !from_ir && !is_toolchain_path(src);
+            for (d, f) in es {
+                self.init_fns.insert(d.clone(), f.clone());
+                if project {
+                    self.project_inits.push((d, f));
+                }
+            }
+        }
         self.files.push(olean);
         Ok(addrs.len())
     }
@@ -190,6 +206,40 @@ impl Program {
     /// 宣告是否來自工具鏈中編進 libleanshared 的模組（Init/Std/Lean）。
     pub fn is_toolchain(&self, n: &Name) -> bool {
         self.decls.get(n).is_some_and(|e| self.toolchain_files.get(e.file).copied().unwrap_or(false))
+    }
+
+    /// 專案模組的 `initialize` 項目（依 import 順序；執行 main 前要全部執行）。
+    pub fn project_inits(&self) -> &[(Name, Name)] {
+        &self.project_inits
+    }
+
+    /// 宣告的初始化函式（`initialize x : T ← act` 的 act）。
+    pub fn init_fn(&self, n: &Name) -> Option<&Name> {
+        if let Some(f) = self.init_fns.get(n) {
+            return Some(f);
+        }
+        if !self.is_toolchain(n) {
+            return None;
+        }
+        let map = self.toolchain_inits.get_or_init(|| {
+            let mut m = HashMap::new();
+            for p in &self.olean_paths {
+                if !is_toolchain_path(p) {
+                    continue;
+                }
+                for part in [p.clone(), p.with_extension("olean.private")] {
+                    if !part.exists() {
+                        continue;
+                    }
+                    let Ok(o) = Olean::open(&part) else { continue };
+                    for (d, f) in crate::module::init_entries(&o).unwrap_or_default() {
+                        m.insert(d, f);
+                    }
+                }
+            }
+            m
+        });
+        map.get(n)
     }
 
     /// 在多個模組重複定義的名稱。
@@ -413,6 +463,17 @@ fn nat_fast_op(c: &Name) -> Option<NatOp> {
     })
 }
 
+/// 目錄是否在工具鏈的 lib/lean 之下。
+pub fn is_toolchain_dir(d: &Path) -> bool {
+    let lib = std::env::var("LEAN_LIB").map(std::path::PathBuf::from).unwrap_or_else(|_| {
+        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean")
+    });
+    match (d.canonicalize(), lib.canonicalize()) {
+        (Ok(a), Ok(b)) => a.starts_with(b),
+        _ => false,
+    }
+}
+
 /// 是否為工具鏈 lib/lean 下的 Init、Std 或 Lean 模組（這些編進 libleanshared）。
 fn is_toolchain_path(p: &Path) -> bool {
     static LIB: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
@@ -573,6 +634,7 @@ fn rt_helpers() -> Vec<RtHelper> {
         h("mark_persistent", rt::rt_mark_persistent as *const () as usize, vec![i], None),
         h("mk_big", crate::ext::rt_mk_big as *const () as usize, vec![i, i], Some(i)),
         h("pending", rt::rt_pending as *const () as usize, vec![], Some(i)),
+        h("init_value", rt::rt_init_value as *const () as usize, vec![i], Some(i)),
         h("take_io_error", rt::rt_take_io_error as *const () as usize, vec![i], Some(i)),
         h("fail", rt::rt_fail as *const () as usize, vec![i, i], None),
     ]
@@ -1113,7 +1175,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                 Ok(())
             }
             FnBody::Unreachable => {
-                self.raise_and_return("執行到不可達的程式碼（unreachable）");
+                let msg = format!("執行到不可達的程式碼（unreachable，在 {}）", self.self_name);
+                self.raise_and_return(Box::leak(msg.into_boxed_str()));
                 Ok(())
             }
         }
@@ -1384,6 +1447,46 @@ fn define_body(
     Ok(())
 }
 
+/// `initialize` 常數的本體：以世界參數呼叫初始化函式，取出 IO 結果的值（錯誤則設定執行期錯誤）。
+fn define_init_body(
+    module: &mut JITModule,
+    ctx: &mut Context,
+    fbctx: &mut FunctionBuilderContext,
+    result: &IrType,
+    id: FuncId,
+    init: FuncId,
+    rts: &HashMap<&'static str, FuncId>,
+) -> Result<(), String> {
+    ctx.func.signature = signature(module, &[], result)?;
+    {
+        let mut fb = FunctionBuilder::new(&mut ctx.func, fbctx);
+        let entry = fb.create_block();
+        fb.switch_to_block(entry);
+        let w = fb.ins().iconst(types::I64, 1); // 世界：裝箱的 0
+        let fr = module.declare_func_in_func(init, fb.func);
+        let call = fb.ins().call(fr, &[w]);
+        let r = fb.inst_results(call)[0];
+        let hr = module.declare_func_in_func(rts["init_value"], fb.func);
+        let c2 = fb.ins().call(hr, &[r]);
+        let v = fb.inst_results(c2)[0];
+        // 結果型別若是純量（例如 initialize n : UInt8），取出裝箱值
+        let out = match cl(result)? {
+            types::I64 => v,
+            t if t.is_int() => {
+                let sh = fb.ins().ushr_imm_s(v, 1);
+                fb.ins().ireduce(t, sh)
+            }
+            _ => v,
+        };
+        fb.ins().return_(&[out]);
+        fb.seal_all_blocks();
+        fb.finalize(module.target_config());
+    }
+    module.define_function(id, ctx).map_err(|e| format!("初始化本體: {e:?}"))?;
+    module.clear_context(ctx);
+    Ok(())
+}
+
 /// 定義常數的取值函式：第一次呼叫時計算、快取，並把結果標記為持久。
 fn define_getter(
     module: &mut JITModule,
@@ -1477,6 +1580,11 @@ pub fn compile_native(
     compile_with(prog, roots, false, native)
 }
 
+/// 寬鬆編譯＋dylib 符號：未實作的外部函式變成 stub（被呼叫時才設定執行期錯誤）。
+pub fn compile_native_lenient(prog: &Program, roots: &[Name], native: &HashMap<String, usize>) -> Result<Compiled, String> {
+    compile_with(prog, roots, true, native)
+}
+
 /// 寬鬆編譯：未實作的外部函式變成 stub，被呼叫時才設定「未實作」的執行期錯誤。
 pub fn compile_lenient(prog: &Program, roots: &[Name]) -> Result<Compiled, String> {
     compile_with(prog, roots, true, &HashMap::new())
@@ -1497,6 +1605,8 @@ fn compile_with(
     let mut aliases: HashMap<Name, Name> = HashMap::new();
     // Lean 執行期模式下連到 libleanshared 原生版本的宣告 → 符號位址
     let mut lean_natives: HashMap<Name, usize> = HashMap::new();
+    // `initialize` 的常數 → 初始化函式
+    let mut init_decls: HashMap<Name, Name> = HashMap::new();
     while let Some(n) = queue.pop_front() {
         if !seen.insert(n.clone()) {
             continue;
@@ -1521,6 +1631,15 @@ fn compile_with(
                 }
             }
             DeclKind::Fn(body) => {
+                // `initialize x : T ← act`：x 的本體是 ⊥，值由初始化函式產生
+                if decl.params.is_empty() && matches!(body, FnBody::Unreachable) {
+                    if let Some(f) = prog.init_fn(&n) {
+                        init_decls.insert(n.clone(), f.clone());
+                        queue.push_back(f.clone());
+                        order.push(n);
+                        continue;
+                    }
+                }
                 let mut cs = Vec::new();
                 callees(body, &mut cs);
                 queue.extend(cs);
@@ -1689,6 +1808,12 @@ fn compile_with(
             continue;
         }
         let DeclKind::Fn(body) = &decl.kind else { continue };
+        if let Some(f) = init_decls.get(n) {
+            let bid = bodies[n];
+            define_init_body(&mut module, &mut ctx, &mut fbctx, &decl.result, bid, fns[f], &rts)?;
+            define_getter(&mut module, &mut ctx, &mut fbctx, &shared, &decl.result, fns[n], bid)?;
+            continue;
+        }
         if decl.params.is_empty() {
             let bid = bodies[n];
             define_body(&mut module, &mut ctx, &mut fbctx, &shared, n, &decl.params, &decl.result, body, bid, true)?;
@@ -1796,11 +1921,19 @@ pub fn check_lowering(prog: &Program, names: &[Name]) -> Vec<(Name, String)> {
         }
         let d = prog.get(n).expect("已檢查");
         let DeclKind::Fn(body) = &d.kind else { continue };
-        let r = define_body(&mut module, &mut ctx, &mut fbctx, &shared, n, &d.params, &d.result, body, *bid, getter.is_some())
-            .and_then(|_| match getter {
-                Some(g) => define_getter(&mut module, &mut ctx, &mut fbctx, &shared, &d.result, *g, *bid),
-                None => Ok(()),
-            });
+        // 降階中的 panic（例如 Cranelift 的型別檢查）也當成該宣告的錯誤
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            define_body(&mut module, &mut ctx, &mut fbctx, &shared, n, &d.params, &d.result, body, *bid, getter.is_some())
+                .and_then(|_| match getter {
+                    Some(g) => define_getter(&mut module, &mut ctx, &mut fbctx, &shared, &d.result, *g, *bid),
+                    None => Ok(()),
+                })
+        }))
+        .unwrap_or_else(|p| {
+            let msg = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+            fbctx = FunctionBuilderContext::new();
+            Err(format!("{n}: panic: {msg}"))
+        });
         if let Err(e) = r {
             module.clear_context(&mut ctx);
             errors.push((n.clone(), e));

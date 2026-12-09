@@ -136,3 +136,20 @@ pub fn export_entries(olean: &Olean) -> Result<Vec<(Name, String)>> {
     }
     Ok(Vec::new())
 }
+
+/// `initialize`／`builtin_initialize`：(宣告名, 初始化函式名)，依宣告順序。
+/// 存在 `Lean.regularInitAttr` 與 `Lean.builtinInitAttr` 擴充中（ParametricAttribute 的 (Name × Name) 陣列）。
+pub fn init_entries(olean: &Olean) -> Result<Vec<(Name, Name)>> {
+    let root = olean.root_addr();
+    let mut out = Vec::new();
+    for pair in olean.array(olean.field(root, 4)?)? {
+        let ext = read_name(olean, olean.field(pair, 0)?)?.to_string();
+        if ext != "Lean.regularInitAttr" && ext != "Lean.builtinInitAttr" {
+            continue;
+        }
+        for e in olean.array(olean.field(pair, 1)?)? {
+            out.push((read_name(olean, olean.field(e, 0)?)?, read_name(olean, olean.field(e, 1)?)?));
+        }
+    }
+    Ok(out)
+}

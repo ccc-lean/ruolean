@@ -258,7 +258,16 @@ pub fn enable_if_needed(prog: &crate::lower::Program, missing: &[String]) -> Res
         .filter(|m| symbol(&prog.extern_symbol(&crate::name::parse_name(m))).is_none())
         .collect();
     if !unresolved.is_empty() {
-        return Err(format!("缺少外部函式（libleanshared 也沒有）: {}", unresolved.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
+        let list = unresolved.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
+        // RUOLEAN_LENIENT=1：沒有實作的 extern 變成 stub（真的呼叫到才回報錯誤）
+        if std::env::var("RUOLEAN_LENIENT").as_deref() == Ok("1") {
+            eprintln!("警告：以下外部函式沒有實作，呼叫時會失敗：{list}");
+            let need = missing.len() > unresolved.len();
+            return if need { enable().map(|_| true) } else { Ok(false) };
+        }
+        return Err(format!(
+            "缺少外部函式（libleanshared 也沒有）: {list}\n提示：以 --native 提供專案的原生函式庫，或設 RUOLEAN_LENIENT=1 讓它們在被呼叫時才失敗"
+        ));
     }
     enable().map(|_| true)
 }

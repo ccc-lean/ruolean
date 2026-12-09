@@ -97,6 +97,15 @@ fn main() {
         println!("cargo:rustc-link-lib=static={name}");
     }
 
+    // 額外的連結參數（空白分隔），例如 macOS framework：
+    //   RUOLEAN_FFI_LINK_ARGS="-framework Metal -framework MetalPerformanceShaders -lc++"
+    println!("cargo:rerun-if-env-changed=RUOLEAN_FFI_LINK_ARGS");
+    if let Ok(extra) = env::var("RUOLEAN_FFI_LINK_ARGS") {
+        for a in extra.split_whitespace() {
+            println!("cargo:rustc-link-arg={a}");
+        }
+    }
+
     // 3. GUI 的系統函式庫（同 nativert）
     if env::var("RUOLEAN_FFI_GUI").as_deref() == Ok("0") {
         return;

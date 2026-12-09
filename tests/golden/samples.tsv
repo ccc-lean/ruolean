@@ -504,3 +504,5 @@ batExpr_αβ	batExpr	str	[L 0 2221 0 00]100000[L 1 1521422772 1 00]010000[L u 26
 uvBattery	uvBattery	iostr	[127.0.0.1:(some 127.0.0.1):none][10.0.255.7:(some 10.0.255.7):none][256.1.1.1:none:none][::1:none:(some ::1)][fe80::1:2:none:(some fe80::1:2)][2001:db8::ff00:42:8329:none:(some 2001:db8::ff00:42:8329)][x:none:none] tcp=hello tcp! eof=true peer=127.0.0.1 udp=udp! from=(some 127.0.0.1) timers=ok dns=true pid=true hr=true env=(some v1)/none uname=true rnd=16 cwd=true	s:
 kernelBattery	kernelBattery	iostr	+++++ whnf1=c:a[] whnf2=(c:f[] (c:f[] (c:idA[] c:a[]))) eq1=true eq2=true neq=false check=c:A[] checkBad=error bad=rejected unchecked=true contains=true/false	s:
 refCancelBattery	refCancelBattery	iostr	ref=8000 cancel=stopped	s:
+initBattery	initBattery	iostr	init=42,43	s:
+closureBattery	closureBattery	str	c8=312 c20=1073 cp=2	s:abcd

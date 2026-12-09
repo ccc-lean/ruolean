@@ -414,3 +414,32 @@ def refCancelBattery (_ : String) : IO String := do
   IO.cancel worker
   let res ← IO.wait worker
   return s!"ref={← r.get} cancel={match res with | .ok s => s | .error e => toString e}"
+
+/-! v1.12：真實專案找到的問題（leanai） -/
+
+initialize batCounterRef : IO.Ref Nat ← IO.mkRef 41
+
+/-- `initialize` 的全域參照（初始化函式只執行一次）。 -/
+def initBattery (_ : String) : IO String := do
+  batCounterRef.modify (· + 1)
+  let a ← batCounterRef.get
+  batCounterRef.modify (· + 1)
+  return s!"init={a},{← batCounterRef.get}"
+
+/-- 以 8 個與 20 個參數套用閉包（元程式碼中常見；ruolean 原本只支援 6 個）。 -/
+@[noinline] def app8 (f : Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat) (k : Nat) : Nat :=
+  f k (k+1) (k+2) (k+3) (k+4) (k+5) (k+6) (k+7)
+
+@[noinline] def app20 (f : Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat →
+    Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat) (k : Nat) : Nat :=
+  f k 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19
+
+def closureBattery (s : String) : String :=
+  let k := s.length
+  let a := app8 (fun a b c d e f g h => a * 1 + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8) k
+  let b := app20 (fun a b c d e f g h i j l m n o p q r t u v =>
+    a + b * c + d * e + f * g + h * i + j * l + m * n + o * p + q * r + t * u + v) k
+  -- 部分套用後再補齊（閉包已有固定參數）
+  let g := (fun a b c d e f g h => a - b + c - d + e - f + g * h) k (k + 1) (k + 2)
+  let c := app8 (fun _ _ _ _ _ x y z => g x y z 1 2) 0
+  s!"c8={a} c20={b} cp={c}"

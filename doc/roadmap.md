@@ -1,6 +1,6 @@
 # ruolean 版本計劃（Roadmap）
 
-> 更新日期：2026-12-09。基於 v1.11（macOS/Lean 4.36.0/arm64 全綠，Cranelift 0.138，
+> 更新日期：2026-12-09。基於 v1.12（macOS/Lean 4.36.0/arm64 全綠，Cranelift 0.138，
 > 已能以 JIT 執行 leangui 的 GUI 應用）。細節與背景見 `README.md` 的「版本紀錄」與「未完成的項目」。
 
 ## 現況摘要
@@ -15,11 +15,37 @@
 
 ## 里程碑
 
-### v1.12 — Linux GUI（規劃）
+### v1.13 — Linux GUI（規劃）
 
 - [ ] 在 Linux 建置 leangui 的 Tauri 原生層（WebKitGTK），以 Xvfb 在容器中跑 `scripts/gui-smoke*.sh`
   （nativert 與 leanffi；leanffi 的 Linux 匯出已在 v1.11 修好）。
 - [ ] `leangui.sh` 的 Linux 路徑（`.so`）。
+
+### v1.12 — 真實專案（leanai、lean-minilib）✅（2026-12-09 完成）
+
+以兩個 Lean 4.36 專案測試，找出靜態檢查看不到、只有實際執行才會出現的問題：
+
+| 專案 | 宣告 | 降階失敗 | 未實作 extern | 實際執行 |
+|---|---|---|---|---|
+| lean-minilib（數學函式庫，多為證明） | 666 | 0 | 0 | — |
+| leanai | 24,659 | 0（另 21 個是多個執行檔 main 的名稱衝突） | 44（全是專案自己的 FFI） | `irtest`、`irnntest`、`irnndemo` 與原生執行檔輸出相同；`frozenlake` 正常執行 |
+
+- [x] **閉包參數超過 6 個**：ruolean 套用閉包時只支援 6 個參數（Lean 的元程式碼很常超過；`Lean.Meta.Basic`
+  的部分套用目標有一半超過 6 個）。改為逐一傳遞最多 32 個。
+- [x] **`initialize`／`builtin_initialize`**：讀取 `regularInitAttr`/`builtinInitAttr`（依可見性在 `.olean`、
+  `.olean.private` 或 `.ir`）；這類常數的本體是 ⊥，改為執行初始化函式並快取。`ruolean run` 在 main 之前依 import
+  順序執行專案的全部初始化（同 Lean 編譯出的執行檔）；工具鏈的（例如 `IO.stdGenRef`）在第一次使用時初始化。
+- [x] `main (args : List String)`：其餘命令列參數以字串清單傳入；`main : IO UInt32` 的值作為結束碼。
+- [x] `ruolean run --native …` 誤判 IO 入口（以含 `--native` 的參數長度判斷）→ 修正；IO 錯誤顯示建構子中的訊息；
+  「不可達」錯誤顯示所在函式。
+- [x] `RUOLEAN_LENIENT=1`：沒有人提供的 extern 變成 stub（真的呼叫到才失敗），並列出警告。
+- [x] `full-check <專案的建置目錄>`：專案模式——連同依賴載入，只檢查專案自己的宣告，列出可達的未實作 extern；
+  降階中的 panic 也當成該宣告的錯誤。
+- [x] leanffi：`RUOLEAN_FFI_LINK_ARGS`（例如 macOS framework）；以 leanai 的 C shim＋Rust JIT 後端＋Metal 建出
+  dylib，`--native` 執行其 GPU／JIT 測試。
+- [x] 差分測試 506 → **508**（`initBattery`、`closureBattery`：8 與 20 個參數、部分套用後補齊）；
+  macOS 與 Linux（Docker）全部測試通過。
+- [x] 版本號 1.12.0。
 
 ### v1.11 — 可攜性：Linux 與並行正確性 ✅（2026-12-09 完成）
 
