@@ -58,14 +58,12 @@ extern "C" {
     fn dlerror() -> *const c_char;
 }
 
-/// `libleanshared` 的位置：`RUOLEAN_LEANSHARED`，或 `LEAN_LIB`（預設 elan 的 v4.36.0）下的同名檔。
+/// `libleanshared` 的位置：`RUOLEAN_LEANSHARED`，或 `LEAN_LIB`（預設 elan 的 LEAN_VERSION）下的同名檔。
 pub fn library_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("RUOLEAN_LEANSHARED") {
         return Some(PathBuf::from(p));
     }
-    let lib = std::env::var("LEAN_LIB").map(PathBuf::from).unwrap_or_else(|_| {
-        PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean")
-    });
+    let lib = crate::default_lean_lib();
     let name = if cfg!(target_os = "macos") { "libleanshared.dylib" } else { "libleanshared.so" };
     let p = lib.join(name);
     p.exists().then_some(p)

@@ -4,20 +4,21 @@
 
 ## 目前狀態
 
-- **macOS（Lean 4.36.0，arm64）**：`cargo test` 全部通過（40 個測試，含 220 個差分案例）。
-- 只支援 Lean 4.36 的 olean（IR 標籤與欄位佈局依 4.36 查證；較舊版本會在解碼時報錯）。
+- **macOS arm64 與 Linux**：`cargo test` 全部通過（510 個差分案例，Lean 4.37.0-rc2；4.36.0 的 508 個也通過）。
+- 支援 Lean 4.37.0-rc2（預設）與 4.36.0 的 olean；較舊版本會在解碼時報錯。沒有設定 `LEAN_LIB` 時，
+  依要執行的 olean 記錄的版本選 elan 的工具鏈。版本紀錄與計劃見 `doc/roadmap.md`。
 
 ## 需求
 
 - Rust ≥ 1.97（Cranelift 0.138）
-- Lean 工具鏈（elan 安裝即可，需 4.36+），`LEAN_LIB` 指向 `lean --print-libdir`
+- Lean 工具鏈（elan 安裝即可，4.37.0-rc2 或 4.36.0），`LEAN_LIB` 指向 `lean --print-libdir`
 
 ## 建置與測試
 
 ```bash
 (cd samples && lake build)                  # 產生 samples/.lake/build/lib/lean/Samples.olean
 (cd samples && ./gen-golden.sh)             # 重新產生差分測試的期望值（Lean 版本變更時）
-export LEAN_LIB="$(lean --print-libdir)"    # 未設定時預設為 elan 的 v4.36.0 路徑
+export LEAN_LIB="$(lean --print-libdir)"    # 未設定時依 olean 的版本選 elan 的工具鏈（預設 v4.37.0-rc2）
 cargo test
 ```
 

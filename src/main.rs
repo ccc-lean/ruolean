@@ -32,6 +32,11 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &[String]) -> ExitCode {
+    // 依目標 olean 的 Lean 版本選工具鏈（例如 4.36 編譯的專案用 v4.36.0 的 Init/Std/Lean）
+    let target = args.iter().skip(2).map(Path::new).find(|p| p.extension().is_some_and(|x| x == "olean") || p.is_dir());
+    if let Some(t) = target {
+        let _ = ruolean::select_toolchain_for(t);
+    }
     let result = match args {
         [_, cmd, path] if cmd == "inspect" => inspect(path),
         [_, cmd, path] if cmd == "ir" => print_ir(path, ""),

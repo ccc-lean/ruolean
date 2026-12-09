@@ -264,7 +264,10 @@ fn samples_match_lean_golden() {
     }
     let Some(lib) = lib_dir() else { return };
     let Some(samples) = samples_olean() else { return };
-    let golden = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/samples.tsv");
+    // RUOLEAN_GOLDEN：改用其他 golden 檔（例如以舊版 Lean 產生的，搭配 RUOLEAN_SAMPLES_OLEAN）
+    let golden = std::env::var("RUOLEAN_GOLDEN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/samples.tsv"));
     let mut cases = load_cases(&golden);
     // 平台相依的期望值（例如 libm 超越函式的最後一位）：samples.<os>.tsv 依 id 覆蓋
     let os_golden = golden.with_file_name(format!("samples.{}.tsv", std::env::consts::OS));

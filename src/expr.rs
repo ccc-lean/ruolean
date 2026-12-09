@@ -15,7 +15,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 use crate::ext::nat_big;
-use crate::hash::mix_hash;
+use crate::hash::{mix_hash, mix_hash32};
 use crate::rt::*;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -76,6 +76,22 @@ pub fn name_hash(n: Obj) -> u64 {
     }
 }
 
+// ───────────── Lean 版本 ─────────────
+
+/// 載入的 Lean 的次版本號（4.x 的 x）；Expr 的雜湊公式在 4.37 改變。預設 37。
+static LEAN_MINOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(37);
+
+/// 記錄載入的 Lean 版本（`Init.Prelude` 的 olean 檔頭，例如 "4.36.0"、"4.37.0-rc2"）。
+pub fn note_lean_version(v: &str) {
+    if let Some(m) = v.split('.').nth(1).and_then(|s| s.parse().ok()) {
+        LEAN_MINOR.store(m, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+/// Lean ≤ 4.36 的 Expr 雜湊：以 64 位元 `mixHash` 混合（app 混合完整的 data 字）、以深度為種子。
+fn legacy_hash() -> bool {
+    LEAN_MINOR.load(std::sync::atomic::Ordering::Relaxed) <= 36
+}
+
 // ───────────── data 的打包 ─────────────
 
 fn pack(h: u64, range: u64, depth: u64, fv: bool, em: bool, lm: bool, lp: bool) -> u64 {
@@ -100,8 +116,9 @@ extern "C" fn mk_data(h: u64, r: Obj, d: u32, fv: u8, em: u8, lm: u8, lp: u8) ->
 /// `Expr.mkAppData fData aData`。
 pub extern "C" fn mk_app_data(fd: u64, ad: u64) -> u64 {
     let d = (depth(fd).max(depth(ad)) + 1).min(255);
-    // 雜湊混合的是完整的 data 字（不只是雜湊欄位），以 Lean 的輸出確認
-    let h = mix_hash(fd, ad);
+    // Lean 4.37：mixHash32(f.hash, a.hash)；4.36：mixHash 完整的 data 字
+    // （兩者都以 libleanshared 的 lean_expr_mk_app_data 確認）
+    let h = if legacy_hash() { mix_hash(fd, ad) } else { mix32(fd, ad) };
     hash32(h) | (d << 32) | flags(fd | ad) | (range(fd).max(range(ad)) << 44)
 }
 /// `Level.mkData h depth hasMVar hasParam`（擁有 depth）。
@@ -136,14 +153,28 @@ pub fn mk_bvar(i: u64) -> Obj {
 fn mk_app(fa: Obj, a: Obj) -> Obj {
     unsafe { alloc_expr(APP, &[fa, a], mk_app_data(data(fa), data(a)), None) }
 }
-fn binder_data(t: u64, b: u64) -> u64 {
+/// 兩個 data（或雜湊）的 32 位元雜湊欄位以 mixHash32 混合。
+fn mix32(a: u64, b: u64) -> u64 {
+    mix_hash32(a as u32, b as u32) as u64
+}
+/// lam（種子 29）與 forallE（種子 31）的 data。
+fn binder_data(kind: u8, t: u64, b: u64) -> u64 {
     let d = (depth(t).max(depth(b)) + 1).min(255);
-    let h = mix_hash(d, mix_hash(hash32(t), hash32(b)));
+    let h = if legacy_hash() {
+        mix_hash(d, mix_hash(hash32(t), hash32(b)))
+    } else {
+        mix32(mix32(if kind == LAM { 29 } else { 31 }, t), b)
+    };
     pack(h, range(t).max(range(b).saturating_sub(1)), d, false, false, false, false) | flags(t | b)
 }
-fn let_data(t: u64, v: u64, b: u64) -> u64 {
+/// letE 的 data（nondep 種子 41，否則 37）。
+fn let_data(nondep: bool, t: u64, v: u64, b: u64) -> u64 {
     let d = (depth(t).max(depth(v)).max(depth(b)) + 1).min(255);
-    let h = mix_hash(d, mix_hash(hash32(t), mix_hash(hash32(v), hash32(b))));
+    let h = if legacy_hash() {
+        mix_hash(d, mix_hash(hash32(t), mix_hash(hash32(v), hash32(b))))
+    } else {
+        mix32(mix32(mix32(if nondep { 41 } else { 37 }, t), v), b)
+    };
     pack(h, range(t).max(range(v)).max(range(b).saturating_sub(1)), d, false, false, false, false) | flags(t | v | b)
 }
 
@@ -173,23 +204,28 @@ unsafe fn update(e: Obj, kids: &[Obj]) -> Obj {
         APP => mk_app(kids[0], kids[1]),
         LAM | PI => {
             let bi = ((e + 8 + 8 * n + 8) as *const u8).read();
-            alloc_expr(kind(e), &[inc(f(e, 0)), kids[0], kids[1]], binder_data(data(kids[0]), data(kids[1])), Some(bi))
+            alloc_expr(kind(e), &[inc(f(e, 0)), kids[0], kids[1]], binder_data(kind(e), data(kids[0]), data(kids[1])), Some(bi))
         }
         LET => {
             let nd = ((e + 8 + 8 * n + 8) as *const u8).read();
-            let d = let_data(data(kids[0]), data(kids[1]), data(kids[2]));
+            let d = let_data(nd != 0, data(kids[0]), data(kids[1]), data(kids[2]));
             alloc_expr(LET, &[inc(f(e, 0)), kids[0], kids[1], kids[2]], d, Some(nd))
         }
         MDATA => {
             let c = data(kids[0]);
             let d = (depth(c) + 1).min(255);
-            let dd = pack(mix_hash(d, hash32(c)), range(c), d, false, false, false, false) | flags(c);
+            let h = if legacy_hash() { mix_hash(d, hash32(c)) } else { mix32(19, c) };
+            let dd = pack(h, range(c), d, false, false, false, false) | flags(c);
             alloc_expr(MDATA, &[inc(f(e, 0)), kids[0]], dd, None)
         }
         PROJ => {
             let c = data(kids[0]);
             let d = (depth(c) + 1).min(255);
-            let h = mix_hash(d, mix_hash(name_hash(f(e, 0)), mix_hash(nat_u64(f(e, 1)), hash32(c))));
+            let h = if legacy_hash() {
+                mix_hash(d, mix_hash(name_hash(f(e, 0)), mix_hash(nat_u64(f(e, 1)), hash32(c))))
+            } else {
+                mix32(mix_hash(23, mix_hash(name_hash(f(e, 0)), nat_u64(f(e, 1)))), c)
+            };
             let dd = pack(h, range(c), d, false, false, false, false) | flags(c);
             alloc_expr(PROJ, &[inc(f(e, 0)), inc(f(e, 1)), kids[0]], dd, None)
         }

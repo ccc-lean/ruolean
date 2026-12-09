@@ -1,6 +1,6 @@
 //! `.olean` 的檔頭與物件圖的讀取。
 //!
-//! 檔案格式（Lean 4.22，header version 2）：
+//! 檔案格式（Lean 4.22–4.36 為 header version 2；4.37 起為 version 4，見下方說明）：
 //!
 //! ```text
 //! offset  size  內容
@@ -14,6 +14,9 @@
 //! 0x60    ...   物件資料
 //! ```
 //!
+//! Version 4（Lean 4.37）在 0x58 多了 8 位元組的「資料大小」（檔案長度 − 檔頭長度），
+//! 根物件位址移到 0x60，物件資料從 0x68 開始。
+//!
 //! 檔案中的所有指標都是「絕對位址」，檔案偏移 = 位址 − base。
 //! 物件的記憶體佈局與 `lean.h` 相同：8 位元組的標頭（rc:i32, cs_sz:u16, other:u8, tag:u8），
 //! 之後是欄位。最低位為 1 的值是「裝箱的純量」（值 = 指標 >> 1）。
@@ -21,10 +24,11 @@
 use std::fmt;
 use std::path::Path;
 
-/// 檔頭長度；第一個物件從這個偏移開始。
+/// 檔頭的最小長度（version 2）；第一個物件不會在這之前。
 pub const HEADER_LEN: usize = 0x60;
 const MAGIC: &[u8; 5] = b"olean";
-const SUPPORTED_VERSION: u8 = 2;
+/// 支援的檔頭版本：2（Lean ≤ 4.36）與 4（Lean 4.37）。
+const SUPPORTED_VERSIONS: [u8; 2] = [2, 4];
 
 /// lean.h 中的物件標籤。
 pub const MAX_CTOR_TAG: u8 = 244;
@@ -149,14 +153,23 @@ impl Olean {
             return Err(OleanError::BadMagic);
         }
         let version = data[5];
-        if version != SUPPORTED_VERSION {
+        if !SUPPORTED_VERSIONS.contains(&version) {
             return Err(OleanError::UnsupportedVersion(version));
         }
         let flags = data[6];
         let lean_version = c_string(&data[7..0x28]);
         let githash = c_string(&data[0x28..0x50]);
         let base = read_u64(&data, 0x50)?;
-        let root = read_u64(&data, 0x58)?;
+        let root = if version >= 4 {
+            // 0x58 是資料大小（檔案長度 − 0x68），用來檢查檔案是否完整
+            let size = read_u64(&data, 0x58)? as usize;
+            if size + 0x68 != data.len() {
+                return Err(OleanError::Malformed(format!("檔頭的資料大小 {size} 與檔案長度 {} 不符", data.len())));
+            }
+            read_u64(&data, 0x60)?
+        } else {
+            read_u64(&data, 0x58)?
+        };
         let header = Header {
             version,
             flags,

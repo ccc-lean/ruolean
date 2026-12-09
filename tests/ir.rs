@@ -1,5 +1,5 @@
 //! IR 解碼的測試。需要 Lean 4.36 工具鏈的 olean；找不到時略過。
-//! 路徑可用環境變數 LEAN_LIB 指定（預設為 elan 安裝的 v4.36.0）。
+//! 路徑可用環境變數 LEAN_LIB 指定（預設為 elan 安裝的 v4.37.0-rc2）。
 
 use ruolean::ir::{decode_decl, DeclKind};
 use ruolean::module::ModuleData;
@@ -29,10 +29,10 @@ fn decode_module(path: &Path) -> (usize, usize) {
 }
 
 #[test]
-fn prelude_has_889_ir_decls() {
+fn prelude_ir_decl_count() {
     let Some(lib) = lib_dir() else { return };
     let (total, _) = decode_module(&lib.join("Init/Prelude.olean"));
-    assert_eq!(total, 889, "Prelude 的 IR 宣告數與 Lean 4.36.0 不符");
+    assert_eq!(total, 872, "Prelude 的 IR 宣告數與 Lean 4.37.0-rc2 不符");
 }
 
 #[test]

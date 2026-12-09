@@ -1,11 +1,11 @@
 # ruolean 版本計劃（Roadmap）
 
-> 更新日期：2026-12-09。基於 v1.12（macOS/Lean 4.36.0/arm64 全綠，Cranelift 0.138，
+> 更新日期：2026-12-09。基於 v1.13（Lean 4.37.0-rc2 與 4.36.0，macOS arm64 與 Linux 全綠，Cranelift 0.138，
 > 已能以 JIT 執行 leangui 的 GUI 應用）。細節與背景見 `README.md` 的「版本紀錄」與「未完成的項目」。
 
 ## 現況摘要
 
-- **已達成**：olean 讀取（含 mpz）、Name/ModuleData 解碼、Lean 4.36 IR 解碼與顯示、IR → Cranelift 降階與 JIT、
+- **已達成**：olean 讀取（含 mpz）、Name/ModuleData 解碼、Lean 4.36／4.37 IR 解碼與顯示、IR → Cranelift 降階與 JIT、
   執行期物件模型（引用計數、錯誤旗標）、核心 extern 原生實作（Nat/大數/UInt/Float/String/Array/List/IO/Name）、
   名稱雜湊與 Lean 一致、差分測試框架（469 案例）、try/catch 錯誤攔截（4.36 的 `EST.Out` 語意）、
   macOS Apple arm64（arm64 ABI 與 MAP_JIT 實機驗證通過）、全函式庫 IR 指令完整支援、Init 執行期完整（v1.7），
@@ -15,7 +15,44 @@
 
 ## 里程碑
 
-### v1.13 — Linux GUI（規劃）
+### v1.14 — 以 JIT 執行 Lean 編譯器前端（規劃）
+
+`lake` 已可在 ruolean 下執行（`LAKE_HOME`、`LEAN_SYSROOT` 指向工具鏈；Lake 自己的程式碼 JIT，讀 lakefile
+時用到的 Lean 編譯器部分走 libleanshared）。`lean` 本身的前端（`Lean.Elab.runFrontend`）目前會整個連到
+libleanshared 的原生版本。
+
+- [ ] 新模式：只有 C/C++ 實作的部分（kernel、olean 載入、CompactedRegion）呼叫 libleanshared，
+  Lean 寫的部分（parser、elaborator、tactic）全部 JIT。
+- [ ] 啟動時依 import 順序執行工具鏈全部的 `builtin_initialize`（parser、attribute、環境擴充都在那裡登記）。
+- [ ] `ruolean lean <檔案.lean>`：以 JIT 的前端編譯一個檔案，與原生 `lean` 比對訊息與產生的 olean。
+
+### v1.13 — 升級到 Lean 4.37（同時保留 4.36）✅（2026-12-09 完成）
+
+Mathlib 目前用 Lean 4.37.0-rc2，所以把 ruolean 的預設版本升級到 4.37.0-rc2；使用者的專案（leanai、
+lean-minilib、leangui）還在 4.36，所以兩版並存：
+
+- [x] **olean 檔頭 version 4**：0x58 多了「資料大小」，根物件移到 0x60（檔頭 0x68）；version 2 照舊支援。
+- [x] **Expr 雜湊公式改變**：4.37 的雜湊是 32 位元，以新的 `mixHash32`（`lean_uint32_mix_hash`）混合，
+  各建構子有固定種子（mdata 19、proj 23、lam 29、forallE 31、letE 37／nondep 41）；`mkAppData` 只混合
+  兩邊的雜湊欄位。以 ctypes 呼叫 4.37 的 libleanshared 比對 2 萬組輸入確認。依載入的 `Init.Prelude`
+  版本選公式（4.36 用舊公式）。
+- [x] **新的執行期函式**：`Nat.extendedGcd`（與 Lean 的參考演算法及原生版本相同，3,000 組比對）、
+  `Nat/Int.trailingZeros`、`lean_string_memcmp_lt/compare`（字串切片的比較）、`IO.FS.renameIfNew`
+  （macOS `renamex_np`、Linux `renameat2`）、`Runtime.deepCopy`、`lean_nat_big_shiftl`（`Nat.shiftLeft`
+  改成 inline）、`lean_nat_big_hash`（大 Nat 字面值的雜湊，反組譯 `mpz::hash64` 確認）、
+  `lean_alloc_memory`/`lean_dealloc`。
+- [x] `build.rs`：掃描 lean.h 時略過在 64 位元目標上為假的 `#if` 區塊（4.37 的 `lean_uint64_add_mod`
+  只在沒有 128 位元整數時定義）。
+- [x] **自動選工具鏈**：沒有設定 `LEAN_LIB` 時，`ruolean` 依要執行的 olean 記錄的 Lean 版本選 elan 的工具鏈；
+  `leangui.sh`、`scripts/gui-smoke.sh` 依 leangui 的 `lean-toolchain`。預設版本集中在 `ruolean::LEAN_VERSION`。
+- [x] 差分測試 508 → **510**（`v437Battery`、`v437IoBattery`）；4.37 的 510 個與 4.36 的 508 個
+  （`RUOLEAN_SAMPLES_OLEAN`＋新的 `RUOLEAN_GOLDEN`）都全部通過，兩種模式皆然。
+- [x] leanai 的 `irtest`/`irnntest`/`irnndemo`（4.36）仍與原生輸出相同；GUI 煙霧測試兩種原生層都通過；
+  `lake new`＋`lake build` 在 ruolean 下以 4.37 執行成功。
+- [x] `scripts/gui-smoke.sh`：改成等到所有回呼出現（最多 120 秒）才關閉視窗；原本固定 13 秒的逾時
+  在 debug 組建啟動較慢時會誤判失敗（v1.12 也一樣）。
+
+### v1.15 — Linux GUI（規劃）
 
 - [ ] 在 Linux 建置 leangui 的 Tauri 原生層（WebKitGTK），以 Xvfb 在容器中跑 `scripts/gui-smoke*.sh`
   （nativert 與 leanffi；leanffi 的 Linux 匯出已在 v1.11 修好）。

@@ -257,6 +257,41 @@ pub extern "C" fn lean_nat_big_shiftr(a: Obj, b: Obj) -> Obj {
         None => box_nat(0),
     }
 }
+/// Lean 4.37：`lean_nat_shiftl` 變成 inline，慢速路徑是這個（a、b 借用）。
+#[no_mangle]
+pub extern "C" fn lean_nat_big_shiftl(a: Obj, b: Obj) -> Obj {
+    let x = nat_big(a);
+    if x.is_zero() {
+        return crate::rt::box_nat(0);
+    }
+    let k = nat_big(b).to_u64().unwrap_or(u64::MAX);
+    if k > 1 << 32 {
+        crate::rt::raise("Nat.shiftLeft：位移量過大，無法計算");
+        return crate::rt::box_nat(0);
+    }
+    nat_obj(x << (k as usize))
+}
+/// Lean 4.37：大 Nat 的「全位元」雜湊（`mpz::hash64`，以反組譯 libleanshared 確認）：
+/// 從最低的 64 位元 limb 開始，依序以 `mixHash` 混入較高的 limb。
+#[no_mangle]
+pub extern "C" fn lean_nat_big_hash(a: Obj) -> u64 {
+    let limbs = nat_big(a).to_u64_digits();
+    let mut it = limbs.into_iter();
+    let first = it.next().unwrap_or(0);
+    it.fold(first, crate::hash::mix_hash)
+}
+/// Lean 4.37 新增的匯出（大物件的配置）：一般記憶體。
+#[no_mangle]
+pub extern "C" fn lean_alloc_memory(sz: usize) -> *mut u8 {
+    unsafe { std::alloc::alloc(std::alloc::Layout::from_size_align_unchecked(sz.max(1), 16)) }
+}
+#[no_mangle]
+/// # Safety
+/// o 必須是 [`lean_alloc_memory`] 以同樣的 sz 配置的記憶體。
+pub unsafe extern "C" fn lean_dealloc(o: *mut u8, sz: usize) {
+    unsafe { std::alloc::dealloc(o, std::alloc::Layout::from_size_align_unchecked(sz.max(1), 16)) }
+}
+
 #[no_mangle]
 pub extern "C" fn lean_nat_big_succ(a: Obj) -> Obj {
     nat_obj(nat_big(a) + 1u32)

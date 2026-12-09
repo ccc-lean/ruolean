@@ -116,6 +116,10 @@ impl Program {
     /// 把一個已開啟的模組檔案加入索引。
     fn index(&mut self, olean: Olean, src: &Path) -> Result<usize, String> {
         let err = |e: crate::olean::OleanError| format!("{}: {e}", src.display());
+        // 每個程式都會載入 Init.Prelude：以它的版本決定版本相依的行為（例如 Expr 的雜湊公式）
+        if src.ends_with("Init/Prelude.ir") || src.ends_with("Init/Prelude.olean") {
+            crate::expr::note_lean_version(&olean.header.lean_version);
+        }
         let (_, entries) = crate::module::imports_and_ir_entries(&olean).map_err(err)?;
         let Some(entries) = entries else {
             return Ok(0);
@@ -465,9 +469,7 @@ fn nat_fast_op(c: &Name) -> Option<NatOp> {
 
 /// 目錄是否在工具鏈的 lib/lean 之下。
 pub fn is_toolchain_dir(d: &Path) -> bool {
-    let lib = std::env::var("LEAN_LIB").map(std::path::PathBuf::from).unwrap_or_else(|_| {
-        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean")
-    });
+    let lib = crate::default_lean_lib();
     match (d.canonicalize(), lib.canonicalize()) {
         (Ok(a), Ok(b)) => a.starts_with(b),
         _ => false,
@@ -478,9 +480,7 @@ pub fn is_toolchain_dir(d: &Path) -> bool {
 fn is_toolchain_path(p: &Path) -> bool {
     static LIB: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     let lib = LIB.get_or_init(|| {
-        let l = std::env::var("LEAN_LIB").map(std::path::PathBuf::from).unwrap_or_else(|_| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean")
-        });
+        let l = crate::default_lean_lib();
         l.canonicalize().ok()
     });
     let Some(lib) = lib else { return false };
@@ -514,17 +514,14 @@ fn module_rel_path(m: &Name) -> std::path::PathBuf {
     p
 }
 
-/// 預設的模組搜尋路徑：`LEAN_PATH`（冒號分隔）、`LEAN_LIB`（或 elan 的 v4.36.0 工具鏈），
+/// 預設的模組搜尋路徑：`LEAN_PATH`（冒號分隔）、`LEAN_LIB`（或 elan 的 LEAN_VERSION 工具鏈），
 /// 以及每個給定 olean 檔所在的 `…/build/lib/lean` 根目錄（lake 專案）。
 pub fn default_search_path(files: &[&Path]) -> Vec<std::path::PathBuf> {
     let mut v: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(lp) = std::env::var("LEAN_PATH") {
         v.extend(lp.split(':').filter(|s| !s.is_empty()).map(std::path::PathBuf::from));
     }
-    let lib = std::env::var("LEAN_LIB").map(std::path::PathBuf::from).unwrap_or_else(|_| {
-        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-            .join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean")
-    });
+    let lib = crate::default_lean_lib();
     v.push(lib);
     for f in files {
         let f = f.canonicalize().unwrap_or_else(|_| f.to_path_buf());

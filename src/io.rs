@@ -409,6 +409,37 @@ unsafe extern "C" fn remove_file(p: Obj) -> Obj {
 unsafe extern "C" fn rename(a: Obj, b: Obj) -> Obj {
     unit_or(std::fs::rename(sstr(a), sstr(b)), sstr(a))
 }
+/// `IO.FS.renameIfNew`：目的地已存在時失敗（不覆寫）。
+unsafe extern "C" fn rename_if_new(a: Obj, b: Obj) -> Obj {
+    use std::ffi::CString;
+    let (Ok(x), Ok(y)) = (CString::new(sstr(a)), CString::new(sstr(b))) else {
+        return unit_or(Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)), sstr(a));
+    };
+    #[cfg(target_os = "macos")]
+    let rc = {
+        extern "C" {
+            fn renamex_np(from: *const std::ffi::c_char, to: *const std::ffi::c_char, flags: u32) -> i32;
+        }
+        const RENAME_EXCL: u32 = 0x4;
+        renamex_np(x.as_ptr(), y.as_ptr(), RENAME_EXCL)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let rc = {
+        extern "C" {
+            fn renameat2(olddirfd: i32, old: *const std::ffi::c_char, newdirfd: i32, new: *const std::ffi::c_char, flags: u32) -> i32;
+        }
+        const AT_FDCWD: i32 = -100;
+        const RENAME_NOREPLACE: u32 = 1;
+        renameat2(AT_FDCWD, x.as_ptr(), AT_FDCWD, y.as_ptr(), RENAME_NOREPLACE)
+    };
+    let r = if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) };
+    unit_or(r, sstr(a))
+}
+/// `Runtime.deepCopy`（借用 a）：值語意相同，回傳 a 的新引用。
+unsafe extern "C" fn runtime_deep_copy(a: Obj) -> Obj {
+    crate::rt::rt_inc(a, 1);
+    ok(a)
+}
 unsafe extern "C" fn hard_link(a: Obj, b: Obj) -> Obj {
     unit_or(std::fs::hard_link(sstr(a), sstr(b)), sstr(a))
 }
@@ -897,6 +928,8 @@ pub fn lookup(sym: &str) -> Option<usize> {
         "lean_io_remove_dir" => remove_dir,
         "lean_io_remove_file" => remove_file,
         "lean_io_rename" => rename,
+        "lean_io_rename_if_new" => rename_if_new,
+        "lean_runtime_deep_copy" => runtime_deep_copy,
         "lean_io_hard_link" => hard_link,
         "lean_chmod" => chmod,
         "lean_io_realpath" => realpath,

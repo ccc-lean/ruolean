@@ -3,7 +3,7 @@
 //! 環境變數：
 //! - `RUOLEAN_FFI_C`：C 檔路徑（冒號分隔）；預設為 leangui 的 `native/c/leangui_shim.c`
 //! - `RUOLEAN_FFI_LIBS`：額外的靜態函式庫 `目錄=名稱`（冒號分隔）；預設為 leangui 的 Tauri 原生層
-//! - `LEAN_INCLUDE`：`lean.h` 所在目錄；預設為 elan 的 v4.36.0 工具鏈
+//! - `LEAN_INCLUDE`：`lean.h` 所在目錄；預設為 elan 的 v4.37.0-rc2 工具鏈
 //! - `RUOLEAN_FFI_GUI`：設為 0 時不連結 macOS GUI framework / Linux WebKitGTK（非 GUI 專案）
 use std::env;
 use std::path::PathBuf;
@@ -13,7 +13,7 @@ fn main() {
     let home = env::var("HOME").unwrap_or_default();
     let leangui = env::var("LEANGUI_DIR").unwrap_or_else(|_| "/Users/Shared/ccc/lean/leangui".into());
     let include = env::var("LEAN_INCLUDE")
-        .unwrap_or_else(|_| format!("{home}/.elan/toolchains/leanprover--lean4---v4.36.0/include"));
+        .unwrap_or_else(|_| format!("{home}/.elan/toolchains/leanprover--lean4---v4.37.0-rc2/include"));
     let sources = env::var("RUOLEAN_FFI_C").unwrap_or_else(|_| format!("{leangui}/native/c/leangui_shim.c"));
     let libs = env::var("RUOLEAN_FFI_LIBS")
         .unwrap_or_else(|_| format!("{leangui}/native/target/release=leangui_native"));

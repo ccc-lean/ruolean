@@ -3,7 +3,7 @@
 # 用法：bench/run.sh
 set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-TC=${LEAN_TOOLCHAIN:-$HOME/.elan/toolchains/leanprover--lean4---v4.36.0}
+TC=${LEAN_TOOLCHAIN:-$HOME/.elan/toolchains/leanprover--lean4---v4.37.0-rc2}
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 cp "$ROOT/bench/Bench.lean" "$TMP/"

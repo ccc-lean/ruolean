@@ -202,3 +202,7 @@ def batInts : String :=
 #eval show IO Unit from do
   emit "initBattery" "initBattery" "iostr" (← initBattery "") ["s:"]
   emit "closureBattery" "closureBattery" "str" (closureBattery "abcd") ["s:abcd"]
+
+#eval show IO Unit from do
+  emit "v437Battery" "v437Battery" "str" (v437Battery "abc") ["s:abc"]
+  emit "v437IoBattery" "v437IoBattery" "iostr" (← v437IoBattery "") ["s:"]

@@ -443,3 +443,52 @@ def closureBattery (s : String) : String :=
   let g := (fun a b c d e f g h => a - b + c - d + e - f + g * h) k (k + 1) (k + 2)
   let c := app8 (fun _ _ _ _ _ x y z => g x y z 1 2) 0
   s!"c8={a} c20={b} cp={c}"
+
+/-! v1.13：Lean 4.37 新增的執行期函式 -/
+
+def ordStr : Ordering → String
+  | .lt => "<" | .eq => "=" | .gt => ">"
+
+/-- 字串切片的比較（`memcmpSliceLt`/`memcmpSliceCompare` → `lean_string_memcmp_lt/compare`）、
+`Nat.extendedGcd`、`Nat/Int.trailingZeros`、大位移、大 Nat 字面值的 Expr 雜湊（`lean_nat_big_hash`）。 -/
+def v437Battery (s : String) : String := Id.run do
+  let words := ["", "a", "ab", "abc", "abd", "b", "αβ", "αγ", "a\x00", s]
+  let mut r := ""
+  for x in words do
+    for y in words do
+      let (sx, sy) := (x.toSlice, y.toSlice)
+      r := r ++ ordStr (compare sx sy) ++ (if sx < sy then "1" else "0")
+  -- 有偏移的切片（同一字串的不同部分）
+  let big := "xxabcabdyy"
+  let a := (big.toSlice.drop 2).take 3
+  let b := (big.toSlice.drop 5).take 3
+  r := r ++ s!" off:{ordStr (compare a b)}{decide (a < b)}{decide (b < a)}"
+  for (p, q) in [(240, 46), (0, 19), (19, 0), (0, 0), (46, 240), (2^80 + 7, 2^70 + 3),
+      (3^60, 2^90), (12345678901234567890123, 98765432109876543210)] do
+    let e := Nat.extendedGcd p q
+    r := r ++ s!" g:{e.gcd},{e.coeffA},{e.coeffB}"
+  for n in [0, 1, 8, 12, 2^63, 2^64, 2^100, 3 * 2^70] do
+    r := r ++ s!" tz:{n.trailingZeros}"
+  for i in [(0 : Int), -8, -(2^65), 3 * 2^66, -7] do
+    r := r ++ s!" itz:{i.trailingZeros}"
+  r := r ++ s!" sh:{(5 : Nat) <<< 70},{(0 : Nat) <<< (2^70)},{(2^64 + 1 : Nat) <<< 3}"
+  for n in [2^64, 2^64 + 5, 2^128 + 2^64 + 7, 3^100, 7] do
+    r := r ++ s!" lh:{(Lean.mkNatLit n).hash}"
+  return r
+
+/-- `Runtime.deepCopy` 與 `IO.FS.renameIfNew`。 -/
+def v437IoBattery (_ : String) : IO String := do
+  let a := #[1, 2, 3]
+  let b ← Runtime.deepCopy a
+  let dir ← IO.FS.createTempDir
+  let p1 := dir / "a.txt"
+  let p2 := dir / "b.txt"
+  IO.FS.writeFile p1 "one"
+  IO.FS.writeFile p2 "two"
+  let r1 ← try IO.FS.renameIfNew p1 p2; pure "ok" catch _ => pure "exists"
+  let p3 := dir / "c.txt"
+  IO.FS.renameIfNew p1 p3
+  let c ← IO.FS.readFile p3
+  let gone := !(← p1.pathExists)
+  IO.FS.removeDirAll dir
+  return s!"dc:{b} r1:{r1} c:{c} gone:{gone}"

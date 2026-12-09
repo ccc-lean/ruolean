@@ -221,6 +221,57 @@ unsafe extern "C" fn float_array_push(a: Obj, f: f64) -> Obj {
 extern "C" fn nat_gcd(a: Obj, b: Obj) -> Obj {
     nat_obj(nat_big(a).gcd(&nat_big(b)))
 }
+/// `Nat.extendedGcd a b`（借用）：與 Lean 的參考實作（及原生版本）相同的擴展歐幾里得演算法，
+/// 回傳 `ExtendedGcdResult`（gcd : Nat, coeffA coeffB : Int）。
+extern "C" fn nat_extended_gcd(a: Obj, b: Obj) -> Obj {
+    use num_bigint::BigInt;
+    let (mut r, mut r2) = (BigInt::from(nat_big(a)), BigInt::from(nat_big(b)));
+    let (mut s, mut t, mut s2, mut t2) = (BigInt::from(1), BigInt::from(0), BigInt::from(0), BigInt::from(1));
+    while !r.is_zero() {
+        let q = &r2 / &r;
+        let nr = &r2 % &r;
+        let ns = &s2 - &q * &s;
+        let nt = &t2 - &q * &t;
+        r2 = std::mem::replace(&mut r, nr);
+        s2 = std::mem::replace(&mut s, ns);
+        t2 = std::mem::replace(&mut t, nt);
+    }
+    unsafe {
+        let o = alloc_ctor(0, 3, 0);
+        wr(o, 8, nat_obj(r2.to_biguint().unwrap_or_default()));
+        wr(o, 16, crate::prim::int_obj(s2));
+        wr(o, 24, crate::prim::int_obj(t2));
+        o
+    }
+}
+/// `Nat.trailingZeros`（借用）：最低的 1 位元之下的 0 個數；0 的結果為 0。
+extern "C" fn nat_trailing_zeros(a: Obj) -> Obj {
+    box_nat(nat_big(a).trailing_zeros().unwrap_or(0))
+}
+/// `Int.trailingZeros`（借用）：`natAbs` 的 trailingZeros。
+extern "C" fn int_trailing_zeros(a: Obj) -> Obj {
+    box_nat(crate::prim::int_of(a).magnitude().trailing_zeros().unwrap_or(0))
+}
+/// `memcmpStrCompare lhs rhs lstart rstart len`（借用）→ Ordering（lt 0、eq 1、gt 2）。
+fn memcmp_ord(l: Obj, r: Obj, ls: Obj, rs: Obj, len: Obj) -> std::cmp::Ordering {
+    let n = |o: Obj| if is_scalar(o) { unbox(o) as usize } else { usize::MAX };
+    let (l, r) = unsafe { (sbytes(l), sbytes(r)) };
+    let (ls, rs, len) = (n(ls), n(rs), n(len));
+    match (l.get(ls..ls.saturating_add(len)), r.get(rs..rs.saturating_add(len))) {
+        (Some(x), Some(y)) => x.cmp(y),
+        _ => std::cmp::Ordering::Equal, // 前提（邊界）不成立：不會發生
+    }
+}
+extern "C" fn string_memcmp_compare(l: Obj, r: Obj, ls: Obj, rs: Obj, len: Obj) -> u8 {
+    match memcmp_ord(l, r, ls, rs, len) {
+        std::cmp::Ordering::Less => 0,
+        std::cmp::Ordering::Equal => 1,
+        std::cmp::Ordering::Greater => 2,
+    }
+}
+extern "C" fn string_memcmp_lt(l: Obj, r: Obj, ls: Obj, rs: Obj, len: Obj) -> u8 {
+    (memcmp_ord(l, r, ls, rs, len) == std::cmp::Ordering::Less) as u8
+}
 extern "C" fn nat_log2(a: Obj) -> Obj {
     let v = nat_big(a);
     box_nat(if v.is_zero() { 0 } else { v.bits() - 1 })
@@ -639,6 +690,11 @@ pub fn lookup(sym: &str) -> Option<usize> {
         "lean_float_array_push" => float_array_push,
         "lean_nat_gcd" => nat_gcd,
         "lean_nat_log2" => nat_log2,
+        "lean_nat_extended_gcd" => nat_extended_gcd,
+        "lean_nat_trailing_zeros" => nat_trailing_zeros,
+        "lean_int_trailing_zeros" => int_trailing_zeros,
+        "lean_string_memcmp_compare" => string_memcmp_compare,
+        "lean_string_memcmp_lt" => string_memcmp_lt,
         "lean_nat_powmod" => nat_powmod,
         "lean_string_utf8_get" => string_utf8_get,
         "lean_string_utf8_get_bang" => string_utf8_get_bang,

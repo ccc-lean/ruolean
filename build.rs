@@ -9,7 +9,7 @@
 //! ruolean 以 Rust 提供已實作的部分（`src/leanrt.rs`，強符號）；其餘由這裡產生弱符號的 stub，
 //! 被呼叫時回報「未實作」的執行期錯誤。
 //!
-//! 找不到 lean.h（`LEAN_INCLUDE` 或 elan 的 v4.36.0 工具鏈）時不產生，leanrt 表為空。
+//! 找不到 lean.h（`LEAN_INCLUDE` 或 elan 的 v4.37.0-rc2 工具鏈）時不產生，leanrt 表為空。
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::path::PathBuf;
@@ -63,7 +63,7 @@ fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let home = env::var("HOME").unwrap_or_default();
     let include = env::var("LEAN_INCLUDE")
-        .unwrap_or_else(|_| format!("{home}/.elan/toolchains/leanprover--lean4---v4.36.0/include"));
+        .unwrap_or_else(|_| format!("{home}/.elan/toolchains/leanprover--lean4---v4.37.0-rc2/include"));
     let header = PathBuf::from(&include).join("lean/lean.h");
     let Ok(text) = std::fs::read_to_string(&header) else {
         println!("cargo:warning=找不到 {}，leanrt（lean.h inline 函式）停用", header.display());
@@ -77,8 +77,36 @@ fn main() {
     let mut exports: BTreeMap<String, (Proto, bool)> = BTreeMap::new();
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0;
+    // 前置處理條件：在 64 位元目標上為假的區塊（沒有 128 位元整數、32 位元指標、Emscripten）不收集
+    let false_on_64 = |c: &str| {
+        c.contains("!defined(__SIZEOF_INT128__)") || c.contains("UINTPTR_MAX == UINT32_MAX") || c.contains("LEAN_EMSCRIPTEN")
+    };
+    let mut conds: Vec<bool> = Vec::new(); // 每層 #if 的「目前分支是否被跳過」（只對已知條件為真，其餘當作不跳過）
+    let mut known: Vec<bool> = Vec::new();
     while i < lines.len() {
         let l = lines[i].trim_start();
+        if let Some(c) = l.strip_prefix("#if") {
+            let k = false_on_64(c) && !c.starts_with("ndef ");
+            known.push(k);
+            conds.push(k);
+            i += 1;
+            continue;
+        } else if l.starts_with("#else") || l.starts_with("#elif") {
+            if let (Some(c), Some(true)) = (conds.last_mut(), known.last()) {
+                *c = !*c;
+            }
+            i += 1;
+            continue;
+        } else if l.starts_with("#endif") {
+            conds.pop();
+            known.pop();
+            i += 1;
+            continue;
+        }
+        if conds.iter().any(|&c| c) {
+            i += 1;
+            continue;
+        }
         if l.starts_with("static inline") && l.contains('(') && l.contains('{') {
             let sig = &l[..l.rfind('{').unwrap()];
             if let Some((n, p)) = parse_proto(sig) {

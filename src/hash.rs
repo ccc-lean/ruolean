@@ -47,5 +47,15 @@ pub fn mix_hash(a1: u64, a2: u64) -> u64 {
     t.wrapping_mul(M)
 }
 
+/// `mixHash32`（`lean_uint32_mix_hash`，Lean 4.37）：MurmurHash3_x86_32 的區塊步驟，
+/// 但 `k = ROTL32(k, 15)` 換成 `k ^= k >> 15`。
+pub fn mix_hash32(h: u32, k: u32) -> u32 {
+    let mut k = k.wrapping_mul(0xcc9e2d51);
+    k ^= k >> 15;
+    k = k.wrapping_mul(0x1b873593);
+    let h = (h ^ k).rotate_left(13);
+    h.wrapping_mul(5).wrapping_add(0xe6546b64)
+}
+
 /// anonymous 的雜湊
 pub const ANONYMOUS_HASH: u64 = 1723;
