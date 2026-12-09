@@ -740,8 +740,14 @@ extern "C" fn get_task_state(t: Obj) -> u8 {
 
 // ───────────── 其他 ─────────────
 
+static INITIALIZING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 設定 `IO.initializing` 的值（`ruolean run` 在執行模組初始化期間為 true）。
+pub fn set_initializing(b: bool) {
+    INITIALIZING.store(b, std::sync::atomic::Ordering::SeqCst);
+}
 extern "C" fn initializing() -> u8 {
-    0
+    INITIALIZING.load(std::sync::atomic::Ordering::SeqCst) as u8
 }
 extern "C" fn get_num_heartbeats() -> Obj {
     box_nat(0)

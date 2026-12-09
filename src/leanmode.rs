@@ -148,11 +148,34 @@ pub fn enable() -> Result<(), String> {
         init_rt();
         init();
         init_tasks();
-        end_init();
+        if DEFER_END_INIT.load(Ordering::SeqCst) {
+            // `ruolean run`：先執行專案的初始化，再結束初始化階段（同 Lean 編譯出的執行檔）
+            let _ = END_INIT.set(end_init);
+        } else {
+            end_init();
+        }
         let _ = RT.set(rt);
     }
     ENABLED.store(true, Ordering::SeqCst);
     Ok(())
+}
+
+static DEFER_END_INIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static END_INIT: std::sync::OnceLock<extern "C" fn()> = std::sync::OnceLock::new();
+
+/// 啟用 Lean 執行期模式時先不結束初始化階段（`IO.initializing` 維持 true），
+/// 直到呼叫 [`end_initialization`]。要在啟用之前呼叫。
+pub fn defer_end_initialization() {
+    DEFER_END_INIT.store(true, Ordering::SeqCst);
+    crate::io::set_initializing(true);
+}
+
+/// 結束初始化階段：之後 `IO.initializing` 為 false（環境擴充、屬性等不能再登記）。
+pub fn end_initialization() {
+    if let Some(f) = END_INIT.get() {
+        f();
+    }
+    crate::io::set_initializing(false);
 }
 
 impl Rt {

@@ -235,7 +235,14 @@ fn run_entry(args: &[String]) -> AnyResult {
     if arity != n_args {
         return Err(format!("{entry_name} 需要 {arity} 個參數，但給了 {}", nat_args.len()).into());
     }
-    let still = libs.resolve_missing(&prog, std::slice::from_ref(&entry));
+    // 專案模組的 `initialize`（依 import 順序）與入口一起編譯、在 main 之前執行（同 Lean 編譯出的執行檔）。
+    // (宣告, 初始化函式)：初始化函式為 anonymous 時，宣告本身是要執行的 `IO Unit` 動作。
+    let inits: Vec<(ruolean::name::Name, ruolean::name::Name)> = prog.project_inits().to_vec();
+    let mut roots = vec![entry.clone()];
+    roots.extend(inits.iter().map(|(d, _)| d.clone()));
+    let still = libs.resolve_missing(&prog, &roots);
+    // 初始化期間 IO.initializing 為 true（環境擴充、屬性只能在這時登記）
+    ruolean::leanmode::defer_end_initialization();
     // ruolean 沒有實作的 extern 若 libleanshared 都有：啟用 Lean 執行期模式（必須在配置任何物件前）
     if ruolean::leanmode::enable_if_needed(&prog, &still)? && timing {
         eprintln!("[timing] 啟用 Lean 執行期模式（libleanshared）");
@@ -252,21 +259,33 @@ fn run_entry(args: &[String]) -> AnyResult {
         call_args.push(rt::box_nat(0)); // IO 世界狀態
     }
     let t1 = std::time::Instant::now();
-    // 專案模組的 `initialize` 也一起編譯，並在 main 之前依 import 順序執行（同 Lean 編譯出的執行檔）
-    let inits: Vec<ruolean::name::Name> = prog.project_inits().iter().map(|(d, _)| d.clone()).collect();
-    let mut roots = vec![entry.clone()];
-    roots.extend(inits.iter().cloned());
     let compiled = if std::env::var("RUOLEAN_LENIENT").as_deref() == Ok("1") {
         ruolean::lower::compile_native_lenient(&prog, &roots, libs.symbols())?
     } else {
         ruolean::lower::compile_native(&prog, &roots, libs.symbols())?
     };
-    for d in &inits {
-        let g = compiled.entry(d).ok_or_else(|| format!("無法取得 {d} 的取值函式"))?;
-        let _ = unsafe { std::mem::transmute::<*const u8, extern "C" fn() -> u64>(g)() };
+    for (d, f) in &inits {
+        let g = compiled.entry(d).ok_or_else(|| format!("無法取得 {d} 的位址"))?;
+        if f.is_anonymous() {
+            // `initialize act`：以世界參數執行這個 IO 動作
+            let n = prog.get(d).map(|x| x.params.len()).unwrap_or(1);
+            let args = vec![rt::box_nat(0); n];
+            let r = unsafe { invoke(g, &args) };
+            let r = ruolean::rt::finish_io(r, rt::box_nat(0));
+            if unsafe { rt::tag_of(r) } == 1 {
+                return Err(format!("初始化 {d} 失敗: {}", ruolean::rt::io_error_message(r)).into());
+            }
+        } else {
+            // `initialize x : T ← act`：取值函式會執行 act 並快取
+            let _ = unsafe { std::mem::transmute::<*const u8, extern "C" fn() -> u64>(g)() };
+        }
         if let Some(msg) = ruolean::rt::take_error() {
             return Err(format!("初始化 {d} 失敗: {msg}").into());
         }
+    }
+    ruolean::leanmode::end_initialization();
+    if timing && !inits.is_empty() {
+        eprintln!("[timing] 執行 {} 個模組初始化", inits.len());
     }
     let p = compiled.entry(&entry).ok_or("無法取得入口位址")?;
     if timing {
@@ -390,6 +409,8 @@ fn full_check(dir: &Path) -> AnyResult {
     if project {
         let mut files = Vec::new();
         collect_oleans(dir, &mut files)?;
+        // 從 `.olean` 載入（它會自己讀同名的 `.ir`）；兩者都收的話同一個模組會載入兩次
+        files.retain(|f| f.extension().is_some_and(|e| e == "olean"));
         files.sort();
         let refs: Vec<&Path> = files.iter().map(|f| f.as_path()).collect();
         let search = ruolean::lower::default_search_path(&refs);

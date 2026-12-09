@@ -4,4 +4,9 @@ defaultTargets = ["Samples"]
 
 [[lean_lib]]
 name = "Samples"
-roots = ["Samples", "Batteries", "KernelBattery"]
+roots = ["Samples", "Batteries", "KernelBattery", "InitRun"]
+
+# v1.14：InitRun 的原生執行檔（`tests/cli.rs` 的期望值以它確認）
+[[lean_exe]]
+name = "initrun"
+root = "InitRun"

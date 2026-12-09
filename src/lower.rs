@@ -139,8 +139,19 @@ impl Program {
         }
         // `initialize` 項目（非模組系統的專案 olean 直接帶有；工具鏈的在 .olean，需要時才讀）
         // （模組系統的檔案：項目可能在 .olean、.olean.private 或 .ir，視可見性而定）
-        if let Ok(es) = crate::module::init_entries(&olean) {
-            let project = !from_ir && !is_toolchain_path(src);
+        let mut es = crate::module::init_entries(&olean).unwrap_or_default();
+        // `builtin_initialize` 的項目只在 `.olean`（不在 `.ir`）。工具鏈中不在 libleanshared 的模組
+        // （Lake）由 ruolean 自己執行，所以要讀它們的 `.olean.private`（含前面的 `.olean` 部分）
+        if from_ir && es.is_empty() && !is_toolchain_path(src) && src.parent().is_some_and(is_toolchain_dir) {
+            let private = src.with_extension("olean.private");
+            let part = if private.exists() { private } else { src.with_extension("olean") };
+            if let Ok(o) = Olean::open(&part) {
+                es = crate::module::init_entries(&o).unwrap_or_default();
+            }
+        }
+        {
+            // 模組系統的專案（例如 Mathlib）從 `.ir` 載入，項目也在那裡
+            let project = !is_toolchain_path(src);
             for (d, f) in es {
                 self.init_fns.insert(d.clone(), f.clone());
                 if project {
@@ -515,7 +526,8 @@ fn module_rel_path(m: &Name) -> std::path::PathBuf {
 }
 
 /// 預設的模組搜尋路徑：`LEAN_PATH`（冒號分隔）、`LEAN_LIB`（或 elan 的 LEAN_VERSION 工具鏈），
-/// 以及每個給定 olean 檔所在的 `…/build/lib/lean` 根目錄（lake 專案）。
+/// 以及每個給定 olean 檔所在的 `…/build/lib/lean` 根目錄（lake 專案）與該工作區的依賴套件
+/// （`.lake/packages/*/.lake/build/lib/lean`）。
 pub fn default_search_path(files: &[&Path]) -> Vec<std::path::PathBuf> {
     let mut v: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(lp) = std::env::var("LEAN_PATH") {
@@ -526,10 +538,27 @@ pub fn default_search_path(files: &[&Path]) -> Vec<std::path::PathBuf> {
     for f in files {
         let f = f.canonicalize().unwrap_or_else(|_| f.to_path_buf());
         if let Some(root) = f.ancestors().find(|a| a.ends_with("build/lib/lean")) {
-            v.push(root.to_path_buf());
+            if !v.contains(&root.to_path_buf()) {
+                v.push(root.to_path_buf());
+            }
+            // Lake 工作區（`<ws>/.lake/build/lib/lean`）：依賴套件在 `<ws>/.lake/packages/*/.lake/build/lib/lean`
+            if let Some(lake) = root.ancestors().nth(3).filter(|d| d.ends_with(".lake")) {
+                let mut pkgs: Vec<_> = std::fs::read_dir(lake.join("packages"))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path().join(".lake/build/lib/lean"))
+                    .filter(|p| p.is_dir())
+                    .collect();
+                pkgs.sort();
+                for p in pkgs {
+                    if !v.contains(&p) {
+                        v.push(p);
+                    }
+                }
+            }
         }
     }
-    v.dedup();
     v
 }
 

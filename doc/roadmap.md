@@ -1,6 +1,6 @@
 # ruolean 版本計劃（Roadmap）
 
-> 更新日期：2026-12-09。基於 v1.13（Lean 4.37.0-rc2 與 4.36.0，macOS arm64 與 Linux 全綠，Cranelift 0.138，
+> 更新日期：2026-12-09。基於 v1.14（Lean 4.37.0-rc2 與 4.36.0，macOS arm64 與 Linux 全綠，Cranelift 0.138，
 > 已能以 JIT 執行 leangui 的 GUI 應用）。細節與背景見 `README.md` 的「版本紀錄」與「未完成的項目」。
 
 ## 現況摘要
@@ -15,7 +15,13 @@
 
 ## 里程碑
 
-### v1.14 — 以 JIT 執行 Lean 編譯器前端（規劃）
+### v1.16 — Linux GUI（規劃）
+
+- [ ] 在 Linux 建置 leangui 的 Tauri 原生層（WebKitGTK），以 Xvfb 在容器中跑 `scripts/gui-smoke*.sh`
+  （nativert 與 leanffi；leanffi 的 Linux 匯出已在 v1.11 修好）。
+- [ ] `leangui.sh` 的 Linux 路徑（`.so`）。
+
+### v1.15 — 以 JIT 執行 Lean 編譯器前端（規劃）
 
 `lake` 已可在 ruolean 下執行（`LAKE_HOME`、`LEAN_SYSROOT` 指向工具鏈；Lake 自己的程式碼 JIT，讀 lakefile
 時用到的 Lean 編譯器部分走 libleanshared）。`lean` 本身的前端（`Lean.Elab.runFrontend`）目前會整個連到
@@ -25,6 +31,29 @@ libleanshared 的原生版本。
   Lean 寫的部分（parser、elaborator、tactic）全部 JIT。
 - [ ] 啟動時依 import 順序執行工具鏈全部的 `builtin_initialize`（parser、attribute、環境擴充都在那裡登記）。
 - [ ] `ruolean lean <檔案.lean>`：以 JIT 的前端編譯一個檔案，與原生 `lean` 比對訊息與產生的 olean。
+
+### v1.14 — Mathlib ✅（2026-12-09 完成）
+
+以官方快取（`lake exe cache get`，9,168 個檔案、7.3 GB）取得 Lean 4.37.0-rc2 的 Mathlib 建置：
+
+- [x] `full-check`：8,769 個模組、含依賴 851,554 條宣告；Mathlib 與其依賴套件的 **440,874 條宣告降階失敗 0**；
+  21 個沒有實作的 extern 全部由 libleanshared 提供（kernel 等）。
+- [x] 以 ruolean 執行 Mathlib 自己的執行檔，輸出與原生相同：
+  `cache lookup`（檔案與其 import 的雜湊）、`cache get`（9,168 個檔案的雜湊，沒有要下載的）、
+  `mk_all`（全部檔案的 import 清單，"No update necessary"）、`lint-style Mathlib`（無錯誤，54 秒；原生 14 秒）、
+  `mathlib_test_executable`（import 整個 Mathlib：載入 82 萬條宣告、執行全部模組初始化，35 秒、1.2 GB）。
+- [x] import Mathlib 的程式（質因數、約數、totient、Fibonacci、ℚ、ZMod、Multiset、排列…）15 行輸出與 Lean 的
+  `#eval` 相同；在完全獨立模式（不用 libleanshared，`RUOLEAN_LENIENT=1`）下也相同。
+- [x] **模組系統專案的初始化**：Mathlib 等從 `.ir` 載入，`initialize` 項目在 `.ir`；v1.12 只在 `.olean` 找，
+  所以沒有執行。沒有名稱的 `initialize act`（例如 `registerTraceClass`）是要執行的 IO 動作，現在也會執行。
+  Lake（在工具鏈目錄但不在 libleanshared）的 `builtin_initialize` 項目只在 `.olean`，另外讀取。
+- [x] **`IO.initializing`**：`ruolean run` 執行模組初始化期間為 true（環境擴充、屬性只能在這時登記），
+  之後才結束初始化階段，同 Lean 編譯出的執行檔；Lean 執行期模式也延後 `lean_io_mark_end_initialization`。
+- [x] 搜尋路徑自動加入 Lake 工作區的依賴套件（`.lake/packages/*/.lake/build/lib/lean`）。
+- [x] `full-check` 的專案模式只從 `.olean` 載入（原本 `.olean` 與 `.ir` 都收，同一模組載入兩次，
+  Mathlib 報出 35 萬個假的「重複名稱」）。
+- [x] 新的 `tests/cli.rs`：`samples/InitRun.lean`（模組系統；具名與沒有名稱的 `initialize`、`IO.initializing`），
+  期望值與 Lean 的原生執行檔相同；工作區套件的搜尋路徑。
 
 ### v1.13 — 升級到 Lean 4.37（同時保留 4.36）✅（2026-12-09 完成）
 
@@ -51,12 +80,6 @@ lean-minilib、leangui）還在 4.36，所以兩版並存：
   `lake new`＋`lake build` 在 ruolean 下以 4.37 執行成功。
 - [x] `scripts/gui-smoke.sh`：改成等到所有回呼出現（最多 120 秒）才關閉視窗；原本固定 13 秒的逾時
   在 debug 組建啟動較慢時會誤判失敗（v1.12 也一樣）。
-
-### v1.15 — Linux GUI（規劃）
-
-- [ ] 在 Linux 建置 leangui 的 Tauri 原生層（WebKitGTK），以 Xvfb 在容器中跑 `scripts/gui-smoke*.sh`
-  （nativert 與 leanffi；leanffi 的 Linux 匯出已在 v1.11 修好）。
-- [ ] `leangui.sh` 的 Linux 路徑（`.so`）。
 
 ### v1.12 — 真實專案（leanai、lean-minilib）✅（2026-12-09 完成）
 
