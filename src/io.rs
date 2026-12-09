@@ -42,7 +42,7 @@ pub unsafe fn finalize_external(o: Obj) {
     }
 }
 
-unsafe fn alloc_external(cls: *const ExternalClass, data: *mut c_void) -> Obj {
+pub(crate) unsafe fn alloc_external(cls: *const ExternalClass, data: *mut c_void) -> Obj {
     let o = alloc_raw(24);
     (o as *mut i32).write(1);
     ((o + 6) as *mut u8).write(0);
@@ -54,34 +54,34 @@ unsafe fn alloc_external(cls: *const ExternalClass, data: *mut c_void) -> Obj {
 
 // ───────────── IO 結果與錯誤 ─────────────
 
-fn ok(v: Obj) -> Obj {
+pub(crate) fn ok(v: Obj) -> Obj {
     unsafe {
         let r = alloc_ctor(0, 1, 0);
         wr(r, 8, v);
         r
     }
 }
-fn ok_unit() -> Obj {
+pub(crate) fn ok_unit() -> Obj {
     ok(box_nat(0))
 }
-fn err(e: Obj) -> Obj {
+pub(crate) fn err(e: Obj) -> Obj {
     unsafe {
         let r = alloc_ctor(1, 1, 0);
         wr(r, 8, e);
         r
     }
 }
-fn mk_str(s: &str) -> Obj {
+pub(crate) fn mk_str(s: &str) -> Obj {
     unsafe { alloc_string(s) }
 }
-fn some(v: Obj) -> Obj {
+pub(crate) fn some(v: Obj) -> Obj {
     unsafe {
         let o = alloc_ctor(1, 1, 0);
         wr(o, 8, v);
         o
     }
 }
-fn pair(a: Obj, b: Obj) -> Obj {
+pub(crate) fn pair(a: Obj, b: Obj) -> Obj {
     unsafe {
         let o = alloc_ctor(0, 2, 0);
         wr(o, 8, a);
@@ -236,7 +236,7 @@ mod libc_errno {
     pub use os::*;
 }
 
-fn io_err_result(e: &std::io::Error, fname: Option<&str>) -> Obj {
+pub(crate) fn io_err_result(e: &std::io::Error, fname: Option<&str>) -> Obj {
     match e.raw_os_error() {
         Some(n) => err(decode_io_error(n, fname)),
         None if e.kind() == std::io::ErrorKind::UnexpectedEof => err(box_nat(17)),
@@ -253,7 +253,7 @@ pub struct Handle {
 unsafe extern "C" fn handle_finalize(p: *mut c_void) {
     drop(Box::from_raw(p as *mut Handle));
 }
-unsafe extern "C" fn no_foreach(_p: *mut c_void, _f: Obj) {}
+pub(crate) unsafe extern "C" fn no_foreach(_p: *mut c_void, _f: Obj) {}
 
 fn handle_class() -> *const ExternalClass {
     struct Cls(*mut ExternalClass);

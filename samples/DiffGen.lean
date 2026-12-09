@@ -188,3 +188,6 @@ def batInts : String :=
 #eval show IO Unit from do
   for t in ["x", "αβ"] do
     emit s!"batExpr_{t}" "batExpr" "str" (batExpr t) [s!"s:{t}"]
+
+#eval show IO Unit from do
+  emit "uvBattery" "uvBattery" "iostr" (← uvBattery "") ["s:"]

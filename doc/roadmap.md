@@ -1,6 +1,6 @@
 # ruolean 版本計劃（Roadmap）
 
-> 更新日期：2026-12-09。基於 v1.8（macOS/Lean 4.36.0/arm64 全綠，Cranelift 0.138，
+> 更新日期：2026-12-09。基於 v1.9（macOS/Lean 4.36.0/arm64 全綠，Cranelift 0.138，
 > 已能以 JIT 執行 leangui 的 GUI 應用）。細節與背景見 `README.md` 的「版本紀錄」與「未完成的項目」。
 
 ## 現況摘要
@@ -10,7 +10,7 @@
   名稱雜湊與 Lean 一致、差分測試框架（469 案例）、try/catch 錯誤攔截（4.36 的 `EST.Out` 語意）、
   macOS Apple arm64（arm64 ABI 與 MAP_JIT 實機驗證通過）、全函式庫 IR 指令完整支援、Init 執行期完整（v1.7），
   並以 `ruolean run --native` 執行 leangui 的 Hello 與 Progress 範例（JSON 協定、背景 Task、主執行緒派送）。
-- **主要缺口**：Init 以外還有 226 個 extern（libuv、kernel/元程式、LLVM、CaDiCaL；見 v1.9–v1.11）；
+- **主要缺口**：Init 以外還有 148 個 extern（kernel/元程式、LLVM、CaDiCaL；見 v1.10–v1.11）；
   只在 macOS arm64 實測（Linux 未驗證）；Task 不支援取消與優先度排程。
 
 ## 里程碑
@@ -34,10 +34,22 @@
 - [ ] `evalConst`、`runInit`、`runModInitCore`、`runMain`（4）：執行期向 JIT 要求編譯並呼叫 Lean 常數。
 - [ ] `CompactedRegion.read/save/free`（3）：olean 區域的讀寫（接 ruolean 的 olean 讀取／新的寫出器）。
 
-### v1.9 — libuv 非同步 IO（規劃）
+### v1.9 — libuv 非同步 IO ✅（2026-12-09 完成）
 
-- [ ] `Std.Internal.*`（73）與 `Std.Net.*`（5）：事件迴圈、TCP/UDP、DNS、計時器、訊號、IP 位址轉換——
-  以 Rust 標準庫實作或連結 libuv；以 Lean 產生的 golden（本機 loopback）驗證。
+- [x] `src/uv.rs`：`Std.Internal.UV.*`（73）與 `Std.Net.*`（5）全部實作——
+  - TCP/UDP：直接用系統呼叫（bind、listen、accept 分開，同 libuv；socket 依位址族延遲建立）；
+    connect/send/recv/accept/shutdown/waitReadable 等回傳 `IO.Promise`，由背景執行緒解決；
+    阻塞操作以 poll 每 50 ms 檢查取消旗標（`cancelRecv`/`cancelAccept` → ECANCELED）。
+  - 計時器、訊號：依 Lean 文件的狀態機（initial/running/finished；`next`/`reset`/`stop`/`cancel`）。
+  - DNS（getaddrinfo/getnameinfo）、IP 位址解析與輸出、`interfaceAddresses`（getifaddrs，含 MAC）。
+  - System：程序資訊、環境變數、uname、passwd/group、rusage、記憶體、hrtime、random 等。
+- [x] 修正（由測試發現）：Lean 在啟動非同步操作後就放掉 socket／計時器的引用——背景執行緒必須持有
+  socket（否則 fd 被關閉 → EBADF），單次計時器與訊號在沒有引用時仍照常觸發（同 libuv 的 handle）。
+- [x] 驗證：差分測試 503 → **504**（`uvBattery`：TCP loopback 收發與 EOF、UDP 與來源位址、單次與重複計時器、
+  DNS、IPv4/IPv6 解析、系統資訊，與 Lean 一致）。訊號：Lean 自己的 `lean` 行程中 `Signal.next` 回傳 EINVAL，
+  無法產生 golden，改以 `tests/run.rs::uv_signal_is_delivered`（對自己送 SIGUSR1）驗證。
+- [x] 全函式庫剩 148 個 extern：LLVM 82、CaDiCaL 46、kernel/元程式 20（v1.10、v1.11）。
+- [x] 版本號 1.9.0。
 
 ### v1.8 — Expr／Level 執行期與小型 Lean 函式 ✅（2026-12-09 完成）
 

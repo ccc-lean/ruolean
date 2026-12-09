@@ -611,3 +611,22 @@ fn string_slice_functions() {
         assert_eq!(f(unsafe { alloc_string("xbc") }), 0);
     });
 }
+
+/// v1.9：Std.Internal.UV 的訊號（Lean 自己的 `lean` 行程無法執行，故不在 golden 中）：對自己送 SIGUSR1。
+#[test]
+fn uv_signal_is_delivered() {
+    let (Some(lib), Some(samples)) = (lib_dir(), samples_olean()) else { return };
+    let bat = samples.with_file_name("Batteries.olean");
+    if !bat.exists() {
+        return;
+    }
+    big(move || {
+        let mut prog = Program::new();
+        prog.add_dir(&lib.join("Init")).expect("Init");
+        let search = ruolean::lower::default_search_path(&[bat.as_path()]);
+        prog.add_olean_with_deps(&bat, &search).expect("Batteries");
+        let c = compile_one(&prog, "sigBattery");
+        let v = io_value(&c, "sigBattery", unsafe { alloc_string("") });
+        assert_eq!(unsafe { string_of(v) }, "signal=true");
+    });
+}

@@ -50,6 +50,7 @@ pub fn lookup(sym: &str) -> Option<usize> {
         .or_else(|| crate::io::lookup(sym))
         .or_else(|| crate::leanrt_std::lookup(sym))
         .or_else(|| crate::expr::lookup(sym))
+        .or_else(|| crate::uv::lookup(sym))
 }
 
 /// 系統 C 函式庫的符號（libm 的 `cos`、`fma` …）；不找 `lean_` 開頭的（那些必須由 ruolean 提供）。

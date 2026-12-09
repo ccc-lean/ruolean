@@ -22,7 +22,19 @@ fn main() {
         let r = unsafe { std::mem::transmute::<usize, extern "C" fn(u64, u64) -> u64>(p)(o, ruolean::rt::box_nat(0)) };
         let tag = unsafe { ruolean::rt::tag_of(r) };
         let v = unsafe { ruolean::rt::rd(r, 8) };
-        println!("{func}({arg:?}) = tag {tag}: {}", if tag == 0 { unsafe { string_of(v) }.to_string() } else { ruolean::rt::io_error_message(r) });
+        // 錯誤：IO.Error 的物件欄位中找字串（說明文字）
+        let msg = if tag == 0 {
+            unsafe { string_of(v) }.to_string()
+        } else {
+            let n = unsafe { ruolean::rt::other_of(v) } as u64;
+            (0..n)
+                .map(|i| unsafe { ruolean::rt::rd(v, 8 + 8 * i) })
+                .filter(|f| !ruolean::rt::is_scalar(*f) && unsafe { ruolean::rt::tag_of(*f) } == ruolean::rt::TAG_STRING)
+                .map(|f| unsafe { string_of(f) }.to_string())
+                .collect::<Vec<_>>()
+                .join(" / ")
+        };
+        println!("{func}({arg:?}) = tag {tag}: {msg}");
         return;
     }
     let r = unsafe { std::mem::transmute::<usize, extern "C" fn(u64) -> u64>(p)(o) };

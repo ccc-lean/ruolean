@@ -1,4 +1,6 @@
 import Std.Sync.Mutex
+import Std.Internal.UV
+import Std.Net.Addr
 import Lean.Util.FindExpr
 import Lean.Util.ReplaceExpr
 import Std.Time.DateTime.Timestamp
@@ -308,3 +310,88 @@ def batExpr (s : String) : String := Id.run do
   return r
 
 end ExprBattery
+
+section UVBattery
+open Std.Internal.UV Std.Net
+
+def await {α : Type} [Nonempty α] (p : IO.Promise α) : IO α := do
+  match ← IO.wait p.result? with
+  | some v => return v
+  | none => throw (IO.userError "promise dropped")
+
+def exceptOk {α : Type} : Except IO.Error α → IO α
+  | .ok v => pure v
+  | .error e => throw e
+
+/-- libuv 介面：TCP/UDP loopback、計時器、訊號、DNS、IP 位址、系統資訊（輸出與機器無關）。 -/
+def uvBattery (_ : String) : IO String := do
+  let mut r := ""
+  -- IP 位址
+  for t in ["127.0.0.1", "10.0.255.7", "256.1.1.1", "::1", "fe80::1:2", "2001:db8::ff00:42:8329", "x"] do
+    let v4 := (IPv4Addr.ofString t).map toString
+    let v6 := (IPv6Addr.ofString t).map toString
+    r := r ++ s!"[{t}:{v4}:{v6}]"
+  -- TCP
+  let lo : SocketAddress := .v4 { addr := (IPv4Addr.ofString "127.0.0.1").get!, port := 0 }
+  let srv ← TCP.Socket.new
+  srv.bind lo
+  srv.listen 16
+  let addr ← srv.getSockName
+  let cli ← TCP.Socket.new
+  let acc ← srv.accept
+  exceptOk (← await (← cli.connect addr))
+  let conn ← exceptOk (← await acc)
+  exceptOk (← await (← cli.send #["hello ".toUTF8, "tcp".toUTF8]))
+  let got ← exceptOk (← await (← conn.recv? 64))
+  exceptOk (← await (← conn.send #[(String.fromUTF8! (got.getD .empty) ++ "!").toUTF8]))
+  let back ← exceptOk (← await (← cli.recv? 64))
+  exceptOk (← await (← cli.shutdown))
+  let eof ← exceptOk (← await (← conn.recv? 64))
+  let peer ← conn.getPeerName
+  r := r ++ s!" tcp={String.fromUTF8! (back.getD .empty)} eof={eof.isNone} peer={peer.ipAddr}"
+  -- UDP
+  let u1 ← UDP.Socket.new
+  let u2 ← UDP.Socket.new
+  u1.bind lo
+  u2.bind lo
+  let a2 ← u2.getSockName
+  let rp ← u2.recv 64
+  exceptOk (← await (← u1.send #["udp!".toUTF8] (some a2)))
+  let (d, src) ← exceptOk (← await rp)
+  r := r ++ s!" udp={String.fromUTF8! d} from={src.map (·.ipAddr)}"
+  -- 計時器
+  let t ← Timer.mk 20 false
+  await (← t.next)
+  let t2 ← Timer.mk 10 true
+  for _ in [0:3] do
+    await (← t2.next)
+  t2.stop
+  r := r ++ " timers=ok"
+  -- 訊號：Lean 自己的 runtime 在 `lean` 行程中 Signal.next 會回傳 EINVAL，無法比對，不列入
+  -- DNS
+  let ips ← exceptOk (← await (← DNS.getAddrInfo "localhost" "" 1))
+  r := r ++ s!" dns={ips.any (toString · == "127.0.0.1")}"
+  -- 系統
+  let pid ← System.osGetPid
+  let h1 ← System.hrtime
+  let h2 ← System.hrtime
+  System.osSetenv "RUOLEAN_UV_T" "v1"
+  let e1 ← System.osGetenv "RUOLEAN_UV_T"
+  System.osUnsetenv "RUOLEAN_UV_T"
+  let e2 ← System.osGetenv "RUOLEAN_UV_T"
+  let un ← System.osUname
+  let rnd ← exceptOk (← await (← System.random 16))
+  r := r ++ s!" pid={pid == (← IO.Process.getPID).toUInt64} hr={decide (h2 ≥ h1)} env={e1}/{e2}"
+  r := r ++ s!" uname={!un.sysname.isEmpty} rnd={rnd.size} cwd={(← System.cwd) == (← IO.currentDir).toString}"
+  return r
+
+end UVBattery
+
+/-- 訊號（只在 ruolean 測試；Lean 自己的 `lean` 行程中 Signal.next 回傳 EINVAL）：對自己送 SIGUSR1。 -/
+def sigBattery (_ : String) : IO String := do
+  let usr1 : Int32 := if System.Platform.isOSX then 30 else 10
+  let sig ← Std.Internal.UV.Signal.mk usr1 false
+  let sp ← sig.next
+  let _ ← IO.Process.output { cmd := "kill", args := #["-USR1", toString (← IO.Process.getPID)] }
+  let n ← await sp
+  return s!"signal={n == usr1.toInt}"
