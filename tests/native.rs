@@ -169,3 +169,65 @@ fn leanffi_lean_h_ownership() {
         }
     }
 }
+
+/// 不需要 GUI 的 leanffi 測試：以 tests/ffi/test_shim.c 建置（CI 可跑）：
+///   cd leanffi && RUOLEAN_FFI_C=../tests/ffi/test_shim.c RUOLEAN_FFI_LIBS= RUOLEAN_FFI_GUI=0 \
+///     CARGO_TARGET_DIR=../target/leanffi-test cargo build
+#[test]
+fn leanffi_lean_h_api_without_gui() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let p = std::env::var("RUOLEAN_TEST_LEANFFI").map(PathBuf::from).unwrap_or_else(|_| {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("target/leanffi-test/debug/libruolean_leanffi.{ext}"))
+    });
+    if !p.exists() {
+        eprintln!("略過：沒有以 test_shim 建置的 leanffi（{}）", p.display());
+        return;
+    }
+    let mut libs = NativeLibs::new();
+    libs.load(p.to_str().unwrap()).unwrap();
+    let mut sym = |n: &str| libs.resolve(n).unwrap_or_else(|| panic!("缺符號 {n}"));
+    unsafe {
+        let concat: extern "C" fn(u64, u64) -> u64 = std::mem::transmute(sym("ruolean_test_concat"));
+        let range: extern "C" fn(usize) -> u64 = std::mem::transmute(sym("ruolean_test_range"));
+        let twice: extern "C" fn(u64, u64) -> u64 = std::mem::transmute(sym("ruolean_test_twice"));
+        let io: extern "C" fn(usize) -> u64 = std::mem::transmute(sym("ruolean_test_io"));
+        let counter: extern "C" fn(usize) -> u64 = std::mem::transmute(sym("ruolean_test_counter"));
+        let counter_get: extern "C" fn(u64) -> usize = std::mem::transmute(sym("ruolean_test_counter_get"));
+        let finalized: extern "C" fn() -> i32 = std::mem::transmute(sym("ruolean_test_finalized"));
+        extern "C" fn add3(x: u64) -> u64 {
+            box_nat(ruolean::rt::unbox(x) + 3)
+        }
+        let live0 = live_objects();
+        for _ in 0..20 {
+            let (a, b) = (ruolean::rt::alloc_string("ab"), ruolean::rt::alloc_string("cd"));
+            let c = concat(a, b);
+            assert_eq!(ruolean::rt::string_of(c), "ab-cd");
+            for o in [a, b, c] {
+                ruolean::rt::rt_dec(o);
+            }
+            let arr = range(5);
+            let xs: Vec<u64> = (0..ruolean::rt::rd(arr, 8)).map(|i| ruolean::rt::unbox(ruolean::rt::rd(arr, 24 + 8 * i))).collect();
+            assert_eq!(xs, vec![0, 1, 2, 3, 4]);
+            ruolean::rt::rt_dec(arr);
+            let f = alloc_closure(add3 as *const () as u64, 1, 0);
+            assert_eq!(ruolean::rt::unbox(twice(f, box_nat(10))), 16);
+            let ok = io(4);
+            assert_eq!(ruolean::rt::tag_of(ok), 0);
+            assert_eq!(ruolean::rt::unbox(ruolean::rt::rd(ok, 8)), 8);
+            ruolean::rt::rt_dec(ok);
+            let er = io(0);
+            assert_eq!(ruolean::rt::tag_of(er), 1);
+            assert_eq!(ruolean::rt::io_error_message(er), "zero");
+            ruolean::rt::rt_dec(er);
+        }
+        let before = finalized();
+        let c = counter(41);
+        assert_eq!(counter_get(c), 41);
+        ruolean::rt::rt_dec(c);
+        assert_eq!(finalized(), before + 1, "外部物件釋放時應呼叫 finalize");
+        if let (Some(a), Some(b)) = (live0, live_objects()) {
+            assert_eq!(b, a, "存活物件數改變：{a} → {b}");
+        }
+    }
+}

@@ -378,7 +378,7 @@ unsafe fn release(root: u64) {
         }
         free_obj(o);
         for &c in &kids {
-            if !is_scalar(c) && drop_ref(c) {
+            if c != 0 && !is_scalar(c) && drop_ref(c) {
                 stack.push(c);
             }
         }
@@ -502,7 +502,7 @@ pub extern "C" fn rt_del(o: u64, at: u64) {
 pub extern "C" fn rt_mark_persistent(o: u64) {
     let mut stack = vec![o];
     while let Some(x) = stack.pop() {
-        if is_scalar(x) {
+        if x == 0 || is_scalar(x) {
             continue;
         }
         unsafe {
@@ -706,18 +706,24 @@ pub fn io_error_message(r: u64) -> String {
 pub struct TaskState {
     value: std::sync::Mutex<Option<u64>>,
     cv: std::sync::Condvar,
+    /// `IO.cancel` 設定；Task 內的 `IO.checkCanceled` 讀取
+    pub canceled: std::sync::atomic::AtomicBool,
 }
 
 /// 建立 Task 物件；`value` 為 Some 時是已完成的 Task（`Task.pure`）。引用計數為 1。
 pub unsafe fn alloc_task(value: Option<u64>) -> u64 {
     let o = alloc_obj(16);
     set_hdr(o, 1, 0, 0, TAG_TASK);
-    let st = Box::new(TaskState { value: std::sync::Mutex::new(value), cv: std::sync::Condvar::new() });
+    let st = Box::new(TaskState {
+        value: std::sync::Mutex::new(value),
+        cv: std::sync::Condvar::new(),
+        canceled: std::sync::atomic::AtomicBool::new(false),
+    });
     wr(o, 8, Box::into_raw(st) as u64);
     o
 }
 
-unsafe fn task_state<'a>(t: u64) -> &'a TaskState {
+pub unsafe fn task_state<'a>(t: u64) -> &'a TaskState {
     &*(rd(t, 8) as *const TaskState)
 }
 

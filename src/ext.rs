@@ -764,29 +764,49 @@ extern "C" fn st_prim_mk_ref(_a: u64, _b: u64, v: u64, _w: u64) -> u64 {
         c
     }
 }
+/// Ref 的值欄位（原子操作）。0（空指標）表示值已被 `take` 取走、尚未放回——
+/// 其他執行緒的 get/take/swap 會等待（同 Lean 執行期對共享 Ref 的作法），`modify`（take＋put）因此不會遺失更新。
+fn ref_cell<'a>(r: u64) -> &'a std::sync::atomic::AtomicU64 {
+    unsafe { &*((r + 8) as *const std::sync::atomic::AtomicU64) }
+}
+/// 等到值不是空的，以 `f` 原子地處理（回傳 Err 表示被別人搶先，重試）。
+fn ref_wait<T>(r: u64, mut f: impl FnMut(&std::sync::atomic::AtomicU64, u64) -> Result<T, ()>) -> T {
+    let cell = ref_cell(r);
+    let mut spins = 0u32;
+    loop {
+        let v = cell.load(std::sync::atomic::Ordering::Acquire);
+        if v != 0 {
+            if let Ok(x) = f(cell, v) {
+                return x;
+            }
+        }
+        spins += 1;
+        if spins > 64 {
+            std::thread::yield_now();
+        }
+    }
+}
 extern "C" fn st_ref_get(_a: u64, _b: u64, r: u64, _w: u64) -> u64 {
-    let v = unsafe { rd(r, 8) };
+    // 取出值的引用：先把格子換成空（避免讀取期間被釋放），inc 後放回
+    let v = st_ref_take(_a, _b, r, _w);
     rt_inc(v, 1);
+    ref_cell(r).store(v, std::sync::atomic::Ordering::Release);
     v
 }
 extern "C" fn st_ref_take(_a: u64, _b: u64, r: u64, _w: u64) -> u64 {
-    // 取出值；cell 保留原值（put 會立即覆寫，期間無人讀取）
-    st_ref_get(_a, _b, r, _w)
+    use std::sync::atomic::Ordering;
+    ref_wait(r, |cell, v| cell.compare_exchange(v, 0, Ordering::AcqRel, Ordering::Relaxed).map(|_| v).map_err(|_| ()))
 }
 extern "C" fn st_ref_put(_a: u64, _b: u64, r: u64, v: u64, _w: u64) -> u64 {
-    unsafe {
-        let old = rd(r, 8);
-        wr(r, 8, v);
+    let old = ref_cell(r).swap(v, std::sync::atomic::Ordering::AcqRel);
+    if old != 0 {
         rt_dec(old);
-        box_nat(0)
     }
+    box_nat(0)
 }
 extern "C" fn st_ref_swap(_a: u64, _b: u64, r: u64, v: u64, _w: u64) -> u64 {
-    unsafe {
-        let old = rd(r, 8);
-        wr(r, 8, v);
-        old
-    }
+    use std::sync::atomic::Ordering;
+    ref_wait(r, |cell, old| cell.compare_exchange(old, v, Ordering::AcqRel, Ordering::Relaxed).map(|_| old).map_err(|_| ()))
 }
 extern "C" fn st_ref_ptr_eq(_a: u64, _b: u64, r1: u64, r2: u64, _w: u64) -> u8 {
     (r1 == r2) as u8

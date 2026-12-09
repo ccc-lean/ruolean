@@ -1,6 +1,6 @@
 # ruolean 版本計劃（Roadmap）
 
-> 更新日期：2026-12-09。基於 v1.10（macOS/Lean 4.36.0/arm64 全綠，Cranelift 0.138，
+> 更新日期：2026-12-09。基於 v1.11（macOS/Lean 4.36.0/arm64 全綠，Cranelift 0.138，
 > 已能以 JIT 執行 leangui 的 GUI 應用）。細節與背景見 `README.md` 的「版本紀錄」與「未完成的項目」。
 
 ## 現況摘要
@@ -11,17 +11,38 @@
   macOS Apple arm64（arm64 ABI 與 MAP_JIT 實機驗證通過）、全函式庫 IR 指令完整支援、Init 執行期完整（v1.7），
   並以 `ruolean run --native` 執行 leangui 的 Hello 與 Progress 範例（JSON 協定、背景 Task、主執行緒派送）。
 - **主要缺口**：ruolean 自己沒有實作的 148 個 extern（kernel、LLVM、CaDiCaL 等）需要 Lean 執行期模式（libleanshared）；
-  只在 macOS arm64 實測（Linux 未驗證）；Task 不支援取消與優先度排程。
+  Linux 已驗證（Docker，v1.11），GUI 只在 macOS 實測；Task 沒有優先度排程（每個 Task 一條執行緒）。
 
 ## 里程碑
 
-### v1.11 — 可攜性（規劃）
+### v1.12 — Linux GUI（規劃）
 
-- [ ] Linux 實測：CI 的 ubuntu 矩陣（Rust 1.97 已修正）push 後確認全綠；本機以 Docker 跑 `cargo test`。
-- [ ] Linux GUI：WebKitGTK 下跑 `scripts/gui-smoke*.sh`（nativert 與 leanffi）。
-- [ ] Linux 上的 Lean 執行期模式（`libleanshared.so`）。
-- [ ] CI 加入 leanffi：以不需 GUI 的測試 shim（`RUOLEAN_FFI_GUI=0`）建置並跑 `tests/native.rs` 的相容層測試。
-- [ ] Task：取消（`IO.cancel`/`checkCanceled`）與執行緒池/優先度；`ST.Prim.Ref` 跨執行緒的原子操作。
+- [ ] 在 Linux 建置 leangui 的 Tauri 原生層（WebKitGTK），以 Xvfb 在容器中跑 `scripts/gui-smoke*.sh`
+  （nativert 與 leanffi；leanffi 的 Linux 匯出已在 v1.11 修好）。
+- [ ] `leangui.sh` 的 Linux 路徑（`.so`）。
+
+### v1.11 — 可攜性：Linux 與並行正確性 ✅（2026-12-09 完成）
+
+- [x] `scripts/linux-test.sh`：在 Docker（官方 rust 映像＋elan 的 Lean 4.36.0）中複製原始碼、建置 samples、
+  `cargo test --release --no-fail-fast`；cargo registry／Lean 工具鏈／target 放在 docker volume 快取。
+  **Linux（aarch64，Rust 1.100.1）上全部測試通過**，含：
+  - 差分測試 506 案例（預設與 `RUOLEAN_LEAN_RUNTIME=1` 兩種模式）
+  - `tests/leanmode.rs`：經 `libleanshared.so` 呼叫 C++ kernel
+  - libuv（TCP/UDP、計時器、訊號）、leanffi（見下）、Init 完整度測試
+- [x] 平台相依的 golden：`tests/golden/samples.<os>.tsv` 依 id 覆蓋。Linux 上只有 `batFloat` 不同——
+  glibc 與 macOS libm 的超越函式在最後一位（1 ULP）不同，Lean 在 Linux 上的輸出亦然（以容器中的 Lean 產生：
+  `RUOLEAN_GEN_LINUX_GOLDEN=1 scripts/linux-test.sh`）。
+- [x] **leanffi 的 Linux 匯出修正**：rustc 以 version script 把 cdylib 中非 Rust 的符號都變成 local，C shim 的函式
+  （例如 `leangui_run_lean`）在 Linux 上無法被 dlsym 找到。改為以 objcopy 把 shim 符號改名，產生同名的 Rust
+  naked 跳板（一個尾跳躍）匯出；macOS 維持 `-exported_symbol`。
+- [x] 不需要 GUI 的 leanffi 測試：`tests/ffi/test_shim.c`（字串、陣列、閉包、IO 結果、外部物件與 finalize）＋
+  `tests/native.rs::leanffi_lean_h_api_without_gui`；CI 新增建置步驟。這個測試找出 leanffi 缺少的
+  `lean_register_external_class`、`lean_internal_panic_overflow`（已補上）。
+- [x] `IO.Ref` 原子化：`take` 把格子換成空（其他執行緒等待），`get`/`swap`/`put` 皆為原子操作——並行的
+  `ref.modify` 不再遺失更新。
+- [x] Task 協作式取消：`IO.cancel` 設定旗標，`IO.checkCanceled` 讀取目前執行緒所在 Task 的旗標。
+- [x] 差分測試 505 → 506（`refCancelBattery`：4 個 Task 各 `modify` 2000 次 → 8000；取消後 Task 結束）。
+- [x] 版本號 1.11.0。
 
 ### v1.10 — Lean 執行期模式（libleanshared）✅（2026-12-09 完成）
 

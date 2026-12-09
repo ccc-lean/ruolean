@@ -17,6 +17,7 @@ fn main() {
     let sources = env::var("RUOLEAN_FFI_C").unwrap_or_else(|_| format!("{leangui}/native/c/leangui_shim.c"));
     let libs = env::var("RUOLEAN_FFI_LIBS")
         .unwrap_or_else(|_| format!("{leangui}/native/target/release=leangui_native"));
+    // RUOLEAN_FFI_LIBS="" 表示不連結其他函式庫
     for v in ["RUOLEAN_FFI_C", "RUOLEAN_FFI_LIBS", "LEAN_INCLUDE", "RUOLEAN_FFI_GUI", "LEANGUI_DIR"] {
         println!("cargo:rerun-if-env-changed={v}");
     }
@@ -27,7 +28,11 @@ fn main() {
     for (i, src) in sources.split(':').filter(|s| !s.is_empty()).enumerate() {
         println!("cargo:rerun-if-changed={src}");
         let obj = out.join(format!("shim{i}.o"));
-        let st = Command::new("cc")
+        let mut cmd = Command::new("cc");
+        if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+            cmd.arg("-mmacosx-version-min=11.0");
+        }
+        let st = cmd
             .args(["-O2", "-fPIC", "-c", "-I", &include, src, "-o"])
             .arg(&obj)
             .status()
@@ -42,20 +47,48 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", out.display());
     // whole-archive：shim 的符號沒有被 Rust 參照，否則會被連結器丟掉
     println!("cargo:rustc-link-lib=static:+whole-archive=ffishim");
-    // cdylib 只匯出 Rust 的符號；把 shim 定義的全域符號（Lean 的 @[extern] 實作）加進匯出清單
+    // cdylib 只匯出 Rust 的符號；把 shim 定義的全域符號（Lean 的 @[extern] 實作）也匯出：
+    // - macOS：加進匯出清單（-exported_symbol）
+    // - Linux：rustc 的 version script 會把非 Rust 符號變成 local，無法從外部加入；改用 objcopy 把 shim 的
+    //   符號改名為 __ruolean_shim_<名>，再產生同名的 Rust naked 跳板（#[no_mangle]，一個尾跳躍）匯出
     let macos = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
     let nm = Command::new("nm").args(["-g", "-P"]).args(&objs).output().expect("執行 nm");
-    for line in String::from_utf8_lossy(&nm.stdout).lines() {
-        let mut it = line.split_whitespace();
-        let (Some(sym), Some(kind)) = (it.next(), it.next()) else { continue };
-        if kind == "T" {
-            if macos {
-                println!("cargo:rustc-cdylib-link-arg=-Wl,-exported_symbol,{sym}");
-            } else {
-                println!("cargo:rustc-cdylib-link-arg=-Wl,--export-dynamic-symbol={sym}");
-            }
+    let syms: Vec<String> = String::from_utf8_lossy(&nm.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let (sym, kind) = (it.next()?, it.next()?);
+            (kind == "T").then(|| sym.to_string())
+        })
+        .collect();
+    let mut tramp = String::new();
+    if macos {
+        for sym in &syms {
+            println!("cargo:rustc-cdylib-link-arg=-Wl,-exported_symbol,{sym}");
         }
+    } else {
+        let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+        let jump = if arch == "aarch64" { "b" } else { "jmp" };
+        for obj in &objs {
+            let mut cmd = Command::new("objcopy");
+            for sym in &syms {
+                cmd.arg(format!("--redefine-sym={sym}=__ruolean_shim_{sym}"));
+            }
+            let st = cmd.arg(obj).status().expect("執行 objcopy");
+            assert!(st.success(), "objcopy 失敗");
+        }
+        for sym in &syms {
+            tramp.push_str(&format!(
+                "extern \"C\" {{ fn __ruolean_shim_{sym}(); }}\n\
+                 #[unsafe(naked)]\n#[no_mangle]\npub extern \"C\" fn {sym}() {{ core::arch::naked_asm!(\"{jump} {{}}\", sym __ruolean_shim_{sym}) }}\n"
+            ));
+        }
+        // objcopy 改過物件檔後重建靜態函式庫
+        let _ = std::fs::remove_file(&lib);
+        let st = Command::new("ar").arg("crs").arg(&lib).args(&objs).status().expect("執行 ar");
+        assert!(st.success(), "ar 失敗");
     }
+    std::fs::write(out.join("trampolines.rs"), tramp).unwrap();
 
     // 2. 專案的其他靜態函式庫
     for spec in libs.split(':').filter(|s| !s.is_empty()) {

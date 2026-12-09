@@ -40,6 +40,12 @@ jobs:
       - name: 建置 samples（產生 Samples.olean）
         run: (cd samples && lake build)
 
+      - name: leanffi（以測試 shim 建置，不需要 GUI）
+        run: |
+          export LEAN_INCLUDE="$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/include"
+          cd leanffi && RUOLEAN_FFI_C="$PWD/../tests/ffi/test_shim.c" RUOLEAN_FFI_LIBS= RUOLEAN_FFI_GUI=0 \
+            CARGO_TARGET_DIR="$PWD/../target/leanffi-test" cargo build
+
       - name: 測試
         run: |
           export LEAN_LIB="$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/lib/lean"

@@ -188,3 +188,26 @@ pub unsafe extern "C" fn lean_panic_fn(dflt: Obj, msg: Obj) -> Obj {
     (vt().dec)(msg as u64, 1);
     dflt
 }
+
+#[no_mangle]
+pub extern "C" fn lean_internal_panic_overflow() -> ! {
+    eprintln!("INTERNAL PANIC: arithmetic overflow");
+    std::process::abort();
+}
+
+/// lean.h 的外部物件類別（與 ruolean 的 `io::ExternalClass` 佈局相同；ruolean 釋放時呼叫 finalize）。
+#[repr(C)]
+pub struct ExternalClass {
+    pub finalize: unsafe extern "C" fn(*mut c_void),
+    pub foreach: unsafe extern "C" fn(*mut c_void, Obj),
+}
+#[no_mangle]
+pub extern "C" fn lean_register_external_class(
+    finalize: unsafe extern "C" fn(*mut c_void),
+    foreach: unsafe extern "C" fn(*mut c_void, Obj),
+) -> *mut ExternalClass {
+    Box::into_raw(Box::new(ExternalClass { finalize, foreach }))
+}
+
+// Linux：C shim 符號的匯出跳板（見 build.rs；macOS 上為空）
+include!(concat!(env!("OUT_DIR"), "/trampolines.rs"));

@@ -11,6 +11,11 @@ use crate::rt::{
     task_done, task_wait, wr,
 };
 
+thread_local! {
+    /// 這條執行緒正在執行的 Task（`IO.checkCanceled` 用）；0 表示不在 Task 中。
+    static CURRENT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Task 執行緒的堆疊大小（非尾遞迴的 Lean 函式可能很深）。
 const STACK: usize = 256 * 1024 * 1024;
 
@@ -21,7 +26,9 @@ pub(crate) fn spawn_task(work: impl FnOnce() -> u64 + Send + 'static) -> u64 {
         rt_inc(t, 1); // 執行緒持有一個引用，完成後放掉
         let tt = t;
         let r = std::thread::Builder::new().stack_size(STACK).spawn(move || {
+            CURRENT.with(|c| c.set(tt));
             let v = work();
+            CURRENT.with(|c| c.set(0));
             task_complete(tt, v);
             rt_dec(tt);
         });
@@ -128,14 +135,18 @@ pub(crate) extern "C" fn io_wait_any(_a: u64, tasks: u64, _h: u64, _w: u64) -> u
     }
 }
 
-/// `IO.cancel`：不支援取消，視為無作用。
-pub(crate) extern "C" fn io_cancel(_a: u64, _t: u64, _w: u64) -> u64 {
+/// `IO.cancel t`：設定取消旗標（協作式：Task 以 `IO.checkCanceled` 檢查後自行結束）。
+pub(crate) extern "C" fn io_cancel(_a: u64, t: u64, _w: u64) -> u64 {
+    if !crate::rt::is_scalar(t) && unsafe { crate::rt::tag_of(t) } == crate::rt::TAG_TASK {
+        unsafe { crate::rt::task_state(t) }.canceled.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     box_nat(0)
 }
 
-/// `IO.checkCanceled`：永遠回傳 false。
+/// `IO.checkCanceled`：目前執行緒的 Task 是否已被取消（不在 Task 中則為 false）。
 pub(crate) extern "C" fn io_check_canceled(_w: u64) -> u8 {
-    0
+    let t = CURRENT.with(|c| c.get());
+    (t != 0 && unsafe { crate::rt::task_state(t) }.canceled.load(std::sync::atomic::Ordering::SeqCst)) as u8
 }
 
 pub(crate) extern "C" fn prio_default() -> u64 {

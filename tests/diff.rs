@@ -265,7 +265,16 @@ fn samples_match_lean_golden() {
     let Some(lib) = lib_dir() else { return };
     let Some(samples) = samples_olean() else { return };
     let golden = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/samples.tsv");
-    let cases = load_cases(&golden);
+    let mut cases = load_cases(&golden);
+    // 平台相依的期望值（例如 libm 超越函式的最後一位）：samples.<os>.tsv 依 id 覆蓋
+    let os_golden = golden.with_file_name(format!("samples.{}.tsv", std::env::consts::OS));
+    if os_golden.exists() {
+        for o in load_cases(&os_golden) {
+            if let Some(c) = cases.iter_mut().find(|c| c.id == o.id) {
+                *c = o;
+            }
+        }
+    }
     assert!(cases.len() > 50, "案例數太少: {}", cases.len());
 
     let child = std::thread::Builder::new()

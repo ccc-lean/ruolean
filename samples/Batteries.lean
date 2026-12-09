@@ -395,3 +395,22 @@ def sigBattery (_ : String) : IO String := do
   let _ ← IO.Process.output { cmd := "kill", args := #["-USR1", toString (← IO.Process.getPID)] }
   let n ← await sp
   return s!"signal={n == usr1.toInt}"
+
+/-- IO.Ref 的並行修改（不可遺失更新）與 Task 的協作式取消。 -/
+def refCancelBattery (_ : String) : IO String := do
+  let r ← IO.mkRef (0 : Nat)
+  let ts ← (List.range 4).mapM fun _ => IO.asTask do
+    for _ in [0:2000] do
+      r.modify (· + 1)
+  for t in ts do
+    let _ ← IO.wait t
+  let worker ← IO.asTask (prio := .dedicated) do
+    let mut n := 0
+    while !(← IO.checkCanceled) do
+      IO.sleep 1
+      n := n + 1
+    return "stopped"
+  IO.sleep 20
+  IO.cancel worker
+  let res ← IO.wait worker
+  return s!"ref={← r.get} cancel={match res with | .ok s => s | .error e => toString e}"
