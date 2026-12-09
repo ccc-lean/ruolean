@@ -1,0 +1,241 @@
+import Std.Sync.Mutex
+import Std.Time.DateTime.Timestamp
+/-! 差分測試的電池函式（由 samples/gen/batteries.py 產生，勿手改）。 -/
+
+def parseInts (s : String) : List Int :=
+  (s.splitOn ",").filterMap fun t => t.trimAscii.toString.toInt?
+
+def bstr (b : Bool) : String := if b then "1" else "0"
+
+/-- Int8：算術、位元、比較、轉換（所有輸入配對）。 -/
+def batInt8 (s : String) : String := Id.run do
+  let xs := (parseInts s).map Int8.ofInt
+  let mut r := ""
+  for x in xs do
+    r := r ++ s!"[{x} {-x} {~~~x} {x.abs} {x.toInt} {x.toFloat.toBits} {x.toFloat32.toBits} " ++ toString x.toInt16 ++ " " ++ toString x.toInt32 ++ " " ++ toString x.toInt64 ++ " " ++ toString x.toISize ++ "]"
+    for y in xs do
+      r := r ++ s!"({x + y} {x - y} {x * y} {x / y} {x % y} {x &&& y} {x ||| y} {x ^^^ y} {x <<< y} {x >>> y} {bstr (x == y)}{bstr (decide (x < y))}{bstr (decide (x ≤ y))})"
+  return r
+
+def batInt8OfNat (s : String) : String :=
+  " ".intercalate ((parseInts s).map fun a => toString (Int8.ofNat a.toNat))
+
+/-- Int16：算術、位元、比較、轉換（所有輸入配對）。 -/
+def batInt16 (s : String) : String := Id.run do
+  let xs := (parseInts s).map Int16.ofInt
+  let mut r := ""
+  for x in xs do
+    r := r ++ s!"[{x} {-x} {~~~x} {x.abs} {x.toInt} {x.toFloat.toBits} {x.toFloat32.toBits} " ++ toString x.toInt8 ++ " " ++ toString x.toInt32 ++ " " ++ toString x.toInt64 ++ " " ++ toString x.toISize ++ "]"
+    for y in xs do
+      r := r ++ s!"({x + y} {x - y} {x * y} {x / y} {x % y} {x &&& y} {x ||| y} {x ^^^ y} {x <<< y} {x >>> y} {bstr (x == y)}{bstr (decide (x < y))}{bstr (decide (x ≤ y))})"
+  return r
+
+def batInt16OfNat (s : String) : String :=
+  " ".intercalate ((parseInts s).map fun a => toString (Int16.ofNat a.toNat))
+
+/-- Int32：算術、位元、比較、轉換（所有輸入配對）。 -/
+def batInt32 (s : String) : String := Id.run do
+  let xs := (parseInts s).map Int32.ofInt
+  let mut r := ""
+  for x in xs do
+    r := r ++ s!"[{x} {-x} {~~~x} {x.abs} {x.toInt} {x.toFloat.toBits} {x.toFloat32.toBits} " ++ toString x.toInt8 ++ " " ++ toString x.toInt16 ++ " " ++ toString x.toInt64 ++ " " ++ toString x.toISize ++ "]"
+    for y in xs do
+      r := r ++ s!"({x + y} {x - y} {x * y} {x / y} {x % y} {x &&& y} {x ||| y} {x ^^^ y} {x <<< y} {x >>> y} {bstr (x == y)}{bstr (decide (x < y))}{bstr (decide (x ≤ y))})"
+  return r
+
+def batInt32OfNat (s : String) : String :=
+  " ".intercalate ((parseInts s).map fun a => toString (Int32.ofNat a.toNat))
+
+/-- Int64：算術、位元、比較、轉換（所有輸入配對）。 -/
+def batInt64 (s : String) : String := Id.run do
+  let xs := (parseInts s).map Int64.ofInt
+  let mut r := ""
+  for x in xs do
+    r := r ++ s!"[{x} {-x} {~~~x} {x.abs} {x.toInt} {x.toFloat.toBits} {x.toFloat32.toBits} " ++ toString x.toInt8 ++ " " ++ toString x.toInt16 ++ " " ++ toString x.toInt32 ++ " " ++ toString x.toISize ++ "]"
+    for y in xs do
+      r := r ++ s!"({x + y} {x - y} {x * y} {x / y} {x % y} {x &&& y} {x ||| y} {x ^^^ y} {x <<< y} {x >>> y} {bstr (x == y)}{bstr (decide (x < y))}{bstr (decide (x ≤ y))})"
+  return r
+
+def batInt64OfNat (s : String) : String :=
+  " ".intercalate ((parseInts s).map fun a => toString (Int64.ofNat a.toNat))
+
+/-- ISize：算術、位元、比較、轉換（所有輸入配對）。 -/
+def batISize (s : String) : String := Id.run do
+  let xs := (parseInts s).map ISize.ofInt
+  let mut r := ""
+  for x in xs do
+    r := r ++ s!"[{x} {-x} {~~~x} {x.abs} {x.toInt} {x.toFloat.toBits} {x.toFloat32.toBits} " ++ toString x.toInt8 ++ " " ++ toString x.toInt16 ++ " " ++ toString x.toInt32 ++ " " ++ toString x.toInt64 ++ "]"
+    for y in xs do
+      r := r ++ s!"({x + y} {x - y} {x * y} {x / y} {x % y} {x &&& y} {x ||| y} {x ^^^ y} {x <<< y} {x >>> y} {bstr (x == y)}{bstr (decide (x < y))}{bstr (decide (x ≤ y))})"
+  return r
+
+def batISizeOfNat (s : String) : String :=
+  " ".intercalate ((parseInts s).map fun a => toString (ISize.ofNat a.toNat))
+
+/-- UInt8：取負、補數、log2、浮點與 BitVec 轉換、Bool 轉換。 -/
+def batUInt8 (s : String) : String := Id.run do
+  let xs := (parseInts s).map fun a => UInt8.ofNat a.toNat
+  let mut r := ""
+  for x in xs do
+    r := r ++ s!"[{x} {-x} {~~~x} {x.log2} {x.toFloat.toBits} {x.toFloat32.toBits} {x.toBitVec.toNat} {(UInt8.ofBitVec x.toBitVec)} {(true.toUInt8)} {(false.toUInt8)}]"
+    for y in xs do
+      r := r ++ s!"({x + y} {x - y} {x * y} {x / y} {x % y} {x &&& y} {x ^^^ y} {x <<< y} {x >>> y} {bstr (decide (x < y))})"
+  return r
+
+/-- UInt16：取負、補數、log2、浮點與 BitVec 轉換、Bool 轉換。 -/
+def batUInt16 (s : String) : String := Id.run do
+  let xs := (parseInts s).map fun a => UInt16.ofNat a.toNat
+  let mut r := ""
+  for x in xs do
+    r := r ++ s!"[{x} {-x} {~~~x} {x.log2} {x.toFloat.toBits} {x.toFloat32.toBits} {x.toBitVec.toNat} {(UInt16.ofBitVec x.toBitVec)} {(true.toUInt16)} {(false.toUInt16)}]"
+    for y in xs do
+      r := r ++ s!"({x + y} {x - y} {x * y} {x / y} {x % y} {x &&& y} {x ^^^ y} {x <<< y} {x >>> y} {bstr (decide (x < y))})"
+  return r
+
+/-- UInt32：取負、補數、log2、浮點與 BitVec 轉換、Bool 轉換。 -/
+def batUInt32 (s : String) : String := Id.run do
+  let xs := (parseInts s).map fun a => UInt32.ofNat a.toNat
+  let mut r := ""
+  for x in xs do
+    r := r ++ s!"[{x} {-x} {~~~x} {x.log2} {x.toFloat.toBits} {x.toFloat32.toBits} {x.toBitVec.toNat} {(UInt32.ofBitVec x.toBitVec)} {(true.toUInt32)} {(false.toUInt32)}]"
+    for y in xs do
+      r := r ++ s!"({x + y} {x - y} {x * y} {x / y} {x % y} {x &&& y} {x ^^^ y} {x <<< y} {x >>> y} {bstr (decide (x < y))})"
+  return r
+
+/-- UInt64：取負、補數、log2、浮點與 BitVec 轉換、Bool 轉換。 -/
+def batUInt64 (s : String) : String := Id.run do
+  let xs := (parseInts s).map fun a => UInt64.ofNat a.toNat
+  let mut r := ""
+  for x in xs do
+    r := r ++ s!"[{x} {-x} {~~~x} {x.log2} {x.toFloat.toBits} {x.toFloat32.toBits} {x.toBitVec.toNat} {(UInt64.ofBitVec x.toBitVec)} {(true.toUInt64)} {(false.toUInt64)}]"
+    for y in xs do
+      r := r ++ s!"({x + y} {x - y} {x * y} {x / y} {x % y} {x &&& y} {x ^^^ y} {x <<< y} {x >>> y} {bstr (decide (x < y))})"
+  return r
+
+/-- USize：取負、補數、log2、浮點與 BitVec 轉換、Bool 轉換。 -/
+def batUSize (s : String) : String := Id.run do
+  let xs := (parseInts s).map fun a => USize.ofNat a.toNat
+  let mut r := ""
+  for x in xs do
+    r := r ++ s!"[{x} {-x} {~~~x} {x.log2} {x.toFloat.toBits} {x.toFloat32.toBits} {x.toBitVec.toNat} {(USize.ofBitVec x.toBitVec)} {(true.toUSize)} {(false.toUSize)}]"
+    for y in xs do
+      r := r ++ s!"({x + y} {x - y} {x * y} {x / y} {x % y} {x &&& y} {x ^^^ y} {x <<< y} {x >>> y} {bstr (decide (x < y))})"
+  return r
+
+/-- Float：超越函式、捨入、分類、比較、轉換、frExp/scaleB（以 toBits 比對位元）。 -/
+def batFloat (s : String) : String := Id.run do
+  let base := (parseInts s).map fun a => Float.ofInt a / 7.0
+  let xs := base ++ [0.0 / 0.0, 1.0 / 0.0, -1.0 / 0.0, -0.0]
+  let mut r := ""
+  for x in xs do
+    let fs := [x.sin, x.cos, x.tan, x.asin, x.acos, x.atan, x.sinh, x.cosh, x.tanh, x.asinh, x.acosh,
+      x.atanh, x.exp, x.exp2, x.log, x.log2, x.log10, x.sqrt, x.cbrt, x.abs, x.ceil, x.floor, x.round,
+      Float.ofBits x.toBits, x.scaleB 3, x.scaleB (-5)]
+    r := r ++ "[" ++ " ".intercalate (fs.map fun f => toString f.toBits)
+    r := r ++ s!" {bstr x.isNaN}{bstr x.isInf}{bstr x.isFinite} {x.toUInt8} {x.toUInt16} {x.toUInt32} {x.toUInt64} {x.toUSize}"
+    r := r ++ s!" {x.toInt8} {x.toInt16} {x.toInt32} {x.toInt64} {x.toISize} {x.frExp.1.toBits},{x.frExp.2}"
+    r := r ++ s!" {x.toFloat32.toBits} {(x.toFloat32.frExp).1.toBits},{(x.toFloat32.frExp).2}]"
+    for y in xs do
+      r := r ++ s!"({(x.atan2 y).toBits} {(x.pow y).toBits} {(Float.fma x y 1.5).toBits} {bstr (x < y)}{bstr (x ≤ y)}{bstr (x == y)} {(max x y).toBits} {(min x y).toBits})"
+  return r
+
+/-- Int：四種除法、natAbs、toNat、negSucc、非負判斷（含大整數）。 -/
+def batInt (s : String) : String := Id.run do
+  let xs := parseInts s
+  let mut r := ""
+  for x in xs do
+    r := r ++ s!"[{x.natAbs} {x.toNat} {Int.negSucc x.natAbs} {bstr (decide (0 ≤ x))} {-x}]"
+    for y in xs do
+      r := r ++ s!"({x / y} {x % y} {x.tdiv y} {x.tmod y} {x.fdiv y} {x.fmod y} {x * y} {x - y} {bstr (decide (x < y))})"
+  return r
+
+/-- Nat：gcd、log2、pred、位元運算與移位、比較（含大數）。 -/
+def batNat (s : String) : String := Id.run do
+  let xs := (parseInts s).map Int.toNat
+  let mut r := ""
+  for x in xs do
+    r := r ++ s!"[{x.log2} {x.pred} {x.succ} {x >>> 3} {x <<< 70}]"
+    for y in xs do
+      r := r ++ s!"({x.gcd y} {x / y} {x % y} {x &&& y} {x ||| y} {x ^^^ y} {x - y} {x >>> (y % 130)} {bstr (x == y)}{bstr (decide (x < y))}{bstr (decide (x ≤ y))})"
+  return r
+
+/-- ByteArray 與 FloatArray。 -/
+def batArrays (s : String) : String := Id.run do
+  let b := s.toUTF8
+  let b2 := (b.push 65).set! 0 66
+  let c := b.copySlice 1 (ByteArray.mk #[1, 2, 3, 4, 5]) 2 3
+  let mut r := s!"{b.size} {b.toList} {b2.toList} {c.toList} {b.extract 1 4 |>.toList} {bstr (b == b2)} {bstr (b == b)}"
+  r := r ++ s!" {b2.get! 0} {(String.fromUTF8? b).getD "?"} {bstr (String.fromUTF8? (ByteArray.mk #[255, 0])).isSome}"
+  let f := (FloatArray.mk #[1.5, 2.5]).push 3.25 |>.set! 0 9.0
+  r := r ++ s!" {f.size} {f.toList.map Float.toBits} {(f.get! 2).toBits}"
+  return r
+
+/-- 字串：位置、前後綴、裁切、Substring 等（含多位元組字元）。 -/
+def batString (s : String) : String := Id.run do
+  let ss := s.toRawSubstring
+  let mut r := s!"{s.length} {s.capitalize} {s.trimAscii} {bstr (s.any Char.isDigit)} {bstr (s.contains 'é')}"
+  r := r ++ s!" {s.drop 2} {s.dropEnd 2} {s.front} {s.back} {bstr ("ab".isPrefixOf s)} {s.toList.length}"
+  r := r ++ s!" {ss.drop 1} {ss.takeWhile (· != ' ')} {ss.front} {bstr ss.isEmpty} {ss.toString.length}"
+  r := r ++ s!" {String.join ["x", s, "y"]} {"-".intercalate [s, s]} {s.toUpper} {s.toLower}"
+  r := r ++ s!" {bstr (s < "m")} {bstr (s == s ++ "")} {s.hash} {(s.splitOn " ").length}"
+  return r
+
+/-- IO：Handle、檔案系統、metadata、readDir、錯誤訊息、行程、Promise、setStdout（輸出與路徑無關）。 -/
+def ioBattery (dir : String) : IO String := do
+  let d : System.FilePath := dir
+  if ← d.pathExists then IO.FS.removeDirAll d
+  IO.FS.createDirAll (d / "sub")
+  let f := d / "a.txt"
+  IO.FS.withFile f .write fun h => do
+    h.putStrLn "第一行 line1"
+    h.putStr "line2\nline3"
+    h.flush
+  let mut r := ""
+  IO.FS.withFile f .read fun h => do
+    let l1 ← h.getLine
+    let l2 ← h.getLine
+    let rest ← h.read 100
+    pure ()
+  let lines ← IO.FS.lines f
+  r := r ++ s!"lines={lines.toList} "
+  let h ← IO.FS.Handle.mk f .read
+  let l1 ← h.getLine
+  let bytes ← h.read 3
+  r := r ++ s!"l1={l1.trimAscii} bytes={bytes.toList} "
+  let md ← f.metadata
+  r := r ++ s!"size={md.byteSize} type={repr md.type} "
+  IO.FS.writeFile (d / "b.txt") "bbb"
+  IO.FS.rename (d / "b.txt") (d / "c.txt")
+  let names := ((← d.readDir).map (·.fileName)).qsort (· < ·)
+  r := r ++ s!"dir={names.toList} "
+  IO.FS.removeFile (d / "c.txt")
+  r := r ++ s!"exists={← (d / "c.txt").pathExists} isDir={← (d / "sub").isDir} "
+  try
+    let _ ← IO.FS.readFile (d / "missing.txt")
+  catch e =>
+    r := r ++ s!"err={(toString e).replace dir "D"} "
+  let out ← IO.Process.output { cmd := "sh", args := #["-c", "echo out; echo err 1>&2; exit 3"] }
+  r := r ++ s!"proc={out.exitCode} {out.stdout.trimAscii} {out.stderr.trimAscii} "
+  let p ← IO.Promise.new
+  p.resolve (42 : Nat)
+  r := r ++ s!"promise={p.result?.get} "
+  let buf ← IO.mkRef ({} : IO.FS.Stream.Buffer)
+  let _ ← IO.FS.withIsolatedStreams (pure ())
+  let (captured, _) ← IO.FS.withIsolatedStreams (do IO.println "captured!"; pure 1)
+  r := r ++ s!"isolated={captured.trimAscii} "
+  let _ := buf
+  IO.FS.removeDirAll d
+  r := r ++ s!"cleaned={!(← d.pathExists)}"
+  return r
+
+/-- Std 同步原語：4 個 Task 以 Mutex 保護的計數器各加 1000 次；Condvar 搭配旗標；Timestamp.now。 -/
+def syncBattery (_ : String) : IO String := do
+  let m ← Std.Mutex.new (0 : Nat)
+  let ts ← (List.range 4).mapM fun _ => IO.asTask do
+    for _ in [0:1000] do
+      m.atomically (modify (· + 1))
+  for t in ts do
+    let _ ← IO.wait t
+  let total ← m.atomically get
+  let now ← Std.Time.Timestamp.now
+  return s!"total={total} nowPositive={decide (now.toSecondsSinceUnixEpoch.val > 1700000000)}"

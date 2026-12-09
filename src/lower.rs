@@ -39,6 +39,13 @@ pub struct Program {
     decls: HashMap<Name, Entry>,
     /// 已載入的 olean（正規化路徑），避免重複載入
     loaded: HashSet<std::path::PathBuf>,
+    /// 各模組的 `.olean`（`@[export]` 屬性在這裡，`.ir` 沒有）
+    olean_paths: Vec<std::path::PathBuf>,
+    /// C 符號 → 帶 `@[export 符號]` 的宣告（第一次需要時才讀取）
+    exports: std::sync::OnceLock<HashMap<String, Name>>,
+    /// 在不同模組重複定義的名稱（例如兩個執行檔的 `main` 模組各自的私有特化）；
+    /// 真正的程式不會同時載入它們，全函式庫檢查時分開報告。
+    duplicates: HashSet<Name>,
 }
 
 struct Entry {
@@ -65,7 +72,28 @@ impl Program {
         }
         let src = ir_source(path);
         let olean = Olean::open(&src).map_err(|e| format!("{}: {e}", src.display()))?;
+        self.olean_paths.push(path.to_path_buf());
         self.index(olean, &src)
+    }
+
+    /// `@[extern "sym"]` 的另一端：帶 `@[export sym]` 的 Lean 宣告（Lean 用這種方式打破模組循環，
+    /// 例如 `Lean.Meta.whnf` ↔ `Lean.Meta.whnfImp`）。第一次呼叫時讀取所有模組的 export 屬性。
+    pub fn export_target(&self, sym: &str) -> Option<&Name> {
+        let map = self.exports.get_or_init(|| {
+            let mut m = HashMap::new();
+            for p in &self.olean_paths {
+                let Ok(o) = Olean::open(p) else { continue };
+                if let Ok(es) = crate::module::export_entries(&o) {
+                    for (decl, sym) in es {
+                        if self.decls.contains_key(&decl) {
+                            m.insert(sym, decl);
+                        }
+                    }
+                }
+            }
+            m
+        });
+        map.get(sym)
     }
 
     /// 把一個已開啟的模組檔案加入索引。
@@ -82,6 +110,9 @@ impl Program {
             let (name, is_extern) = crate::ir::decl_name(&olean, a).map_err(err)?;
             // `.olean` 的 extern 多半只是 `.ir` 本體的簽名；有原生實作時一律優先
             let native = !is_extern && from_ir && ext::lookup(&name.to_string()).is_some();
+            if self.decls.get(&name).is_some_and(|e| e.file != file) {
+                self.duplicates.insert(name.clone());
+            }
             self.decls.insert(name, Entry { file, addr: a, native, decl: std::sync::OnceLock::new() });
         }
         self.files.push(olean);
@@ -124,6 +155,7 @@ impl Program {
         for (key, p) in order {
             if self.loaded.insert(key.clone()) {
                 let olean = opened.remove(&key).expect("已開啟");
+                self.olean_paths.push(p.clone());
                 self.index(olean, &ir_source(&p))?;
             }
         }
@@ -140,6 +172,11 @@ impl Program {
             total += self.add_olean(f)?;
         }
         Ok(total)
+    }
+
+    /// 在多個模組重複定義的名稱。
+    pub fn duplicates(&self) -> &HashSet<Name> {
+        &self.duplicates
     }
 
     /// 取得宣告（第一次取用時解碼）。解碼失敗時回傳 None；要錯誤訊息用 [`Program::try_get`]。
@@ -180,6 +217,77 @@ impl Program {
             .and_then(|e| crate::ir::extern_symbol(&self.files[e.file], e.addr).ok().flatten())
             .unwrap_or_else(|| n.to_string())
     }
+}
+
+/// extern 宣告的實作位址：ruolean 的原生實作 → lean.h 的 inline 函式（依 `@[extern "…"]`
+/// 的 C 符號名，見 `leanrt`）→ 系統 C 函式庫（libm 等）。
+pub fn extern_impl(prog: &Program, n: &Name) -> Option<usize> {
+    extern_impl_abi(prog, n).map(|(p, _)| p)
+}
+
+/// 同 [`extern_impl`]，另外回傳實作是否為 C ABI（lean.h／C 函式庫／leanrt 的 C 命名函式）：
+/// Lean 的 C 介面會去掉 `◾` 與 `void`（世界）參數，呼叫時必須照做；ruolean 的原生實作則照 IR 簽名。
+pub fn extern_impl_abi(prog: &Program, n: &Name) -> Option<(usize, bool)> {
+    if let Some(p) = ext::lookup(&n.to_string()) {
+        return Some((p, false));
+    }
+    let sym = prog.extern_symbol(n);
+    crate::leanrt::lookup(&sym)
+        .or_else(|| crate::leanrt::libc_lookup(&sym))
+        .map(|p| (p, true))
+}
+
+/// C ABI 的參數（去掉 `◾` 與 `void`）。
+fn c_abi_params(params: &[Param]) -> Vec<Param> {
+    params.iter().filter(|p| !matches!(p.ty, IrType::Irrelevant | IrType::Void)).cloned().collect()
+}
+
+/// C ABI 的簽名：去掉 `◾`/`void` 參數；回傳 `void` 時沒有回傳值。
+fn c_signature(module: &JITModule, params: &[Param], result: &IrType) -> Result<Signature, String> {
+    let mut sig = signature(module, &c_abi_params(params), &IrType::Object)?;
+    sig.returns.clear();
+    if !matches!(result, IrType::Void) {
+        sig.returns = signature(module, &[], result)?.returns;
+    }
+    Ok(sig)
+}
+
+/// 定義 C ABI extern 的轉接函式：IR 簽名進、去掉 `◾`/`void` 後呼叫 C 實作。
+fn define_c_adapter(
+    module: &mut JITModule,
+    ctx: &mut Context,
+    fbctx: &mut FunctionBuilderContext,
+    params: &[Param],
+    result: &IrType,
+    id: FuncId,
+    target: FuncId,
+) -> Result<(), String> {
+    ctx.func.signature = signature(module, params, result)?;
+    {
+        let mut fb = FunctionBuilder::new(&mut ctx.func, fbctx);
+        let entry = fb.create_block();
+        fb.append_block_params_for_function_params(entry);
+        fb.switch_to_block(entry);
+        let vals: Vec<Value> = fb.block_params(entry).to_vec();
+        let args: Vec<Value> = params
+            .iter()
+            .zip(vals)
+            .filter(|(p, _)| !matches!(p.ty, IrType::Irrelevant | IrType::Void))
+            .map(|(_, v)| v)
+            .collect();
+        let fr = module.declare_func_in_func(target, fb.func);
+        let call = fb.ins().call(fr, &args);
+        let r = match fb.inst_results(call).first() {
+            Some(v) => *v,
+            None => fb.ins().iconst(types::I64, 1), // void → 裝箱的 0
+        };
+        fb.ins().return_(&[r]);
+        fb.seal_all_blocks();
+        fb.finalize(module.target_config());
+    }
+    module.define_function(id, ctx).map_err(|e| format!("C 轉接函式: {e:?}"))?;
+    module.clear_context(ctx);
+    Ok(())
 }
 
 /// 可內聯快速路徑的 Nat 運算。
@@ -838,9 +946,12 @@ impl<'a, 'b> Lower<'a, 'b> {
                 self.emit_inc(v, *n);
                 self.lower_body(b)
             }
-            FnBody::Dec { x, b, .. } => {
+            FnBody::Dec { x, n, b, .. } => {
+                // `dec x n`：減 n 次（原本只減一次）
                 let v = self.use_var(*x);
-                self.emit_dec(v);
+                for _ in 0..(*n).max(1) {
+                    self.emit_dec(v);
+                }
                 self.lower_body(b)
             }
             FnBody::Del { x, b } => {
@@ -1259,6 +1370,8 @@ fn compile_with(
     let mut seen: HashSet<Name> = HashSet::new();
     let mut queue: VecDeque<Name> = roots.iter().cloned().collect();
     let mut missing: Vec<String> = Vec::new();
+    // extern → 帶對應 `@[export]` 的 Lean 宣告（直接用它的編譯結果）
+    let mut aliases: HashMap<Name, Name> = HashMap::new();
     while let Some(n) = queue.pop_front() {
         if !seen.insert(n.clone()) {
             continue;
@@ -1266,8 +1379,14 @@ fn compile_with(
         let decl = prog.try_get(&n)?.ok_or_else(|| format!("找不到 IR 宣告: {n}"))?;
         match &decl.kind {
             DeclKind::Extern => {
-                if ext::lookup(&n.to_string()).is_none() && !native.contains_key(&n.to_string()) {
-                    missing.push(n.to_string());
+                if extern_impl(prog, &n).is_none() && !native.contains_key(&n.to_string()) {
+                    match prog.export_target(&prog.extern_symbol(&n)) {
+                        Some(t) => {
+                            aliases.insert(n.clone(), t.clone());
+                            queue.push_back(t.clone());
+                        }
+                        None => missing.push(n.to_string()),
+                    }
                 }
             }
             DeclKind::Fn(body) => {
@@ -1285,8 +1404,9 @@ fn compile_with(
         .iter()
         .filter(|n| {
             matches!(prog.get(n).map(|d| &d.kind), Some(DeclKind::Extern))
-                && ext::lookup(&n.to_string()).is_none()
+                && extern_impl(prog, n).is_none()
                 && !native.contains_key(&n.to_string())
+                && !aliases.contains_key(n)
         })
         .cloned()
         .collect();
@@ -1305,17 +1425,26 @@ fn compile_with(
         jb.symbol(format!("rt:{}", h.name), h.ptr as *const u8);
     }
     let mut externs: HashMap<Name, usize> = HashMap::new();
+    // C ABI 且有 ◾/void 參數的 extern：經轉接函式呼叫
+    let mut cabi: HashSet<Name> = HashSet::new();
     for n in &order {
-        if prog.get(n).is_some_and(|d| matches!(d.kind, DeclKind::Extern)) && !stubs.contains(n) {
+        let Some(d) = prog.get(n) else { continue };
+        if matches!(d.kind, DeclKind::Extern) && !stubs.contains(n) && !aliases.contains_key(n) {
             // 優先使用內建實作，其次 dylib（dlsym）的符號位址
-            let p = match ext::lookup(&n.to_string()) {
-                Some(p) => p,
-                None => *native
-                    .get(&n.to_string())
-                    .ok_or_else(|| format!("缺少外部函式實作: {n}"))?,
+            let (p, c) = match extern_impl_abi(prog, n) {
+                Some(pc) => pc,
+                None => (
+                    *native.get(&n.to_string()).ok_or_else(|| format!("缺少外部函式實作: {n}"))?,
+                    false,
+                ),
             };
-            jb.symbol(format!("ext:{n}"), p as *const u8);
-            externs.insert(n.clone(), p);
+            if c && d.params.iter().any(|p| matches!(p.ty, IrType::Irrelevant | IrType::Void)) {
+                jb.symbol(format!("cext:{n}"), p as *const u8);
+                cabi.insert(n.clone());
+            } else {
+                jb.symbol(format!("ext:{n}"), p as *const u8);
+                externs.insert(n.clone(), p);
+            }
         }
     }
     let mut module = JITModule::new(jb);
@@ -1337,13 +1466,27 @@ fn compile_with(
     }
     let mut fns: HashMap<Name, FuncId> = HashMap::new();
     let mut bodies: HashMap<Name, FuncId> = HashMap::new();
+    let mut cimports: HashMap<Name, FuncId> = HashMap::new();
     for n in &order {
+        if aliases.contains_key(n) {
+            continue;
+        }
         let decl = prog.get(n).expect("已檢查");
         let sig = signature(&module, &decl.params, &decl.result)?;
         let id = match &decl.kind {
             DeclKind::Extern if stubs.contains(n) => module
                 .declare_function(&format!("stub:{n}"), Linkage::Local, &sig)
                 .map_err(|e| e.to_string())?,
+            DeclKind::Extern if cabi.contains(n) => {
+                let csig = c_signature(&module, &decl.params, &decl.result)?;
+                let cid = module
+                    .declare_function(&format!("cext:{n}"), Linkage::Import, &csig)
+                    .map_err(|e| e.to_string())?;
+                cimports.insert(n.clone(), cid);
+                module
+                    .declare_function(&format!("adapt:{n}"), Linkage::Local, &sig)
+                    .map_err(|e| e.to_string())?
+            }
             DeclKind::Extern => module
                 .declare_function(&format!("ext:{n}"), Linkage::Import, &sig)
                 .map_err(|e| e.to_string())?,
@@ -1363,6 +1506,11 @@ fn compile_with(
         fns.insert(n.clone(), id);
     }
 
+    for (n, t) in &aliases {
+        let id = *fns.get(t).ok_or_else(|| format!("export 目標未宣告: {t}"))?;
+        fns.insert(n.clone(), id);
+    }
+
     // 4. 定義函式本體
     let shared = Shared {
         prog,
@@ -1375,6 +1523,10 @@ fn compile_with(
         let decl = prog.get(n).expect("已檢查");
         if stubs.contains(n) {
             define_stub(&mut module, &mut ctx, &mut fbctx, n, &decl.params, &decl.result, fns[n], &rts)?;
+            continue;
+        }
+        if let Some(cid) = cimports.get(n) {
+            define_c_adapter(&mut module, &mut ctx, &mut fbctx, &decl.params, &decl.result, fns[n], *cid)?;
             continue;
         }
         let DeclKind::Fn(body) = &decl.kind else { continue };
@@ -1402,6 +1554,118 @@ fn compile_with(
     Ok(Compiled { module, fns, externs })
 }
 
+/// 降階檢查：對 `names` 中每個有本體的宣告執行完整的降階與 Cranelift 程式碼生成
+///（不 finalize、不執行），回傳失敗的宣告與錯誤訊息。被呼叫者只宣告為未解析的匯入，
+/// 不需要可達性分析，可以逐塊檢查整個函式庫。
+pub fn check_lowering(prog: &Program, names: &[Name]) -> Vec<(Name, String)> {
+    let mut errors = Vec::new();
+    let isa = {
+        let mut flags = settings::builder();
+        flags.set("use_colocated_libcalls", "false").expect("flag");
+        flags.set("is_pic", "false").expect("flag");
+        cranelift_native::builder().expect("isa").finish(settings::Flags::new(flags)).expect("isa")
+    };
+    let jb = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+    let mut module = JITModule::new(jb);
+    let helpers = rt_helpers();
+    let mut rts: HashMap<&'static str, FuncId> = HashMap::new();
+    for h in &helpers {
+        let mut sig = module.make_signature();
+        sig.params.extend(h.params.iter().map(|t| AbiParam::new(*t)));
+        sig.returns.extend(h.ret.iter().map(|t| AbiParam::new(*t)));
+        rts.insert(h.name, module.declare_function(&format!("rt:{}", h.name), Linkage::Import, &sig).expect("rt"));
+    }
+    // 宣告：要檢查的宣告（Local）與它們的直接被呼叫者（Import）
+    let mut fns: HashMap<Name, FuncId> = HashMap::new();
+    let mut bodies: Vec<(Name, FuncId, Option<FuncId>)> = Vec::new();
+    let declare = |module: &mut JITModule, fns: &mut HashMap<Name, FuncId>, n: &Name, local: bool| -> Result<Option<FuncId>, String> {
+        if fns.contains_key(n) && !local {
+            return Ok(None);
+        }
+        let d = prog.try_get(n)?.ok_or_else(|| format!("找不到 IR 宣告: {n}"))?;
+        let sig = signature(module, &d.params, &d.result)?;
+        let is_fn = matches!(d.kind, DeclKind::Fn(_));
+        if local && is_fn {
+            let id = module.declare_function(&format!("fn:{n}"), Linkage::Local, &sig).map_err(|e| e.to_string())?;
+            fns.insert(n.clone(), id);
+            if d.params.is_empty() {
+                let bid = module.declare_function(&format!("body:{n}"), Linkage::Local, &sig).map_err(|e| e.to_string())?;
+                return Ok(Some(bid));
+            }
+            return Ok(Some(id));
+        }
+        let id = module.declare_function(&format!("imp:{n}"), Linkage::Import, &sig).map_err(|e| e.to_string())?;
+        fns.insert(n.clone(), id);
+        Ok(None)
+    };
+    for n in names {
+        match prog.try_get(n) {
+            Ok(Some(d)) if matches!(d.kind, DeclKind::Fn(_)) => {}
+            Ok(_) => continue,
+            Err(e) => {
+                errors.push((n.clone(), e));
+                continue;
+            }
+        }
+        match declare(&mut module, &mut fns, n, true) {
+            Ok(Some(bid)) => {
+                let id = fns[n];
+                bodies.push((n.clone(), bid, (bid != id).then_some(id)));
+            }
+            Ok(None) => {}
+            Err(e) => errors.push((n.clone(), e)),
+        }
+    }
+    let mut bad: HashSet<Name> = HashSet::new();
+    for (n, _, _) in &bodies {
+        let Some(DeclKind::Fn(body)) = prog.get(n).map(|d| &d.kind) else { continue };
+        let mut cs = Vec::new();
+        callees(body, &mut cs);
+        for c in cs {
+            if let Err(e) = declare(&mut module, &mut fns, &c, false) {
+                errors.push((n.clone(), format!("被呼叫者 {c}: {e}")));
+                bad.insert(n.clone());
+            }
+        }
+    }
+    let shared = Shared { prog, fns: &fns, rts: &rts };
+    let mut ctx = module.make_context();
+    let mut fbctx = FunctionBuilderContext::new();
+    for (n, bid, getter) in &bodies {
+        if bad.contains(n) {
+            continue;
+        }
+        let d = prog.get(n).expect("已檢查");
+        let DeclKind::Fn(body) = &d.kind else { continue };
+        let r = define_body(&mut module, &mut ctx, &mut fbctx, &shared, n, &d.params, &d.result, body, *bid, getter.is_some())
+            .and_then(|_| match getter {
+                Some(g) => define_getter(&mut module, &mut ctx, &mut fbctx, &shared, &d.result, *g, *bid),
+                None => Ok(()),
+            });
+        if let Err(e) = r {
+            module.clear_context(&mut ctx);
+            errors.push((n.clone(), e));
+        }
+    }
+    unsafe { module.free_memory() };
+    errors
+}
+
+/// 程式中所有 extern 宣告（含有原生實作而當作 extern 的）裡，沒有內建實作的名稱。
+pub fn missing_externs(prog: &Program) -> Vec<Name> {
+    let mut v: Vec<Name> = prog
+        .names()
+        .into_iter()
+        .filter(|n| {
+            prog.get(n).is_some_and(|d| matches!(d.kind, DeclKind::Extern))
+                && extern_impl(prog, n).is_none()
+                && prog.export_target(&prog.extern_symbol(n)).is_none()
+        })
+        .collect();
+    v.sort_by_key(|n| n.to_string());
+    v
+}
+
 /// 回傳從 `roots` 可達、但尚未實作的外部函式名稱（不編譯）。
 pub fn unimplemented_externs(prog: &Program, roots: &[Name]) -> Vec<String> {
     let mut seen: HashSet<Name> = HashSet::new();
@@ -1417,8 +1681,11 @@ pub fn unimplemented_externs(prog: &Program, roots: &[Name]) -> Vec<String> {
         };
         match &decl.kind {
             DeclKind::Extern => {
-                if ext::lookup(&n.to_string()).is_none() {
-                    missing.push(n.to_string());
+                if extern_impl(prog, &n).is_none() {
+                    match prog.export_target(&prog.extern_symbol(&n)) {
+                        Some(t) => queue.push_back(t.clone()),
+                        None => missing.push(n.to_string()),
+                    }
                 }
             }
             DeclKind::Fn(body) => {

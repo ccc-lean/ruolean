@@ -41,6 +41,7 @@ fn run(args: &[String]) -> ExitCode {
         [_, cmd, rest @ ..] if cmd == "run" && rest.len() >= 2 => run_entry(rest),
         [_, cmd, rest @ ..] if cmd == "check" && rest.len() >= 2 => check_roots(rest),
         [_, cmd, dir] if cmd == "coverage" => coverage(Path::new(dir)),
+        [_, cmd, dir] if cmd == "full-check" => full_check(Path::new(dir)),
         _ => return usage(),
     };
     match result {
@@ -332,6 +333,61 @@ fn check_roots(args: &[String]) -> AnyResult {
 }
 
 /// 統計目錄中「有本體的函式」各自缺少哪些外部函式，並列出最常見的缺口。
+/// 全函式庫檢查：每個有本體的宣告都做降階與程式碼生成（不執行），並列出沒有實作的 extern。
+fn full_check(dir: &Path) -> AnyResult {
+    use ruolean::lower::{check_lowering, missing_externs, Program};
+    use std::collections::BTreeMap;
+    let mut prog = Program::new();
+    prog.add_dir(dir)?;
+    let mut names = prog.names();
+    names.sort_by_key(|n| n.to_string());
+    let t0 = std::time::Instant::now();
+    let mut errors = Vec::new();
+    for chunk in names.chunks(4000) {
+        errors.extend(check_lowering(&prog, chunk));
+    }
+    // 名稱在多個模組重複定義（不同執行檔的 main 模組）造成的錯誤另計
+    let dups = prog.duplicates();
+    let touches_dup = |n: &ruolean::name::Name| -> bool {
+        if dups.contains(n) {
+            return true;
+        }
+        let Some(ruolean::ir::DeclKind::Fn(body)) = prog.get(n).map(|d| &d.kind) else { return false };
+        let mut cs = Vec::new();
+        ruolean::lower::callees_pub(body, &mut cs);
+        cs.iter().any(|c| dups.contains(c))
+    };
+    let (collide, errors): (Vec<_>, Vec<_>) = errors.into_iter().partition(|(n, _)| touches_dup(n));
+    if !dups.is_empty() {
+        println!("跨模組重複的名稱: {}（其中 {} 個因此無法一起降階；真正的程式不會同時載入）", dups.len(), collide.len());
+    }
+    let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+    for (n, e) in &errors {
+        // 錯誤訊息去掉函式名前綴後分類
+        let k = e.split_once(": ").map(|x| x.1).unwrap_or(e).chars().take(80).collect::<String>();
+        *kinds.entry(k).or_insert(0) += 1;
+        if std::env::var_os("RUOLEAN_VERBOSE").is_some() {
+            eprintln!("{n}: {e}");
+        }
+    }
+    let missing = missing_externs(&prog);
+    println!("宣告: {}；降階失敗: {}（{:?}）", names.len(), errors.len(), t0.elapsed());
+    for (k, c) in &kinds {
+        println!("  {c:>6}  {k}");
+    }
+    println!("沒有實作的 extern: {}", missing.len());
+    if std::env::var_os("RUOLEAN_VERBOSE").is_some() {
+        for m in &missing {
+            println!("  {m} -> {}", prog.extern_symbol(m));
+        }
+    }
+    if errors.is_empty() && missing.is_empty() {
+        Ok(())
+    } else {
+        Err("全函式庫檢查未通過".into())
+    }
+}
+
 fn coverage(dir: &Path) -> AnyResult {
     use ruolean::lower::{unimplemented_externs, Program};
     use ruolean::name::Name;

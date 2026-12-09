@@ -398,7 +398,7 @@ dependencies = [
 
 [[package]]
 name = "ruolean"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -408,6 +408,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "indexmap",
  "num-bigint",
+ "num-integer",
  "num-traits",
 ]
 

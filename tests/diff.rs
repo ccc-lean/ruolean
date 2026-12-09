@@ -149,13 +149,16 @@ unsafe fn call(p: *const u8, args: &[Av], kind: &str) -> Result<u64, f64> {
         };
         return Ok(u64_ret);
     }
-    let u: Vec<u64> = args
+    let mut u: Vec<u64> = args
         .iter()
         .map(|a| match a {
             Av::U(x) => *x,
             Av::F(_) => panic!("此簽名不支援 Float 參數"),
         })
         .collect();
+    if kind == "iostr" {
+        u.push(ruolean::rt::box_nat(0)); // IO 的世界參數
+    }
     Ok(match u.len() {
         0 => std::mem::transmute::<usize, extern "C" fn() -> u64>(addr)(),
         1 => std::mem::transmute::<usize, extern "C" fn(u64) -> u64>(addr)(u[0]),
@@ -182,6 +185,14 @@ unsafe fn render(kind: &str, r: Result<u64, f64>) -> String {
         // Float32 位元（UInt32 的十進位表示）
         ("f32bits", Ok(v)) => v.to_string(),
         ("str", Ok(o)) => string_of(o).to_string(),
+        // IO String：EST.Out ok 的值；error 時標示
+        ("iostr", Ok(o)) => {
+            if ruolean::rt::tag_of(o) == 0 {
+                string_of(ruolean::rt::rd(o, 8)).to_string()
+            } else {
+                format!("<IO 錯誤: {}>", ruolean::rt::io_error_message(o))
+            }
+        }
         ("liststr", Ok(o)) => {
             let xs: Vec<String> = list_elems(o).into_iter().map(|e| string_of(e).to_string()).collect();
             format!("[{}]", xs.join(", "))
@@ -256,6 +267,13 @@ fn samples_match_lean_golden() {
             let mut prog = Program::new();
             prog.add_dir(&lib.join("Init")).expect("Init");
             prog.add_olean(&samples).expect("Samples");
+            // 電池函式（v1.7）：與 Samples.olean 同目錄
+            let bat = samples.with_file_name("Batteries.olean");
+            if bat.exists() {
+                // Batteries 匯入 Std（Mutex、Time）：依 import 自動載入
+                let search = ruolean::lower::default_search_path(&[bat.as_path()]);
+                prog.add_olean_with_deps(&bat, &search).expect("Batteries");
+            }
 
             let mut funcs: Vec<String> = cases.iter().map(|c| c.func.clone()).collect();
             funcs.sort();

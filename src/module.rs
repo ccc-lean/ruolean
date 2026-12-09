@@ -120,3 +120,19 @@ pub fn imports_and_ir_entries(olean: &Olean) -> Result<(Vec<Name>, Option<u64>)>
     }
     Ok((imports, ir))
 }
+
+/// `@[export sym]` 屬性：(宣告名, C 符號名)。在 `.olean` 的 `Lean.exportAttr` 擴充中。
+pub fn export_entries(olean: &Olean) -> Result<Vec<(Name, String)>> {
+    let root = olean.root_addr();
+    for pair in olean.array(olean.field(root, 4)?)? {
+        if read_name(olean, olean.field(pair, 0)?)?.to_string() != "Lean.exportAttr" {
+            continue;
+        }
+        return olean
+            .array(olean.field(pair, 1)?)?
+            .into_iter()
+            .map(|e| Ok((read_name(olean, olean.field(e, 0)?)?, read_name(olean, olean.field(e, 1)?)?.to_string())))
+            .collect();
+    }
+    Ok(Vec::new())
+}

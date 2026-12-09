@@ -6,7 +6,7 @@
 
 use crate::rt::*;
 use num_traits::ToPrimitive;
-use std::io::BufRead;
+
 
 use num_bigint::BigUint;
 
@@ -467,8 +467,13 @@ extern "C" fn f32_to_i32(a: f32) -> u32 {
 extern "C" fn f32_to_i64(a: f32) -> u64 {
     a as i64 as u64
 }
+/// 標準 NaN（同 Float.toBits：所有 NaN 在邏輯模型中相等）。
 extern "C" fn f32_to_bits(a: f32) -> u32 {
-    a.to_bits()
+    if a.is_nan() {
+        0x7FC0_0000
+    } else {
+        a.to_bits()
+    }
 }
 extern "C" fn f32_of_bits(a: u32) -> f32 {
     f32::from_bits(a)
@@ -1046,53 +1051,6 @@ pub unsafe fn io_ok(v: u64, _w: u64) -> u64 {
     r
 }
 
-unsafe fn mk_stream(put: u64, get_line: u64) -> u64 {
-    // IO.FS.Stream 欄位：flush, read, write, getLine, putStr, isTty
-    let s = alloc_ctor(0, 6, 0);
-    wr(s, 8, box_nat(0));
-    wr(s, 16, box_nat(0));
-    wr(s, 24, box_nat(0));
-    wr(s, 32, get_line);
-    wr(s, 40, put);
-    wr(s, 48, box_nat(0));
-    s
-}
-
-extern "C" fn rust_stdout_put(s: u64, w: u64) -> u64 {
-    write_stdout(unsafe { string_of(s) });
-    rt_dec(s);
-    unsafe { io_ok(box_nat(0), w) }
-}
-extern "C" fn rust_stderr_put(s: u64, w: u64) -> u64 {
-    eprint!("{}", unsafe { string_of(s) });
-    rt_dec(s);
-    unsafe { io_ok(box_nat(0), w) }
-}
-extern "C" fn rust_stdin_get_line(w: u64) -> u64 {
-    let mut line = String::new();
-    let _ = std::io::stdin().lock().read_line(&mut line);
-    unsafe { io_ok(alloc_string(&line), w) }
-}
-
-extern "C" fn io_get_stdout(_w: u64) -> u64 {
-    unsafe {
-        // 4.36：getStdout 直接回傳 Stream（BaseIO 的包裝在編譯後被消去）
-        let put = alloc_closure(rust_stdout_put as *const () as usize as u64, 2, 0);
-        mk_stream(put, box_nat(0))
-    }
-}
-extern "C" fn io_get_stderr(_w: u64) -> u64 {
-    unsafe {
-        let put = alloc_closure(rust_stderr_put as *const () as usize as u64, 2, 0);
-        mk_stream(put, box_nat(0))
-    }
-}
-extern "C" fn io_get_stdin(_w: u64) -> u64 {
-    unsafe {
-        let get = alloc_closure(rust_stdin_get_line as *const () as usize as u64, 1, 0);
-        mk_stream(box_nat(0), get)
-    }
-}
 /// `IO.FS.Stream.putStrLn strm s w`
 extern "C" fn io_put_str_ln(strm: u64, s: u64, w: u64) -> u64 {
     let put = unsafe { rd(strm, 40) };
@@ -1490,30 +1448,6 @@ extern "C" fn sub_take_right_while_ws(s: u64, begin: u64, i: u64) -> u64 {
 }
 
 
-/// `IO.Error.toString e`（e 為 owned）：userError 回傳訊息；其他錯誤顯示建構子與欄位。
-extern "C" fn io_error_to_string(e: u64) -> u64 {
-    let text = unsafe {
-        if tag_of(e) == 18 && other_of(e) == 1 {
-            string_of(rd(e, 8)).to_string()
-        } else {
-            let fields: Vec<String> = (0..other_of(e) as u64)
-                .map(|i| {
-                    let f = rd(e, 8 + 8 * i);
-                    if is_scalar(f) {
-                        unbox(f).to_string()
-                    } else if tag_of(f) == TAG_STRING {
-                        string_of(f).to_string()
-                    } else {
-                        "_".to_string()
-                    }
-                })
-                .collect();
-            format!("<IO 錯誤 tag={}>({})", tag_of(e), fields.join(", "))
-        }
-    };
-    rt_dec(e);
-    unsafe { alloc_string(&text) }
-}
 
 // ───────────────────── 查表 ─────────────────────
 
@@ -1675,9 +1609,9 @@ pub fn lookup(name: &str) -> Option<usize> {
         "List.lengthTRAux._redArg" => list_length_aux as *const () as usize,
         "List.toArrayImpl" => list_to_array as *const () as usize,
         "List.toArrayAux" => list_to_array_aux as *const () as usize,
-        "IO.getStdout" => io_get_stdout as *const () as usize,
-        "IO.getStderr" => io_get_stderr as *const () as usize,
-        "IO.getStdin" => io_get_stdin as *const () as usize,
+        "IO.getStdout" => crate::io::get_stdout as *const () as usize,
+        "IO.getStderr" => crate::io::get_stderr as *const () as usize,
+        "IO.getStdin" => crate::io::get_stdin as *const () as usize,
         "IO.FS.Stream.putStrLn" => io_put_str_ln as *const () as usize,
         "Array.empty" | "Array.mkArray0" => arr_empty_t as *const () as usize,
         "Array.empty._closed_0" => arr_empty_closed as *const () as usize,
@@ -1691,7 +1625,6 @@ pub fn lookup(name: &str) -> Option<usize> {
         "Lean.Name.mkStr4" => name_mk_str4 as *const () as usize,
         "Lean.Name.mkStr5" => name_mk_str5 as *const () as usize,
         "String.toSubstring'" => str_to_substring as *const () as usize,
-        "IO.Error.toString" => io_error_to_string as *const () as usize,
         "List.append" => list_append as *const () as usize,
         "List.length" => list_length_fn as *const () as usize,
         "List.map" => list_map as *const () as usize,

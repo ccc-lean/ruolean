@@ -1,4 +1,5 @@
 import Samples
+import Batteries
 
 /-!
 差分測試的期望值產生器。以 Lean 官方執行環境對每個案例求值，輸出 TSV：
@@ -157,3 +158,29 @@ def main : IO Unit := pure ()
     emit s!"greet_{s.length}_{(s.map fun c => c).length}" "greet" "str" (greet s) [s!"s:{s}"]
   for (s, sep) in [("a.b.c", "."), ("x", "."), ("...", "."), ("a,,b", ",")] do
     emit s!"splitBy_{s.length}_{sep.length}" "splitBy" "liststr" (toString (splitBy s sep)) [s!"s:{s}", s!"s:{sep}"]
+
+-- v1.7：電池函式（Batteries.lean），覆蓋 lean.h inline 與執行期原語
+def batInts : String :=
+  "0,1,-1,2,-2,3,7,-7,100,-100,127,-128,128,-129,255,256,1000,-1000,32767,-32768,65535,65536," ++
+  "2147483647,-2147483648,4294967295,4294967296,9223372036854775807,-9223372036854775808," ++
+  "18446744073709551615,18446744073709551616,123456789012345678901234567890,-98765432109876543210"
+
+#eval show IO Unit from do
+  let fs : List (String × (String → String)) := [
+    ("batInt8", batInt8), ("batInt16", batInt16), ("batInt32", batInt32), ("batInt64", batInt64), ("batISize", batISize),
+    ("batInt8OfNat", batInt8OfNat), ("batInt16OfNat", batInt16OfNat), ("batInt32OfNat", batInt32OfNat),
+    ("batInt64OfNat", batInt64OfNat), ("batISizeOfNat", batISizeOfNat),
+    ("batUInt8", batUInt8), ("batUInt16", batUInt16), ("batUInt32", batUInt32), ("batUInt64", batUInt64), ("batUSize", batUSize),
+    ("batFloat", batFloat), ("batInt", batInt), ("batNat", batNat)]
+  for (n, f) in fs do
+    emit n n "str" (f batInts) [s!"s:{batInts}"]
+  for (t, i) in ["héllo wörld 123", "  Abc  ", "", "日本語テキスト", "ab cd", "x"].zipIdx do
+    emit s!"batString_{i}" "batString" "str" (batString t) [s!"s:{t}"]
+    emit s!"batArrays_{i}" "batArrays" "str" (batArrays t) [s!"s:{t}"]
+
+#eval show IO Unit from do
+  let dir := "/tmp/ruolean-iobattery"
+  emit "ioBattery" "ioBattery" "iostr" (← ioBattery dir) [s!"s:{dir}"]
+
+#eval show IO Unit from do
+  emit "syncBattery" "syncBattery" "iostr" (← syncBattery "") ["s:"]

@@ -15,6 +15,14 @@ fn main() {
     let c = compile(&prog, &[parse_name(&func)]).unwrap_or_else(|e| panic!("{func}: {e}"));
     let p = c.entry(&parse_name(&func)).expect("entry") as usize;
     let o = unsafe { alloc_string(&arg) };
+    if std::env::var_os("IO").is_some() {
+        // IO String：傳入世界參數，取出 EST.Out 的值
+        let r = unsafe { std::mem::transmute::<usize, extern "C" fn(u64, u64) -> u64>(p)(o, ruolean::rt::box_nat(0)) };
+        let tag = unsafe { ruolean::rt::tag_of(r) };
+        let v = unsafe { ruolean::rt::rd(r, 8) };
+        println!("{func}({arg:?}) = tag {tag}: {}", if tag == 0 { unsafe { string_of(v) }.to_string() } else { ruolean::rt::io_error_message(r) });
+        return;
+    }
     let r = unsafe { std::mem::transmute::<usize, extern "C" fn(u64) -> u64>(p)(o) };
     if is_scalar(r) {
         println!("{func}({arg:?}) = 純量 {}", r >> 1);

@@ -286,15 +286,24 @@ fn io_main_runs_and_returns_ok() {
     });
 }
 
+/// v1.7：Init 的每個 extern 都有實作（原生、lean.h inline、leanrt 或 libm），
+/// 每個有本體的宣告都能降階並產生機器碼。
+/// debug 組建約 95 秒，預設只在 release 執行（`cargo test --release`）；debug 用 `-- --ignored`。
 #[test]
-fn missing_extern_is_reported_at_compile_time() {
-    let Some(prog) = program() else { return };
+#[cfg_attr(debug_assertions, ignore)]
+fn init_is_fully_supported() {
+    let Some(lib) = lib_dir() else { return };
     big(move || {
-        let err = match compile(&prog, &[parse_name("IO.FS.Handle.mk")]) {
-            Ok(_) => panic!("應該回報缺少的外部函式"),
-            Err(e) => e,
-        };
-        assert!(err.contains("IO.FS.Handle.mk"), "{err}");
+        let mut prog = Program::new();
+        prog.add_dir(&lib.join("Init")).expect("Init");
+        let missing = ruolean::lower::missing_externs(&prog);
+        assert!(missing.is_empty(), "沒有實作的 extern: {missing:?}");
+        let names = prog.names();
+        let mut errors = Vec::new();
+        for chunk in names.chunks(4000) {
+            errors.extend(ruolean::lower::check_lowering(&prog, chunk));
+        }
+        assert!(errors.is_empty(), "降階失敗: {:?}", &errors[..errors.len().min(5)]);
     });
 }
 

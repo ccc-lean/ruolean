@@ -1,6 +1,6 @@
 [package]
 name = "ruolean"
-version = "1.6.0"
+version = "1.7.0"
 edition = "2021"
 description = "讀取（之後執行）Lean 4 的 .olean 檔案"
 
@@ -15,6 +15,7 @@ hashbrown = "0.17"
 indexmap = "2"
 num-bigint = "0.4"
 num-traits = "0.2"
+num-integer = "0.1"
 
 [profile.release]
 debug = false

@@ -1,6 +1,6 @@
 # ruolean 版本計劃（Roadmap）
 
-> 更新日期：2026-12-09。基於 v1.6（macOS/Lean 4.36.0/arm64 全綠，Cranelift 0.138，
+> 更新日期：2026-12-09。基於 v1.7（macOS/Lean 4.36.0/arm64 全綠，Cranelift 0.138，
 > 已能以 JIT 執行 leangui 的 GUI 應用）。細節與背景見 `README.md` 的「版本紀錄」與「未完成的項目」。
 
 ## 現況摘要
@@ -8,20 +8,67 @@
 - **已達成**：olean 讀取（含 mpz）、Name/ModuleData 解碼、Lean 4.36 IR 解碼與顯示、IR → Cranelift 降階與 JIT、
   執行期物件模型（引用計數、錯誤旗標）、核心 extern 原生實作（Nat/大數/UInt/Float/String/Array/List/IO/Name）、
   名稱雜湊與 Lean 一致、差分測試框架（469 案例）、try/catch 錯誤攔截（4.36 的 `EST.Out` 語意）、
-  macOS Apple arm64（arm64 ABI 與 MAP_JIT 實機驗證通過），
+  macOS Apple arm64（arm64 ABI 與 MAP_JIT 實機驗證通過）、全函式庫 IR 指令完整支援、Init 執行期完整（v1.7），
   並以 `ruolean run --native` 執行 leangui 的 Hello 與 Progress 範例（JSON 協定、背景 Task、主執行緒派送）。
-- **主要缺口**：只在 macOS arm64 實測（Linux 未驗證）；JIT 執行速度約為 leanc -O3 的 1/1.6（v1.6 基準）；
-  Task 不支援取消與優先度排程；`Struct`/`Union` 未支援。
+- **主要缺口**：Init 以外還有 253 個 extern（Lean 的 C++ kernel、Expr 工具、libuv、LLVM、CaDiCaL；見 v1.8）；
+  只在 macOS arm64 實測（Linux 未驗證）；Task 不支援取消與優先度排程。
 
 ## 里程碑
 
-### v1.7 — 可攜性（規劃）
+### v1.9 — 可攜性（規劃）
 
 - [ ] Linux 實測：CI 的 ubuntu 矩陣（Rust 1.97 已修正）push 後確認全綠；本機以 Docker 跑 `cargo test`。
 - [ ] Linux GUI：WebKitGTK 下跑 `scripts/gui-smoke*.sh`（nativert 與 leanffi）。
 - [ ] CI 加入 leanffi：以不需 GUI 的測試 shim（`RUOLEAN_FFI_GUI=0`）建置並跑 `tests/native.rs` 的相容層測試。
 - [ ] Task：取消（`IO.cancel`/`checkCanceled`）與執行緒池/優先度；`ST.Prim.Ref` 跨執行緒的原子操作。
-- [ ] `Struct`/`Union`（視 olean 是否出現）。
+
+### v1.8 — 其餘 extern（規劃）
+
+v1.7 之後全函式庫還有 253 個 extern 沒有實作，全部是 Lean 以 C/C++ 寫的子系統：
+
+| 群組 | 數量 | 內容 | 做法 |
+|---|---|---|---|
+| `Lean.Expr`、`Lean.Level` | 22 | instantiate/abstract、loose bvar、相等與排序、`mkData` 雜湊位元佈局 | 在 Rust 依 Lean 的 C++ 實作移植；以 Lean 產生的 golden 比對 |
+| `Lean.Kernel`、`_private.Lean`（Environment） | 13 | 核心型別檢查（addDecl、whnf、isDefEq）、evalConst、runInit、IR 匯出 | 移植 C++ kernel（大）；evalConst 可接 ruolean 的 JIT |
+| `Lean.Dynlib`、`Lean.CompactedRegion` | 6 | 載入原生函式庫、olean 區域 | dlopen；CompactedRegion 接 ruolean 的 olean 讀取 |
+| `Std.Internal`、`Std.Net` | 78 | libuv 非同步 IO（TCP/UDP/DNS/計時器/訊號） | 以 Rust 標準庫或連結 libuv 實作 |
+| `Lean.LLVM` | 82 | LLVM C API 綁定（Lean 的 LLVM 後端） | 需連結 LLVM；`hasLLVMBackend` 回傳 false 時不會被呼叫 |
+| `Lean.Cadical` | 46 | CaDiCaL SAT solver 綁定（`bv_decide`） | 需連結 CaDiCaL |
+
+### v1.7 — 完整的 IR 支援 ✅（2026-12-09 完成）
+
+目標：工具鏈內所有 .olean/.ir 的 IR 指令都能執行，Init 的執行期完整。
+
+| 範圍 | 宣告 | 降階失敗 | 沒有實作的 extern |
+|---|---|---|---|
+| Init | 38,568 | 0 | 413 → **0** |
+| 整個函式庫（Init/Std/Lean/Lake） | 420,888 | 0 | 758 → 253（見 v1.8） |
+
+- [x] `ruolean full-check <目錄>`：對每個有本體的宣告做完整降階與 Cranelift 程式碼生成（不執行）、列出沒有實作的
+  extern（`RUOLEAN_VERBOSE=1` 列出名稱與 C 符號）；`lower::check_lowering`、`lower::missing_externs`。
+  跨模組重複的名稱（例如 `LeanIR` 與 `LakeMain` 兩個執行檔的 main 模組）另計，不算失敗。
+- [x] IR 指令逐一稽核：修正 `dec x n` 只減一次；`Struct`/`Union` 型別在 4.36 的 IR 中不出現（全函式庫 0 次）。
+- [x] **leanrt**（`build.rs`）：自動把 lean.h 的約 590 個 `static inline` 函式包成 `ruolean_inl_*` 編進 ruolean，
+  JIT 依 `@[extern "…"]` 的 C 符號名找到它們——Int8..ISize、UInt、Float 轉換、ByteArray、字串位置等直接使用
+  Lean 自己的實作；它們呼叫的 72 個執行期函式（大數 Nat/Int、字串與陣列慢速路徑、Thunk、Task、mimalloc
+  介面）在 `src/leanrt.rs` 以 Rust 實作，未實作者由自動產生的弱符號 stub 回報錯誤（目前 0 個）。
+- [x] **C ABI 轉接**：Lean 的 C 介面去掉 `◾` 與 `void`（世界）參數；C 實作的 extern 經 JIT 產生的轉接函式呼叫。
+- [x] `src/leanrt_fns.rs`：Float（toBits 回傳標準 NaN，同 4.36 的邏輯模型）、ByteArray/FloatArray、
+  Nat（gcd/log2/powMod）、String/Slice/Substring、Name.beq、ShareCommon、dbg*、平台資訊等。
+- [x] `src/io.rs`：檔案 Handle（lean.h 相容的外部物件，`lean_register_external_class`）、檔案系統、metadata、
+  readDir、errno → `IO.Error`（Lean 的建構子佈局）、行程（spawn/wait/kill/takeStdin）、Promise、
+  完整的標準串流（含 flush/read/write/isTty）與 `IO.setStdout` 等。
+- [x] `src/leanrt_std.rs`：`Std.Mutex`/遞迴鎖/讀寫鎖/條件變數、`Timestamp.now`、`ByteSlice.beq`、
+  Lean shell 與 FFI 設定查詢、建置資訊。
+- [x] **`@[export]` 別名**：Lean 以 `@[extern "sym"]` + 另一模組的 `@[export sym]` 打破模組循環
+  （`Lean.Meta.whnf` ↔ `whnfImp` 等 40 個）；讀 `.olean` 的 `Lean.exportAttr`，extern 直接使用目標宣告的編譯結果。
+- [x] 移除近似的手寫原生版本（`IO.FS.readFile`、`IO.Error.toString`），改用 Lean 本身的實作（錯誤訊息與 Lean 相同）。
+- [x] 驗證：差分測試 469 → **501**（全數與 Lean 一致）。新增 31 個「電池」案例（`samples/Batteries.lean`，
+  由 `samples/gen/batteries.py` 產生），每個在執行期輸入上跑一整族運算：Int8..ISize 與 UInt8..USize 的所有運算
+  與轉換、Float 的超越函式與轉換（位元級）、Int/Nat（含 30 位數大數）、String/Substring、ByteArray/FloatArray、
+  IO（檔案、目錄、錯誤訊息、子行程、Promise、串流隔離）、Mutex＋Task；期望值約 1 MB，由 Lean 產生。
+  `tests/run.rs::init_is_fully_supported`（release 預設執行）鎖定 Init 0 缺口、0 降階失敗。
+- [x] 版本號 1.7.0。
 
 ### v1.6 — 效能 ✅（2026-12-09 完成）
 

@@ -122,6 +122,8 @@ pub const TAG_STRING: u8 = 249;
 pub const TAG_MPZ: u8 = 250;
 /// Task 物件（與 lean.h 的 LeanTask 相同編號）；欄位 @8 是 `Box<TaskState>` 的指標。
 pub const TAG_TASK: u8 = 252;
+/// Thunk 物件（lean.h 的 LeanThunk）。
+pub const TAG_THUNK: u8 = 251;
 const PREFIX: usize = 8;
 pub const MAX_SMALL_NAT: u64 = (1u64 << 63) - 1;
 
@@ -341,6 +343,17 @@ unsafe fn release(root: u64) {
             for i in 0..rd(o, 8) {
                 kids.push(rd(o, 24 + 8 * i));
             }
+        } else if tag == crate::io::TAG_EXTERNAL {
+            // 外部物件：執行類別的 finalize（例如關閉檔案）
+            crate::io::finalize_external(o);
+        } else if tag == TAG_THUNK {
+            // lean.h 的 Thunk：值 @8、閉包 @16（未計算/已計算時其中一個為 0）
+            for off in [8, 16] {
+                let k = rd(o, off);
+                if k != 0 {
+                    kids.push(k);
+                }
+            }
         } else if tag == TAG_TASK {
             // 最後一個引用：工作執行緒已結束（它持有一個引用），取出結果值
             let st = Box::from_raw(rd(o, 8) as *mut TaskState);
@@ -461,6 +474,13 @@ pub extern "C" fn rt_mark_persistent(o: u64) {
             } else if tag == TAG_ARRAY {
                 for i in 0..rd(x, 8) {
                     stack.push(rd(x, 24 + 8 * i));
+                }
+            } else if tag == TAG_THUNK {
+                for off in [8, 16] {
+                    let k = rd(x, off);
+                    if k != 0 {
+                        stack.push(k);
+                    }
                 }
             }
         }

@@ -179,6 +179,7 @@ pub const TAG_SARRAY: u8 = 248;
 
 pub unsafe fn alloc_byte_array(bytes: &[u8]) -> u64 {
     let o = alloc_ctor_raw(TAG_SARRAY, 24 + bytes.len());
+    ((o + 6) as *mut u8).write(1); // m_other = 元素大小（lean_sarray_elem_size）
     wr(o, 8, bytes.len() as u64);
     wr(o, 16, bytes.len() as u64);
     std::ptr::copy_nonoverlapping(bytes.as_ptr(), (o + 24) as *mut u8, bytes.len());

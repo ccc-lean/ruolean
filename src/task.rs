@@ -15,7 +15,7 @@ use crate::rt::{
 const STACK: usize = 256 * 1024 * 1024;
 
 /// 在新執行緒執行 `work`，其結果成為新 Task 的值。回傳 Task（引用計數 1，歸呼叫端）。
-fn spawn_task(work: impl FnOnce() -> u64 + Send + 'static) -> u64 {
+pub(crate) fn spawn_task(work: impl FnOnce() -> u64 + Send + 'static) -> u64 {
     unsafe {
         let t = alloc_task(None);
         rt_inc(t, 1); // 執行緒持有一個引用，完成後放掉
@@ -33,7 +33,7 @@ fn spawn_task(work: impl FnOnce() -> u64 + Send + 'static) -> u64 {
 }
 
 /// 取得 Task 的結果並放掉 Task 的引用（擁有 t）；回傳值歸呼叫端。
-unsafe fn get_own(t: u64) -> u64 {
+pub(crate) unsafe fn get_own(t: u64) -> u64 {
     let v = task_wait(t);
     rt_inc(v, 1);
     rt_dec(t);
@@ -154,17 +154,6 @@ pub(crate) extern "C" fn io_sleep(ms: u32, _w: u64) -> u64 {
     box_nat(0)
 }
 
-/// `IO.FS.readFile (fname : @& FilePath) : IO String`（FilePath 是包著 String 的結構，執行期即 String）
-pub(crate) extern "C" fn io_fs_read_file(path: u64, w: u64) -> u64 {
-    let p = unsafe { string_of(path) }.to_string();
-    match std::fs::read(&p) {
-        Ok(bytes) => match String::from_utf8(bytes) {
-            Ok(s) => unsafe { crate::ext::io_ok(crate::rt::alloc_string(&s), w) },
-            Err(_) => crate::rt::io_error_result(&format!("{p}: 檔案內容不是有效的 UTF-8"), 1),
-        },
-        Err(e) => crate::rt::io_error_result(&format!("{p}: {e}"), 1),
-    }
-}
 
 /// 單調時鐘的起點（行程內第一次取用時）。
 fn mono_origin() -> std::time::Instant {
@@ -218,7 +207,6 @@ pub(crate) fn lookup(name: &str) -> Option<usize> {
         "IO.getEnv" => io_get_env as *const () as usize,
         "IO.monoMsNow" => io_mono_ms_now as *const () as usize,
         "IO.monoNanosNow" => io_mono_nanos_now as *const () as usize,
-        "IO.FS.readFile" => io_fs_read_file as *const () as usize,
         _ => return None,
     })
 }

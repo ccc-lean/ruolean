@@ -5,8 +5,12 @@
 
 pub mod ext;
 pub mod hash;
+pub mod io;
 pub mod ir;
 pub mod jit;
+pub mod leanrt;
+pub mod leanrt_fns;
+pub mod leanrt_std;
 pub mod lower;
 pub mod module;
 pub mod name;

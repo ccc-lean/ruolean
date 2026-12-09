@@ -37,7 +37,7 @@ fn dump(o: &Olean, addr: u64, depth: usize) {
         }
         Ok(Obj::Array(a)) => {
             println!("{pad}陣列 {} 個", a.len());
-            for (i, f) in a.iter().take(4).enumerate() {
+            for f in a.iter().take(4) {
                 dump(o, *f, depth + 1);
             }
         }
