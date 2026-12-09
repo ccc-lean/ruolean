@@ -3,6 +3,9 @@ use ruolean::name::parse_name;
 use ruolean::rt::{alloc_string, is_scalar, string_of};
 
 fn main() {
+    if std::env::var("RUOLEAN_LEAN_RUNTIME").as_deref() == Ok("1") {
+        ruolean::leanmode::enable().expect("Lean 執行期模式");
+    }
     let lib = std::env::args().nth(1).expect("lib");
     let func = std::env::args().nth(2).expect("func");
     let arg = std::env::args().nth(3).expect("arg");

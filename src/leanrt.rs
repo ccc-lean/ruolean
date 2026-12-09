@@ -543,17 +543,29 @@ pub unsafe extern "C" fn lean_thunk_get_core(t: Obj) -> Obj {
 /// ruolean 的 Task（見 `task.rs`）：等待並回傳借用的結果。
 #[no_mangle]
 pub unsafe extern "C" fn lean_task_get(t: Obj) -> Obj {
+    if crate::leanmode::enabled() {
+        return (crate::leanmode::rt().task_get)(t);
+    }
     task_wait(t)
 }
 #[no_mangle]
-pub extern "C" fn lean_task_spawn_core(c: Obj, _prio: u32, _keep: bool) -> Obj {
+pub extern "C" fn lean_task_spawn_core(c: Obj, prio: u32, keep: bool) -> Obj {
+    if crate::leanmode::enabled() {
+        return unsafe { (crate::leanmode::rt().task_spawn_core)(c, prio, keep) };
+    }
     crate::task::spawn_task(move || apply_vec(c, &[box_nat(0)]))
 }
 #[no_mangle]
-pub extern "C" fn lean_task_map_core(f: Obj, t: Obj, _prio: u32, _sync: bool, _keep: bool) -> Obj {
+pub extern "C" fn lean_task_map_core(f: Obj, t: Obj, prio: u32, sync: bool, keep: bool) -> Obj {
+    if crate::leanmode::enabled() {
+        return unsafe { (crate::leanmode::rt().task_map_core)(f, t, prio, sync, keep) };
+    }
     crate::task::spawn_task(move || unsafe { apply_vec(f, &[crate::task::get_own(t)]) })
 }
 #[no_mangle]
-pub extern "C" fn lean_task_bind_core(x: Obj, f: Obj, _prio: u32, _sync: bool, _keep: bool) -> Obj {
+pub extern "C" fn lean_task_bind_core(x: Obj, f: Obj, prio: u32, sync: bool, keep: bool) -> Obj {
+    if crate::leanmode::enabled() {
+        return unsafe { (crate::leanmode::rt().task_bind_core)(x, f, prio, sync, keep) };
+    }
     crate::task::spawn_task(move || unsafe { crate::task::get_own(apply_vec(f, &[crate::task::get_own(x)])) })
 }

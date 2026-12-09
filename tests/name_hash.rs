@@ -97,3 +97,20 @@ fn runtime_created_names_hash_like_olean_names() {
     let runtime_hash = unsafe { ruolean::rt::rd(made, 24) };
     assert_eq!(runtime_hash, stored, "執行期建立的 Nat.add 雜湊應與 olean 相同");
 }
+
+#[test]
+fn name_mangling_matches_lean_c_output() {
+    use ruolean::name::{mangle, parse_name};
+    // 取自 Lean 4.36 產生的 C（leangui 的 .lake/build/ir/GUI.c）與 libleanshared 的符號
+    assert_eq!(mangle(&parse_name("GUI.run._lam_0._boxed"), "lp_leangui_"), "lp_leangui_GUI_run___lam__0___boxed");
+    assert_eq!(mangle(&parse_name("Lean.mkEmptyEnvironment"), "l_"), "l_Lean_mkEmptyEnvironment");
+    assert_eq!(mangle(&parse_name("Lean.Kernel.whnf._boxed"), "l_"), "l_Lean_Kernel_whnf___boxed");
+    assert_eq!(
+        mangle(&parse_name("String.Slice.replace._at_.GUI.jsString.spec_2._redArg"), "lp_leangui_"),
+        "lp_leangui_String_Slice_replace___at___00GUI_jsString_spec__2___redArg"
+    );
+    assert_eq!(
+        mangle(&parse_name("Lean.Json.getObjValAs?._at_.GUI.runJson.spec_0"), "lp_leangui_"),
+        "lp_leangui_Lean_Json_getObjValAs_x3f___at___00GUI_runJson_spec__0"
+    );
+}

@@ -190,6 +190,12 @@ pub unsafe fn alloc_ctor_raw(tag: u8, size: usize) -> u64 {
 /// 配置一塊 `size` 位元組的物件（不含前綴），回傳物件位址。
 /// 小物件（含前綴 ≤ 256 位元組）先從本執行緒的空閒串列取用，避免每次都進系統配置器。
 unsafe fn alloc_obj(size: usize) -> u64 {
+    if crate::leanmode::enabled() {
+        // Lean 執行期模式：用 Lean 的配置器（沒有大小前綴）
+        #[cfg(any(debug_assertions, feature = "rc-debug"))]
+        LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return crate::leanmode::alloc(size);
+    }
     let total = size + PREFIX;
     let base = if total <= SMALL_MAX {
         let cls = total / 8;
@@ -232,6 +238,9 @@ static LIVE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0)
 /// 給 lean.h 編譯的 C 程式用的原始配置（`lean_alloc_small_object_core` / `lean_alloc_object`）：
 /// 只配置記憶體並設 `m_cs_sz`，標頭其餘部分由呼叫端（`lean_set_st_header`）設定。
 pub unsafe fn alloc_raw(size: usize) -> u64 {
+    if crate::leanmode::enabled() {
+        return crate::leanmode::alloc(size); // m_cs_sz 由 Lean 設定
+    }
     let o = alloc_obj(round8(size));
     set_hdr(o, 0, if size <= u16::MAX as usize { size as u16 } else { 0 }, 0, 0);
     o
@@ -252,6 +261,12 @@ pub fn live_objects() -> Option<i64> {
 }
 
 unsafe fn free_obj(o: u64) {
+    if crate::leanmode::enabled() {
+        #[cfg(any(debug_assertions, feature = "rc-debug"))]
+        LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        (crate::leanmode::rt().free_object)(o);
+        return;
+    }
     let base = (o - PREFIX as u64) as *mut u8;
     let total = (base as *const usize).read();
     #[cfg(any(debug_assertions, feature = "rc-debug"))]
@@ -389,8 +404,12 @@ pub extern "C" fn rt_inc(o: u64, n: u64) {
     unsafe {
         // 原子 RC：物件可能跨執行緒共享（GUI 派送、背景工作）；rc 0 = 永久物件
         let a = &*(o as *const AtomicI32);
-        if a.load(Ordering::Relaxed) > 0 {
+        let rc = a.load(Ordering::Relaxed);
+        if rc > 0 {
             a.fetch_add(n as i32, Ordering::Relaxed);
+        } else if rc < 0 {
+            // Lean 的多執行緒物件：計數是負的，增加引用 = 減
+            a.fetch_sub(n as i32, Ordering::Relaxed);
         }
     }
 }
@@ -415,14 +434,43 @@ unsafe fn drop_ref(o: u64) -> bool {
 }
 
 /// 引用計數已由呼叫端（JIT 的原子減法）降到 0：直接釋放。
+/// Lean 執行期模式：交給 Lean 釋放（`lean_dec_ref_cold`，認得所有 Lean 物件種類與多執行緒計數）。
+#[inline]
+fn lean_mode_dec(o: u64) -> bool {
+    if !crate::leanmode::enabled() {
+        return false;
+    }
+    unsafe {
+        let a = &*(o as *const AtomicI32);
+        let rc = a.load(Ordering::Relaxed);
+        if rc == 0 {
+            return true;
+        }
+        if rc < 0 || rc == 1 {
+            (crate::leanmode::rt().dec_ref_cold)(o);
+        } else if a.fetch_sub(1, Ordering::Release) == 1 {
+            std::sync::atomic::fence(Ordering::Acquire);
+            a.store(1, Ordering::Relaxed);
+            (crate::leanmode::rt().dec_ref_cold)(o);
+        }
+    }
+    true
+}
+
 pub extern "C" fn rt_release(o: u64) {
+    if crate::leanmode::enabled() {
+        // JIT 的原子減法已把計數減到 0：恢復成 1 再交給 Lean
+        unsafe { (*(o as *const AtomicI32)).store(1, Ordering::Relaxed) };
+        unsafe { (crate::leanmode::rt().dec_ref_cold)(o) };
+        return;
+    }
     std::sync::atomic::fence(Ordering::Acquire);
     unsafe { release(o) }
 }
 
 pub extern "C" fn rt_dec(o: u64) {
     check_null(o, "rt_dec");
-    if is_scalar(o) {
+    if is_scalar(o) || lean_mode_dec(o) {
         return;
     }
     unsafe {

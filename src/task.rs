@@ -185,6 +185,10 @@ pub(crate) extern "C" fn io_get_env(var: u64, _w: u64) -> u64 {
 
 /// ext::lookup 的 Task/IO 部分。
 pub(crate) fn lookup(name: &str) -> Option<usize> {
+    // Lean 執行期模式：Task／Promise 一律用 Lean 的（物件佈局不同）
+    if crate::leanmode::enabled() && (name.starts_with("Task.") || name.contains("Task") || name.starts_with("IO.wait") || name == "IO.cancel" || name == "IO.checkCanceled") {
+        return None;
+    }
     Some(match name {
         "Task.pure" => task_pure as *const () as usize,
         "Task.spawn" => task_spawn as *const () as usize,

@@ -1,6 +1,6 @@
 [package]
 name = "ruolean_compat"
-version = "1.9.0"
+version = "1.10.0"
 edition = "2021"
 description = "原生專案的 FFI 相容層：把 GUI/專案 extern 轉接給 ruolean 的執行期（經 vtable 注入）"
 

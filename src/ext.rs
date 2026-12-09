@@ -15,6 +15,10 @@ pub fn nat_big(o: u64) -> BigUint {
     if is_scalar(o) {
         return BigUint::from(unbox(o));
     }
+    if crate::leanmode::enabled() {
+        // Lean 執行期模式：Lean 的 mpz，只透過匯出函式讀取
+        return BigUint::from_slice(&crate::leanmode::nat_limbs(o));
+    }
     unsafe {
         let n = rd(o, 8) as usize;
         let bytes: Vec<u8> = (0..n).flat_map(|i| rd(o, 16 + 8 * i as u64).to_le_bytes()).collect();
@@ -28,6 +32,9 @@ pub fn nat_obj(b: BigUint) -> u64 {
         if v <= MAX_SMALL_NAT {
             return box_nat(v);
         }
+    }
+    if crate::leanmode::enabled() {
+        return crate::leanmode::nat_from_decimal(&b.to_string());
     }
     let limbs = b.to_u64_digits();
     unsafe {

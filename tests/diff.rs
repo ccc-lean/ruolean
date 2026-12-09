@@ -246,6 +246,9 @@ fn load_cases(path: &PathBuf) -> Vec<Case> {
 mod common;
 use common::lib_dir;
 
+/// 只能在 Lean 執行期模式下執行的 golden 案例（呼叫 libleanshared 的 C++ kernel 等）。
+const LEAN_MODE_CASES: &[&str] = &["kernelBattery"];
+
 fn samples_olean() -> Option<PathBuf> {
     let p = std::env::var("RUOLEAN_SAMPLES_OLEAN")
         .map(PathBuf::from)
@@ -255,6 +258,10 @@ fn samples_olean() -> Option<PathBuf> {
 
 #[test]
 fn samples_match_lean_golden() {
+    // RUOLEAN_LEAN_RUNTIME=1：整組在 Lean 執行期模式（libleanshared）下跑（必須在配置任何物件前啟用）
+    if std::env::var("RUOLEAN_LEAN_RUNTIME").as_deref() == Ok("1") {
+        ruolean::leanmode::enable().expect("啟用 Lean 執行期模式");
+    }
     let Some(lib) = lib_dir() else { return };
     let Some(samples) = samples_olean() else { return };
     let golden = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/samples.tsv");
@@ -275,6 +282,8 @@ fn samples_match_lean_golden() {
                 prog.add_olean_with_deps(&bat, &search).expect("Batteries");
             }
 
+            // 需要 Lean 執行期模式（libleanshared）的案例在 tests/leanmode.rs 執行
+            let cases: Vec<Case> = cases.into_iter().filter(|c| !LEAN_MODE_CASES.contains(&c.func.as_str())).collect();
             let mut funcs: Vec<String> = cases.iter().map(|c| c.func.clone()).collect();
             funcs.sort();
             funcs.dedup();

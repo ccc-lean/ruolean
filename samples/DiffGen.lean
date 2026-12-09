@@ -1,5 +1,6 @@
 import Samples
 import Batteries
+import KernelBattery
 
 /-!
 差分測試的期望值產生器。以 Lean 官方執行環境對每個案例求值，輸出 TSV：
@@ -191,3 +192,6 @@ def batInts : String :=
 
 #eval show IO Unit from do
   emit "uvBattery" "uvBattery" "iostr" (← uvBattery "") ["s:"]
+
+#eval show IO Unit from do
+  emit "kernelBattery" "kernelBattery" "iostr" (← kernelBattery "") ["s:"]

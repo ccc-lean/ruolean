@@ -135,3 +135,77 @@ pub fn computed_hash(n: &Name) -> u64 {
     }
     h
 }
+
+// ───────────── 名稱編碼（Lean 4.36 的 `Name.mangle`，Lean/Compiler/NameMangling.lean） ─────────────
+
+fn mangle_str(s: &str) -> String {
+    let mut r = String::new();
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() {
+            r.push(c);
+        } else if c == '_' {
+            r.push_str("__");
+        } else if (c as u32) < 0x100 {
+            r.push_str(&format!("_x{:02x}", c as u32));
+        } else if (c as u32) < 0x10000 {
+            r.push_str(&format!("_u{:04x}", c as u32));
+        } else {
+            r.push_str(&format!("_U{:08x}", c as u32));
+        }
+    }
+    r
+}
+
+fn check_lower_hex(k: usize, s: &[u8]) -> bool {
+    s.len() >= k && s[..k].iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+}
+
+/// 編碼後的字串開頭是否可能與其他段混淆（需要加 "00"）。
+fn check_disambiguation(m: &str) -> bool {
+    let b = m.as_bytes();
+    let mut i = 0;
+    while i < b.len() && b[i] == b'_' {
+        i += 1;
+    }
+    if i == b.len() {
+        return true;
+    }
+    match b[i] {
+        b'x' => check_lower_hex(2, &b[i + 1..]),
+        b'u' => check_lower_hex(4, &b[i + 1..]),
+        b'U' => check_lower_hex(8, &b[i + 1..]),
+        c => c.is_ascii_digit(),
+    }
+}
+
+fn mangle_aux(c: &[Component]) -> String {
+    let Some((last, prefix)) = c.split_last() else { return String::new() };
+    match last {
+        Component::Str(s) => {
+            let m = mangle_str(s);
+            if prefix.is_empty() {
+                if check_disambiguation(&m) {
+                    format!("00{m}")
+                } else {
+                    m
+                }
+            } else {
+                let prev_ends_us = matches!(prefix.last(), Some(Component::Str(p)) if p.ends_with('_'));
+                let sep = if prev_ends_us || check_disambiguation(&m) { "_00" } else { "_" };
+                format!("{}{sep}{m}", mangle_aux(prefix))
+            }
+        }
+        Component::Num(n) => {
+            if prefix.is_empty() {
+                format!("{n}_")
+            } else {
+                format!("{}_{n}_", mangle_aux(prefix))
+            }
+        }
+    }
+}
+
+/// Lean 編譯成 C 時的符號名（`Name.mangle n pre`）。
+pub fn mangle(n: &Name, pre: &str) -> String {
+    format!("{pre}{}", mangle_aux(&n.0))
+}

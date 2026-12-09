@@ -1,6 +1,6 @@
 # ruolean 版本計劃（Roadmap）
 
-> 更新日期：2026-12-09。基於 v1.9（macOS/Lean 4.36.0/arm64 全綠，Cranelift 0.138，
+> 更新日期：2026-12-09。基於 v1.10（macOS/Lean 4.36.0/arm64 全綠，Cranelift 0.138，
 > 已能以 JIT 執行 leangui 的 GUI 應用）。細節與背景見 `README.md` 的「版本紀錄」與「未完成的項目」。
 
 ## 現況摘要
@@ -10,29 +10,45 @@
   名稱雜湊與 Lean 一致、差分測試框架（469 案例）、try/catch 錯誤攔截（4.36 的 `EST.Out` 語意）、
   macOS Apple arm64（arm64 ABI 與 MAP_JIT 實機驗證通過）、全函式庫 IR 指令完整支援、Init 執行期完整（v1.7），
   並以 `ruolean run --native` 執行 leangui 的 Hello 與 Progress 範例（JSON 協定、背景 Task、主執行緒派送）。
-- **主要缺口**：Init 以外還有 148 個 extern（kernel/元程式、LLVM、CaDiCaL；見 v1.10–v1.11）；
+- **主要缺口**：ruolean 自己沒有實作的 148 個 extern（kernel、LLVM、CaDiCaL 等）需要 Lean 執行期模式（libleanshared）；
   只在 macOS arm64 實測（Linux 未驗證）；Task 不支援取消與優先度排程。
 
 ## 里程碑
 
-### v1.12 — 可攜性（規劃）
+### v1.11 — 可攜性（規劃）
 
 - [ ] Linux 實測：CI 的 ubuntu 矩陣（Rust 1.97 已修正）push 後確認全綠；本機以 Docker 跑 `cargo test`。
 - [ ] Linux GUI：WebKitGTK 下跑 `scripts/gui-smoke*.sh`（nativert 與 leanffi）。
+- [ ] Linux 上的 Lean 執行期模式（`libleanshared.so`）。
 - [ ] CI 加入 leanffi：以不需 GUI 的測試 shim（`RUOLEAN_FFI_GUI=0`）建置並跑 `tests/native.rs` 的相容層測試。
 - [ ] Task：取消（`IO.cancel`/`checkCanceled`）與執行緒池/優先度；`ST.Prim.Ref` 跨執行緒的原子操作。
 
-### v1.11 — LLVM 與 CaDiCaL 綁定（規劃）
+### v1.10 — Lean 執行期模式（libleanshared）✅（2026-12-09 完成）
 
-- [ ] `Lean.LLVM`（82）與 `emitLLVM`/`initLLVM`：連結 LLVM C API（Lean 的 LLVM 後端；`hasLLVMBackend` 目前回傳 false）。
-- [ ] `Lean.Cadical`（46）：連結 CaDiCaL（`bv_decide`）。
+剩下的 148 個 extern（kernel 型別檢查、instantiateMVars、evalConst、LLVM 綁定、CaDiCaL…）不移植，改為直接呼叫
+工具鏈內附 `libleanshared` 中 Lean 自己的實作（全部 148 個都有匯出；初始化所有 Lean 模組約 92 ms）。
 
-### v1.10 — kernel 與元程式執行期（規劃）
-
-- [ ] `Lean.Kernel.*`、`addDeclCheck`/`addDeclWithoutChecking`、`mkCasesOn`（8）：移植 C++ 的型別檢查器。
-- [ ] `instantiateExprMVars`/`instantiateLevelMVars`（2）：走訪 MetavarContext（PersistentHashMap）。
-- [ ] `evalConst`、`runInit`、`runModInitCore`、`runMain`（4）：執行期向 JIT 要求編譯並呼叫 Lean 常數。
-- [ ] `CompactedRegion.read/save/free`（3）：olean 區域的讀寫（接 ruolean 的 olean 讀取／新的寫出器）。
+- [x] `src/leanmode.rs`：載入並初始化 libleanshared（`lean_initialize_runtime_module`、`lean_initialize`、
+  Task 管理器）。啟用後 ruolean 的物件與 Lean 完全相容：
+  - 配置／釋放改用 Lean 的配置器；最後一個引用由 `lean_dec_ref_cold` 釋放（認得所有 Lean 物件種類）。
+  - 多執行緒物件（負的引用計數）交給 Lean：`rt_inc`/`rt_dec` 與 JIT 內聯的 inc/dec 都會轉交。
+  - 大數是 Lean 的 mpz，只透過匯出函式建立與讀取（`lean_cstr_to_nat`、`mod 2^32`／`>> 32` 取段）。
+  - Task／Promise 用 Lean 的（ruolean 自己的 Task 在此模式停用）。
+- [x] **原生連結**：工具鏈（Init/Std/Lean）的宣告若在 libleanshared 中有符號（`l_` ＋ Lean 4.36 的 `Name.mangle`，
+  或 `@[export]` 名稱），就直接呼叫已初始化的原生版本（函式：去掉 `void` 參數、保留 `◾`；常數：讀全域變數），
+  不 JIT 編譯其本體——函式庫的全域狀態（`initialize` 的參照等）與 Lean 一致；只有使用者程式碼由 ruolean 編譯。
+  `name::mangle` 以 Lean 產生的 C 符號驗證（`___at___00`、`_x3f` 等）。
+- [x] extern 解析：此模式下 libleanshared 匯出的 C 符號優先（與 Lean 完全相同的語意）。
+- [x] 自動啟用：`ruolean run` 在編譯後、配置任何物件前，若有 ruolean 沒實作但 libleanshared 有的 extern 就啟用；
+  `RUOLEAN_LEAN_RUNTIME=1/0` 強制啟用／停用；`RUOLEAN_LEANSHARED` 指定函式庫路徑。
+- [x] 驗證：
+  - `tests/leanmode.rs`（`samples/KernelBattery.lean`）：建立環境、經 C++ kernel `addDeclCore` 加入公理與定義、
+    `Kernel.whnf`/`isDefEq`/`check`、拒絕型別錯誤的定義、`addDeclWithoutChecking`——與 Lean 的輸出一致。
+  - `RUOLEAN_LEAN_RUNTIME=1` 下整組差分測試（504 案例：大數、Task、IO、socket、Expr…）全數通過。
+  - `full-check`：全函式庫 0 降階失敗；148 個沒有原生實作的 extern 全部由 libleanshared 提供（檢查通過）。
+  - bench（Lean 模式）：listWork 30 → 19 ms（函式庫程式碼以原生速度執行）。
+- [x] 獨立模式（預設、不需要 libleanshared 的程式）行為不變；所有既有測試與 GUI 煙霧測試通過。
+- [x] 版本號 1.10.0。
 
 ### v1.9 — libuv 非同步 IO ✅（2026-12-09 完成）
 

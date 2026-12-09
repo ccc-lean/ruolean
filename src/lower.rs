@@ -41,6 +41,8 @@ pub struct Program {
     loaded: HashSet<std::path::PathBuf>,
     /// 各模組的 `.olean`（`@[export]` 屬性在這裡，`.ir` 沒有）
     olean_paths: Vec<std::path::PathBuf>,
+    /// 索引的檔案（與 `files` 對應）是否屬於 Lean 工具鏈中編進 libleanshared 的模組（Init/Std/Lean）
+    toolchain_files: Vec<bool>,
     /// C 符號 → 帶 `@[export 符號]` 的宣告（第一次需要時才讀取）
     exports: std::sync::OnceLock<HashMap<String, Name>>,
     /// 在不同模組重複定義的名稱（例如兩個執行檔的 `main` 模組各自的私有特化）；
@@ -96,6 +98,16 @@ impl Program {
         map.get(sym)
     }
 
+    /// 宣告的 `@[export sym]` 符號名（Lean 編譯成 C 時用它取代 `l_…`）。
+    pub fn export_name(&self, n: &Name) -> Option<String> {
+        static REV: std::sync::OnceLock<HashMap<Name, String>> = std::sync::OnceLock::new();
+        let _ = self.export_target("");
+        let rev = REV.get_or_init(|| {
+            self.exports.get().map(|m| m.iter().map(|(s, d)| (d.clone(), s.clone())).collect()).unwrap_or_default()
+        });
+        rev.get(n).cloned()
+    }
+
     /// 把一個已開啟的模組檔案加入索引。
     fn index(&mut self, olean: Olean, src: &Path) -> Result<usize, String> {
         let err = |e: crate::olean::OleanError| format!("{}: {e}", src.display());
@@ -105,6 +117,7 @@ impl Program {
         };
         let addrs = olean.array(entries).map_err(err)?;
         let file = self.files.len();
+        self.toolchain_files.push(is_toolchain_path(src));
         let from_ir = src.extension().is_some_and(|x| x == "ir");
         for &a in &addrs {
             let (name, is_extern) = crate::ir::decl_name(&olean, a).map_err(err)?;
@@ -174,6 +187,11 @@ impl Program {
         Ok(total)
     }
 
+    /// 宣告是否來自工具鏈中編進 libleanshared 的模組（Init/Std/Lean）。
+    pub fn is_toolchain(&self, n: &Name) -> bool {
+        self.decls.get(n).is_some_and(|e| self.toolchain_files.get(e.file).copied().unwrap_or(false))
+    }
+
     /// 在多個模組重複定義的名稱。
     pub fn duplicates(&self) -> &HashSet<Name> {
         &self.duplicates
@@ -228,13 +246,91 @@ pub fn extern_impl(prog: &Program, n: &Name) -> Option<usize> {
 /// 同 [`extern_impl`]，另外回傳實作是否為 C ABI（lean.h／C 函式庫／leanrt 的 C 命名函式）：
 /// Lean 的 C 介面會去掉 `◾` 與 `void`（世界）參數，呼叫時必須照做；ruolean 的原生實作則照 IR 簽名。
 pub fn extern_impl_abi(prog: &Program, n: &Name) -> Option<(usize, bool)> {
+    let sym = prog.extern_symbol(n);
+    // Lean 執行期模式：libleanshared 匯出的函式優先（與 Lean 完全相同的語意與物件）
+    if let Some(p) = crate::leanmode::lookup(&sym) {
+        return Some((p, true));
+    }
     if let Some(p) = ext::lookup(&n.to_string()) {
         return Some((p, false));
     }
-    let sym = prog.extern_symbol(n);
     crate::leanrt::lookup(&sym)
         .or_else(|| crate::leanrt::libc_lookup(&sym))
         .map(|p| (p, true))
+}
+
+/// Lean 執行期模式：工具鏈宣告在 libleanshared 中的原生符號（`l_` ＋ `Name.mangle`）。
+/// 超過 16 個參數的 `_boxed` 版本在 C 中改用陣列傳參，不使用。
+fn lean_native_symbol(prog: &Program, n: &Name, decl: &Decl) -> Option<usize> {
+    if !crate::leanmode::enabled() || !prog.is_toolchain(n) {
+        return None;
+    }
+    if decl.params.len() > 16 {
+        return None;
+    }
+    let sym = prog.export_name(n).unwrap_or_else(|| crate::name::mangle(n, "l_"));
+    crate::leanmode::symbol(&sym)
+}
+
+/// 原生 Lean 函式的 C 簽名：去掉 `void`（世界）參數，保留 `◾`。
+fn native_signature(module: &JITModule, params: &[Param], result: &IrType) -> Result<Signature, String> {
+    let ps: Vec<Param> = params.iter().filter(|p| !matches!(p.ty, IrType::Void)).cloned().collect();
+    signature(module, &ps, result)
+}
+
+/// 原生函式的轉接：IR 簽名進，去掉 `void` 參數後呼叫。
+fn define_native_adapter(
+    module: &mut JITModule,
+    ctx: &mut Context,
+    fbctx: &mut FunctionBuilderContext,
+    params: &[Param],
+    result: &IrType,
+    id: FuncId,
+    target: FuncId,
+) -> Result<(), String> {
+    ctx.func.signature = signature(module, params, result)?;
+    {
+        let mut fb = FunctionBuilder::new(&mut ctx.func, fbctx);
+        let entry = fb.create_block();
+        fb.append_block_params_for_function_params(entry);
+        fb.switch_to_block(entry);
+        let vals: Vec<Value> = fb.block_params(entry).to_vec();
+        let args: Vec<Value> = params.iter().zip(vals).filter(|(p, _)| !matches!(p.ty, IrType::Void)).map(|(_, v)| v).collect();
+        let fr = module.declare_func_in_func(target, fb.func);
+        let call = fb.ins().call(fr, &args);
+        let r = fb.inst_results(call)[0];
+        fb.ins().return_(&[r]);
+        fb.seal_all_blocks();
+        fb.finalize(module.target_config());
+    }
+    module.define_function(id, ctx).map_err(|e| format!("原生轉接函式: {e:?}"))?;
+    module.clear_context(ctx);
+    Ok(())
+}
+
+/// 原生常數：讀取 libleanshared 中已初始化的全域變數。
+fn define_native_constant(
+    module: &mut JITModule,
+    ctx: &mut Context,
+    fbctx: &mut FunctionBuilderContext,
+    result: &IrType,
+    id: FuncId,
+    addr: usize,
+) -> Result<(), String> {
+    ctx.func.signature = signature(module, &[], result)?;
+    {
+        let mut fb = FunctionBuilder::new(&mut ctx.func, fbctx);
+        let entry = fb.create_block();
+        fb.switch_to_block(entry);
+        let a = fb.ins().iconst(types::I64, addr as i64);
+        let v = fb.ins().load(cl(result)?, MemFlagsData::trusted(), a, 0);
+        fb.ins().return_(&[v]);
+        fb.seal_all_blocks();
+        fb.finalize(module.target_config());
+    }
+    module.define_function(id, ctx).map_err(|e| format!("原生常數: {e:?}"))?;
+    module.clear_context(ctx);
+    Ok(())
 }
 
 /// C ABI 的參數（去掉 `◾` 與 `void`）。
@@ -315,6 +411,22 @@ fn nat_fast_op(c: &Name) -> Option<NatOp> {
         "Nat.decLe" | "Nat.ble" => NatOp::Le,
         _ => return None,
     })
+}
+
+/// 是否為工具鏈 lib/lean 下的 Init、Std 或 Lean 模組（這些編進 libleanshared）。
+fn is_toolchain_path(p: &Path) -> bool {
+    static LIB: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let lib = LIB.get_or_init(|| {
+        let l = std::env::var("LEAN_LIB").map(std::path::PathBuf::from).unwrap_or_else(|_| {
+            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean")
+        });
+        l.canonicalize().ok()
+    });
+    let Some(lib) = lib else { return false };
+    let p = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let Ok(rel) = p.strip_prefix(lib) else { return false };
+    let first = rel.components().next().map(|c| c.as_os_str().to_string_lossy().into_owned()).unwrap_or_default();
+    ["Init", "Std", "Lean", "Init.ir", "Std.ir", "Lean.ir", "Init.olean", "Std.olean", "Lean.olean"].contains(&first.as_str())
 }
 
 /// 模組的 IR 來源檔：同名 `.ir` 存在時用它，否則用 `.olean` 本身。
@@ -701,7 +813,17 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.fb.switch_to_block(chk);
         let rc = self.load_at(types::I32, v, 0);
         let pos = self.fb.ins().icmp_imm_s(IntCC::SignedGreaterThan, rc, 0);
-        self.fb.ins().brif(pos, upd, &[], cont, &[]);
+        let nonpos = self.fb.create_block();
+        let mt = self.fb.create_block();
+        self.fb.ins().brif(pos, upd, &[], nonpos, &[]);
+        // rc < 0：Lean 的多執行緒物件（Lean 執行期模式）→ 交給執行期；rc == 0：永久物件
+        self.fb.switch_to_block(nonpos);
+        let neg = self.fb.ins().icmp_imm_s(IntCC::SignedLessThan, rc, 0);
+        self.fb.ins().brif(neg, mt, &[], cont, &[]);
+        self.fb.switch_to_block(mt);
+        let k = self.fb.ins().iconst(types::I64, n as i64);
+        self.rt("inc", &[v, k]);
+        self.fb.ins().jump(cont, &[]);
         self.fb.switch_to_block(upd);
         // 原子加：物件可能同時被 Task 執行緒持有（與 rt_inc 相同的語意）
         let k = self.fb.ins().iconst(types::I32, n as i64);
@@ -734,8 +856,9 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.rt("release", &[v]);
         self.fb.ins().jump(cont, &[]);
         self.fb.switch_to_block(c2);
-        let eq1 = self.fb.ins().icmp_imm_s(IntCC::Equal, rc, 1);
-        self.fb.ins().brif(eq1, slow, &[], cont, &[]);
+        // rc == 1（最後一個引用）或 rc < 0（Lean 的多執行緒物件）→ 執行期；rc == 0（永久）不動
+        let nz = self.fb.ins().icmp_imm_s(IntCC::NotEqual, rc, 0);
+        self.fb.ins().brif(nz, slow, &[], cont, &[]);
         self.fb.switch_to_block(slow);
         self.rt("dec", &[v]);
         self.fb.ins().jump(cont, &[]);
@@ -1372,11 +1495,19 @@ fn compile_with(
     let mut missing: Vec<String> = Vec::new();
     // extern → 帶對應 `@[export]` 的 Lean 宣告（直接用它的編譯結果）
     let mut aliases: HashMap<Name, Name> = HashMap::new();
+    // Lean 執行期模式下連到 libleanshared 原生版本的宣告 → 符號位址
+    let mut lean_natives: HashMap<Name, usize> = HashMap::new();
     while let Some(n) = queue.pop_front() {
         if !seen.insert(n.clone()) {
             continue;
         }
         let decl = prog.try_get(&n)?.ok_or_else(|| format!("找不到 IR 宣告: {n}"))?;
+        // Lean 執行期模式：工具鏈的宣告直接連到 libleanshared 中編譯好、已初始化的版本（不編譯其本體）
+        if let Some(p) = lean_native_symbol(prog, &n, decl) {
+            lean_natives.insert(n.clone(), p);
+            order.push(n);
+            continue;
+        }
         match &decl.kind {
             DeclKind::Extern => {
                 if extern_impl(prog, &n).is_none() && !native.contains_key(&n.to_string()) {
@@ -1407,6 +1538,7 @@ fn compile_with(
                 && extern_impl(prog, n).is_none()
                 && !native.contains_key(&n.to_string())
                 && !aliases.contains_key(n)
+                && !lean_natives.contains_key(n)
         })
         .cloned()
         .collect();
@@ -1429,6 +1561,10 @@ fn compile_with(
     let mut cabi: HashSet<Name> = HashSet::new();
     for n in &order {
         let Some(d) = prog.get(n) else { continue };
+        if let Some(p) = lean_natives.get(n) {
+            jb.symbol(format!("lnat:{n}"), *p as *const u8);
+            continue;
+        }
         if matches!(d.kind, DeclKind::Extern) && !stubs.contains(n) && !aliases.contains_key(n) {
             // 優先使用內建實作，其次 dylib（dlsym）的符號位址
             let (p, c) = match extern_impl_abi(prog, n) {
@@ -1467,12 +1603,28 @@ fn compile_with(
     let mut fns: HashMap<Name, FuncId> = HashMap::new();
     let mut bodies: HashMap<Name, FuncId> = HashMap::new();
     let mut cimports: HashMap<Name, FuncId> = HashMap::new();
+    // 原生函式：import（C 簽名：去掉 void 參數）＋ IR 簽名的轉接函式；常數：讀取全域變數的取值函式
+    let mut native_imports: HashMap<Name, FuncId> = HashMap::new();
     for n in &order {
         if aliases.contains_key(n) {
             continue;
         }
         let decl = prog.get(n).expect("已檢查");
         let sig = signature(&module, &decl.params, &decl.result)?;
+        if lean_natives.contains_key(n) {
+            let local = module
+                .declare_function(&format!("lnative:{n}"), Linkage::Local, &sig)
+                .map_err(|e| e.to_string())?;
+            if !decl.params.is_empty() {
+                let csig = native_signature(&module, &decl.params, &decl.result)?;
+                let imp = module
+                    .declare_function(&format!("lnat:{n}"), Linkage::Import, &csig)
+                    .map_err(|e| e.to_string())?;
+                native_imports.insert(n.clone(), imp);
+            }
+            fns.insert(n.clone(), local);
+            continue;
+        }
         let id = match &decl.kind {
             DeclKind::Extern if stubs.contains(n) => module
                 .declare_function(&format!("stub:{n}"), Linkage::Local, &sig)
@@ -1527,6 +1679,13 @@ fn compile_with(
         }
         if let Some(cid) = cimports.get(n) {
             define_c_adapter(&mut module, &mut ctx, &mut fbctx, &decl.params, &decl.result, fns[n], *cid)?;
+            continue;
+        }
+        if let Some(&addr) = lean_natives.get(n) {
+            match native_imports.get(n) {
+                Some(imp) => define_native_adapter(&mut module, &mut ctx, &mut fbctx, &decl.params, &decl.result, fns[n], *imp)?,
+                None => define_native_constant(&mut module, &mut ctx, &mut fbctx, &decl.result, fns[n], addr)?,
+            }
             continue;
         }
         let DeclKind::Fn(body) = &decl.kind else { continue };

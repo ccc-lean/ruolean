@@ -18,6 +18,10 @@ pub fn int_of(o: u64) -> BigInt {
     if is_scalar(o) {
         return BigInt::from((unbox(o) as u32) as i32);
     }
+    if crate::leanmode::enabled() {
+        let (neg, limbs) = crate::leanmode::int_parts(o);
+        return BigInt::from_biguint(if neg { Sign::Minus } else { Sign::Plus }, num_bigint::BigUint::from_slice(&limbs));
+    }
     unsafe {
         let neg = ((o + 6) as *const u8).read() == 1;
         let mag = nat_big(o);
@@ -29,6 +33,9 @@ pub fn int_of(o: u64) -> BigInt {
 pub fn int_obj(v: BigInt) -> u64 {
     if let Some(i) = v.to_i32() {
         return box_nat(i as i64 as u64);
+    }
+    if crate::leanmode::enabled() {
+        return crate::leanmode::int_from(v.is_negative(), &v.magnitude().to_string(), v.to_i64());
     }
     // 超出 i32：一律用 mpz 物件（即使大小可放進 Nat 的裝箱純量）
     let limbs = v.magnitude().to_u64_digits();

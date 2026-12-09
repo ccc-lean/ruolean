@@ -216,16 +216,18 @@ fn run_entry(args: &[String]) -> AnyResult {
         .collect::<Result<_, _>>()?;
     let decl = prog.get(&entry).ok_or_else(|| format!("找不到 IR 宣告: {entry_name}"))?;
     let arity = decl.params.len();
+    let n_args = nat_args.len() + usize::from(arity == nat_args.len() + 1);
+    if arity != n_args {
+        return Err(format!("{entry_name} 需要 {arity} 個參數，但給了 {}", nat_args.len()).into());
+    }
+    let still = libs.resolve_missing(&prog, std::slice::from_ref(&entry));
+    // ruolean 沒有實作的 extern 若 libleanshared 都有：啟用 Lean 執行期模式（必須在配置任何物件前）
+    if ruolean::leanmode::enable_if_needed(&prog, &still)? && timing {
+        eprintln!("[timing] 啟用 Lean 執行期模式（libleanshared）");
+    }
     let mut call_args: Vec<u64> = nat_args.into_iter().map(ruolean::ext::nat_obj).collect();
     if arity == call_args.len() + 1 {
         call_args.push(rt::box_nat(0)); // IO 世界狀態
-    }
-    if arity != call_args.len() {
-        return Err(format!("{entry_name} 需要 {arity} 個參數，但給了 {}", call_args.len()).into());
-    }
-    let still = libs.resolve_missing(&prog, std::slice::from_ref(&entry));
-    if !still.is_empty() {
-        return Err(format!("dylib 缺少外部函式: {}", still.join(", ")).into());
     }
     let t1 = std::time::Instant::now();
     let compiled = ruolean::lower::compile_native(&prog, std::slice::from_ref(&entry), libs.symbols())?;
@@ -376,12 +378,17 @@ fn full_check(dir: &Path) -> AnyResult {
         println!("  {c:>6}  {k}");
     }
     println!("沒有實作的 extern: {}", missing.len());
+    if !missing.is_empty() {
+        let via = missing.iter().filter(|m| ruolean::leanmode::symbol(&prog.extern_symbol(m)).is_some()).count();
+        println!("  其中 {via} 個在 Lean 執行期模式下由 libleanshared 提供（ruolean run 會自動啟用）");
+    }
     if std::env::var_os("RUOLEAN_VERBOSE").is_some() {
         for m in &missing {
             println!("  {m} -> {}", prog.extern_symbol(m));
         }
     }
-    if errors.is_empty() && missing.is_empty() {
+    let uncovered = missing.iter().filter(|m| ruolean::leanmode::symbol(&prog.extern_symbol(m)).is_none()).count();
+    if errors.is_empty() && uncovered == 0 {
         Ok(())
     } else {
         Err("全函式庫檢查未通過".into())

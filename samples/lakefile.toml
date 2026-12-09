@@ -4,4 +4,4 @@ defaultTargets = ["Samples"]
 
 [[lean_lib]]
 name = "Samples"
-roots = ["Samples", "Batteries"]
+roots = ["Samples", "Batteries", "KernelBattery"]
