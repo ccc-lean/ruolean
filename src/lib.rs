@@ -3,6 +3,7 @@
 // 執行期模擬 lean.h 的 C ABI，unsafe 函式安全性由呼叫端（降階器）保證
 #![allow(clippy::missing_safety_doc)]
 
+pub mod expr;
 pub mod ext;
 pub mod hash;
 pub mod io;

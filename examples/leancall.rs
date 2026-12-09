@@ -10,7 +10,9 @@ fn main() {
     prog.add_dir(std::path::Path::new(&format!("{lib}/Init"))).expect("Init");
     let extra = std::env::var("RUOLEAN_OLEANS").unwrap_or_default();
     for p in extra.split(':').filter(|s| !s.is_empty()) {
-        prog.add_olean(std::path::Path::new(p)).expect("olean");
+        let path = std::path::Path::new(p);
+        let search = ruolean::lower::default_search_path(&[path]);
+        prog.add_olean_with_deps(path, &search).expect("olean");
     }
     let c = compile(&prog, &[parse_name(&func)]).unwrap_or_else(|e| panic!("{func}: {e}"));
     let p = c.entry(&parse_name(&func)).expect("entry") as usize;

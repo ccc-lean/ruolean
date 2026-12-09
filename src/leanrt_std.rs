@@ -330,6 +330,59 @@ extern "C" fn has_compile_error(env: Obj, n: Obj) -> u8 {
     0
 }
 
+// ───────────── Dynlib（dlopen / dlsym） ─────────────
+
+extern "C" {
+    fn dlopen(path: *const std::ffi::c_char, mode: i32) -> *mut c_void;
+    fn dlsym(h: *mut c_void, s: *const std::ffi::c_char) -> *mut c_void;
+    fn dlerror() -> *const std::ffi::c_char;
+}
+pub struct Dynlib(usize);
+pub struct DynSym(usize);
+external_kind!(Dynlib, dynlib_finalize, dynlib_class);
+external_kind!(DynSym, dynsym_finalize, dynsym_class);
+
+fn io_user_error(msg: &str) -> Obj {
+    crate::rt::io_error_result(msg, 1)
+}
+/// `Dynlib.load path : IO Dynlib`（RTLD_NOW | RTLD_GLOBAL，同 Lean）。
+unsafe extern "C" fn dynlib_load(path: Obj) -> Obj {
+    let p = string_of(path);
+    let c = std::ffi::CString::new(p).unwrap_or_default();
+    let h = dlopen(c.as_ptr(), 2 | 0x100);
+    if h.is_null() {
+        let e = dlerror();
+        let msg = if e.is_null() { "?".into() } else { std::ffi::CStr::from_ptr(e).to_string_lossy().into_owned() };
+        return io_user_error(&format!("error loading library {p}: {msg}"));
+    }
+    ok(new_external(dynlib_class(), Dynlib(h as usize)))
+}
+/// `Dynlib.get? lib sym : Option Symbol`。
+unsafe extern "C" fn dynlib_get(lib: Obj, sym: Obj) -> Obj {
+    let c = std::ffi::CString::new(string_of(sym)).unwrap_or_default();
+    let p = dlsym(data::<Dynlib>(lib).0 as *mut c_void, c.as_ptr());
+    if p.is_null() {
+        return box_nat(0);
+    }
+    let o = alloc_ctor(1, 1, 0);
+    wr(o, 8, new_external(dynsym_class(), DynSym(p as usize)));
+    o
+}
+/// `Symbol.runAsInit`：以模組初始化函式的 C 簽名 `lean_object* init(uint8_t builtin)` 呼叫，回傳其 IO 結果。
+unsafe extern "C" fn dynlib_symbol_run_as_init(_lib: Obj, sym: Obj) -> Obj {
+    let f: extern "C" fn(u8) -> Obj = std::mem::transmute(data::<DynSym>(sym).0);
+    f(1)
+}
+
+// ───────────── Windows 時區（其他平台不支援） ─────────────
+
+extern "C" fn windows_tz_id(_t: u64) -> Obj {
+    io_user_error("Windows time zone database is only available on Windows")
+}
+extern "C" fn windows_next_transition(_id: Obj, _t: u64, _b: u8) -> Obj {
+    io_user_error("Windows time zone database is only available on Windows")
+}
+
 /// C 符號名 → 位址。
 pub fn lookup(sym: &str) -> Option<usize> {
     macro_rules! t {
@@ -384,5 +437,10 @@ pub fn lookup(sym: &str) -> Option<usize> {
         "lean_profileit" => profileit,
         "lean_display_cumulative_profiling_times" => display_profiling_times,
         "lean_has_compile_error" => has_compile_error,
+        "lean_dynlib_load" => dynlib_load,
+        "lean_dynlib_get" => dynlib_get,
+        "lean_dynlib_symbol_run_as_init" => dynlib_symbol_run_as_init,
+        "lean_get_windows_local_timezone_id_at" => windows_tz_id,
+        "lean_windows_get_next_transition" => windows_next_transition,
     }
 }

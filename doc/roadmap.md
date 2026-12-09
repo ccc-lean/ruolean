@@ -1,6 +1,6 @@
 # ruolean 版本計劃（Roadmap）
 
-> 更新日期：2026-12-09。基於 v1.7（macOS/Lean 4.36.0/arm64 全綠，Cranelift 0.138，
+> 更新日期：2026-12-09。基於 v1.8（macOS/Lean 4.36.0/arm64 全綠，Cranelift 0.138，
 > 已能以 JIT 執行 leangui 的 GUI 應用）。細節與背景見 `README.md` 的「版本紀錄」與「未完成的項目」。
 
 ## 現況摘要
@@ -10,30 +10,48 @@
   名稱雜湊與 Lean 一致、差分測試框架（469 案例）、try/catch 錯誤攔截（4.36 的 `EST.Out` 語意）、
   macOS Apple arm64（arm64 ABI 與 MAP_JIT 實機驗證通過）、全函式庫 IR 指令完整支援、Init 執行期完整（v1.7），
   並以 `ruolean run --native` 執行 leangui 的 Hello 與 Progress 範例（JSON 協定、背景 Task、主執行緒派送）。
-- **主要缺口**：Init 以外還有 253 個 extern（Lean 的 C++ kernel、Expr 工具、libuv、LLVM、CaDiCaL；見 v1.8）；
+- **主要缺口**：Init 以外還有 226 個 extern（libuv、kernel/元程式、LLVM、CaDiCaL；見 v1.9–v1.11）；
   只在 macOS arm64 實測（Linux 未驗證）；Task 不支援取消與優先度排程。
 
 ## 里程碑
 
-### v1.9 — 可攜性（規劃）
+### v1.12 — 可攜性（規劃）
 
 - [ ] Linux 實測：CI 的 ubuntu 矩陣（Rust 1.97 已修正）push 後確認全綠；本機以 Docker 跑 `cargo test`。
 - [ ] Linux GUI：WebKitGTK 下跑 `scripts/gui-smoke*.sh`（nativert 與 leanffi）。
 - [ ] CI 加入 leanffi：以不需 GUI 的測試 shim（`RUOLEAN_FFI_GUI=0`）建置並跑 `tests/native.rs` 的相容層測試。
 - [ ] Task：取消（`IO.cancel`/`checkCanceled`）與執行緒池/優先度；`ST.Prim.Ref` 跨執行緒的原子操作。
 
-### v1.8 — 其餘 extern（規劃）
+### v1.11 — LLVM 與 CaDiCaL 綁定（規劃）
 
-v1.7 之後全函式庫還有 253 個 extern 沒有實作，全部是 Lean 以 C/C++ 寫的子系統：
+- [ ] `Lean.LLVM`（82）與 `emitLLVM`/`initLLVM`：連結 LLVM C API（Lean 的 LLVM 後端；`hasLLVMBackend` 目前回傳 false）。
+- [ ] `Lean.Cadical`（46）：連結 CaDiCaL（`bv_decide`）。
 
-| 群組 | 數量 | 內容 | 做法 |
-|---|---|---|---|
-| `Lean.Expr`、`Lean.Level` | 22 | instantiate/abstract、loose bvar、相等與排序、`mkData` 雜湊位元佈局 | 在 Rust 依 Lean 的 C++ 實作移植；以 Lean 產生的 golden 比對 |
-| `Lean.Kernel`、`_private.Lean`（Environment） | 13 | 核心型別檢查（addDecl、whnf、isDefEq）、evalConst、runInit、IR 匯出 | 移植 C++ kernel（大）；evalConst 可接 ruolean 的 JIT |
-| `Lean.Dynlib`、`Lean.CompactedRegion` | 6 | 載入原生函式庫、olean 區域 | dlopen；CompactedRegion 接 ruolean 的 olean 讀取 |
-| `Std.Internal`、`Std.Net` | 78 | libuv 非同步 IO（TCP/UDP/DNS/計時器/訊號） | 以 Rust 標準庫或連結 libuv 實作 |
-| `Lean.LLVM` | 82 | LLVM C API 綁定（Lean 的 LLVM 後端） | 需連結 LLVM；`hasLLVMBackend` 回傳 false 時不會被呼叫 |
-| `Lean.Cadical` | 46 | CaDiCaL SAT solver 綁定（`bv_decide`） | 需連結 CaDiCaL |
+### v1.10 — kernel 與元程式執行期（規劃）
+
+- [ ] `Lean.Kernel.*`、`addDeclCheck`/`addDeclWithoutChecking`、`mkCasesOn`（8）：移植 C++ 的型別檢查器。
+- [ ] `instantiateExprMVars`/`instantiateLevelMVars`（2）：走訪 MetavarContext（PersistentHashMap）。
+- [ ] `evalConst`、`runInit`、`runModInitCore`、`runMain`（4）：執行期向 JIT 要求編譯並呼叫 Lean 常數。
+- [ ] `CompactedRegion.read/save/free`（3）：olean 區域的讀寫（接 ruolean 的 olean 讀取／新的寫出器）。
+
+### v1.9 — libuv 非同步 IO（規劃）
+
+- [ ] `Std.Internal.*`（73）與 `Std.Net.*`（5）：事件迴圈、TCP/UDP、DNS、計時器、訊號、IP 位址轉換——
+  以 Rust 標準庫實作或連結 libuv；以 Lean 產生的 golden（本機 loopback）驗證。
+
+### v1.8 — Expr／Level 執行期與小型 Lean 函式 ✅（2026-12-09 完成）
+
+- [x] `src/expr.rs`：移植 C++ 的 Expr／Level 函式（22 個）——`Expr.mkData`/`mkAppData`、`Level.mkData`、
+  `Level.beq`、`Expr.equal`/`eqv`、`lt`/`quickLt`（C++ 的全序：Name 逐段比、Level 依深度/種類/雜湊、
+  letE 的 nonDep 先比）、`instantiate`/`instantiate1`/`instantiateRev`/`instantiateRange`/`instantiateRevRange`、
+  `abstract`/`abstractRange`、`liftLooseBVars`/`lowerLooseBVars`/`hasLooseBVar`、`find?`/`findExt?`/`replace`、
+  `dbgToString`。重建節點時依 Lean 原始碼的計算欄位公式算 data。
+- [x] 以 Lean 的輸出確認的細節：`mkAppData` 混合的是完整 data 字（`mixHash fData aData`），不是雜湊欄位；
+  letE 的 nonDep 參與相等與排序（false < true，先於 type/value/body）；套用閉包會消耗參數（find/replace 需先 inc）。
+- [x] `Lean.Dynlib.load/get?/runAsInit`（dlopen/dlsym，外部物件）；Windows 時區兩個函式在其他平台回傳錯誤。
+- [x] 驗證：差分測試 501 → **503**（`batExpr` ×2：22 個 Expr × 全部運算 × 484 組比較，全數與 Lean 一致）。
+- [x] 全函式庫剩 226 個 extern（libuv 78、LLVM 84、CaDiCaL 46、kernel/元程式 18），分到 v1.9–v1.11。
+- [x] 版本號 1.8.0。
 
 ### v1.7 — 完整的 IR 支援 ✅（2026-12-09 完成）
 

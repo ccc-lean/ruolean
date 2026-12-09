@@ -520,25 +520,25 @@ unsafe extern "C" fn substring_tostring(ss: Obj) -> Obj {
 // ───────────── Name、執行期、除錯、平台 ─────────────
 
 /// `Name.beq`：結構相等（anonymous = box(0)；str = ctor 1 [prefix, String]；num = ctor 2 [prefix, Nat]）。
-unsafe extern "C" fn name_eq(a: Obj, b: Obj) -> u8 {
-    unsafe fn eq(mut a: Obj, mut b: Obj) -> bool {
-        loop {
-            if a == b {
-                return true;
-            }
-            if is_scalar(a) || is_scalar(b) || tag_of(a) != tag_of(b) {
-                return false;
-            }
-            let (x, y) = (rd(a, 16), rd(b, 16));
-            let same = if tag_of(a) == 1 { sbytes(x) == sbytes(y) } else { nat_big(x) == nat_big(y) };
-            if !same {
-                return false;
-            }
-            a = rd(a, 8);
-            b = rd(b, 8);
+pub unsafe fn name_eq_raw(mut a: Obj, mut b: Obj) -> bool {
+    loop {
+        if a == b {
+            return true;
         }
+        if is_scalar(a) || is_scalar(b) || tag_of(a) != tag_of(b) || rd(a, 24) != rd(b, 24) {
+            return false;
+        }
+        let (x, y) = (rd(a, 16), rd(b, 16));
+        let same = if tag_of(a) == 1 { sbytes(x) == sbytes(y) } else { nat_big(x) == nat_big(y) };
+        if !same {
+            return false;
+        }
+        a = rd(a, 8);
+        b = rd(b, 8);
     }
-    eq(a, b) as u8
+}
+unsafe extern "C" fn name_eq(a: Obj, b: Obj) -> u8 {
+    name_eq_raw(a, b) as u8
 }
 extern "C" fn runtime_forget(a: Obj) -> Obj {
     rt_dec(a);

@@ -1,4 +1,6 @@
 import Std.Sync.Mutex
+import Lean.Util.FindExpr
+import Lean.Util.ReplaceExpr
 import Std.Time.DateTime.Timestamp
 /-! 差分測試的電池函式（由 samples/gen/batteries.py 產生，勿手改）。 -/
 
@@ -239,3 +241,70 @@ def syncBattery (_ : String) : IO String := do
   let total ← m.atomically get
   let now ← Std.Time.Timestamp.now
   return s!"total={total} nowPositive={decide (now.toSecondsSinceUnixEpoch.val > 1700000000)}"
+
+section ExprBattery
+open Lean
+
+def exprShow : Expr → String
+  | .bvar i => s!"#{i}"
+  | .fvar id => s!"f:{id.name}"
+  | .mvar id => s!"m:{id.name}"
+  | .sort l => s!"S({l})"
+  | .const n ls => s!"c:{n}{ls}"
+  | .app f a => s!"({exprShow f} {exprShow a})"
+  | .lam n t b bi => s!"(λ{n}:{exprShow t}.{exprShow b}|{bi.toUInt64})"
+  | .forallE n t b bi => s!"(Π{n}:{exprShow t}.{exprShow b}|{bi.toUInt64})"
+  | .letE n t v b nd => s!"(let {n}:{exprShow t}:={exprShow v};{exprShow b}|{nd})"
+  | .lit (.natVal v) => s!"{v}"
+  | .lit (.strVal v) => s!"'{v}'"
+  | .mdata _ e => s!"[md {exprShow e}]"
+  | .proj s i e => s!"{exprShow e}.{s}.{i}"
+
+def dataShow (e : Expr) : String :=
+  s!"<{e.hash},{e.looseBVarRange},{e.approxDepth},{bstr e.hasFVar}{bstr e.hasExprMVar}{bstr e.hasLevelMVar}{bstr e.hasLevelParam}>"
+
+def optShow : Option Expr → String
+  | some e => exprShow e
+  | none => "none"
+
+/-- Expr／Level：data 計算、instantiate/abstract/lift/lower、相等、全序、find/replace。 -/
+def batExpr (s : String) : String := Id.run do
+  let x := mkFVar ⟨Name.mkSimple s⟩
+  let y := mkFVar ⟨`y⟩
+  let m := mkMVar ⟨Name.mkNum `m 1⟩
+  let u := mkLevelParam `u
+  let lv := [Level.zero, mkLevelSucc Level.zero, u, mkLevelMax u (mkLevelSucc u), mkLevelIMax Level.zero u, mkLevelMVar ⟨`v⟩]
+  let nat := mkConst `Nat
+  let f := mkConst `f [u, Level.zero]
+  let es : List Expr := [
+    mkBVar 0, mkBVar 1, mkBVar 3, x, y, m, mkSort (mkLevelSucc u), nat, f,
+    mkApp f (mkBVar 0), mkApp2 f x (mkBVar 2), mkAppN f #[mkBVar 0, mkBVar 1, x, m],
+    mkLambda `a .default nat (mkApp f (mkBVar 0)),
+    mkLambda `a .implicit nat (mkApp2 f (mkBVar 1) (mkBVar 2)),
+    mkForall `b .instImplicit (mkSort u) (mkApp2 f (mkBVar 0) x),
+    mkLet `c nat (mkNatLit 3) (mkApp2 f (mkBVar 0) (mkBVar 1)),
+    .letE `c nat (mkBVar 0) (mkApp f (mkBVar 0)) true,
+    mkNatLit 42, mkStrLit s, mkMData {} (mkApp f (mkBVar 1)), mkProj `Prod 1 (mkApp f (mkBVar 0)),
+    mkApp (mkLambda `z .default nat (mkBVar 0)) m]
+  let mut r := ""
+  for l in lv do
+    r := r ++ s!"[L {l} {l.hash} {l.depth} {bstr l.hasMVar}{bstr l.hasParam}]"
+    for l2 in lv do
+      r := r ++ bstr (l == l2)
+  for e in es do
+    r := r ++ s!"\n{exprShow e} {dataShow e}"
+    r := r ++ s!" i:{exprShow (e.instantiate #[x, y])} i1:{exprShow (e.instantiate1 m)} ir:{exprShow (e.instantiateRev #[x, y])}"
+    r := r ++ s!" irg:{exprShow (e.instantiateRange 1 3 #[nat, x, y])} irr:{exprShow (e.instantiateRevRange 0 2 #[x, y, nat])}"
+    r := r ++ s!" a:{exprShow (e.abstract #[x, m])} ar:{exprShow (e.abstractRange 1 #[x, m])}"
+    r := r ++ s!" lift:{exprShow (e.liftLooseBVars 1 2)} lower:{exprShow (e.lowerLooseBVars 2 1)}"
+    r := r ++ s!" hl:{bstr (e.hasLooseBVar 0)}{bstr (e.hasLooseBVar 1)}{bstr (e.hasLooseBVar 2)}"
+    r := r ++ s!" find:{optShow (e.find? (·.isApp))} findx:{optShow (e.find? (·.isFVar))}"
+    r := r ++ s!" fe:{optShow (e.findExt? fun t => if t.isLambda then .done else if t.isBVar then .found else .visit)}"
+    r := r ++ s!" rep:{exprShow (e.replace fun t => if t.isBVar then some (mkNatLit 7) else none)}"
+    r := r ++ s!" d:{dataShow (e.instantiate #[x, y])}{dataShow (e.abstract #[x, m])}"
+    r := r ++ " cmp:"
+    for e2 in es do
+      r := r ++ s!"{bstr (e.equal e2)}{bstr (e.eqv e2)}{bstr (Expr.lt e e2)}{bstr (Expr.quickLt e e2)}"
+  return r
+
+end ExprBattery
