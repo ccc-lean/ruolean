@@ -95,6 +95,10 @@ fn lean_frontend(args: &[String]) -> AnyResult {
     if std::env::var_os("RUOLEAN_JIT_TOOLCHAIN").is_none() {
         std::env::set_var("RUOLEAN_JIT_TOOLCHAIN", "1");
     }
+    // 機器碼快取（v1.19）：預設開啟
+    if std::env::var_os("RUOLEAN_CODE_CACHE").is_none() {
+        std::env::set_var("RUOLEAN_CODE_CACHE", "1");
+    }
     let driver = match std::env::var_os("RUOLEAN_LEAN_DRIVER") {
         Some(d) => std::path::PathBuf::from(d),
         None => build_lean_driver(&sysroot)?,
@@ -389,6 +393,12 @@ fn run_entry(args: &[String]) -> AnyResult {
     }
     let t2 = std::time::Instant::now();
     let result = unsafe { invoke(p, &call_args) };
+    // 機器碼快取（v1.19）：寫回這次新編譯的函式
+    if let Some((hits, fresh)) = ruolean::codecache::finish() {
+        if timing {
+            eprintln!("[codecache] 從快取載入 {hits} 個函式，新編譯 {fresh} 個");
+        }
+    }
     if timing {
         let ns = |i: usize| std::time::Duration::from_nanos(ruolean::lower::LAZY_NS[i].load(std::sync::atomic::Ordering::Relaxed));
         eprintln!(

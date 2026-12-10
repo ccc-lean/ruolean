@@ -18,12 +18,15 @@ fn frontend_matches_native_lean() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let lib = ruolean::default_lean_lib();
     let sysroot = lib.parent().and_then(|p| p.parent()).expect("工具鏈根目錄");
-    for name in CASES {
+    // 機器碼快取放在暫存目錄；每個案例跑兩次，第二次從快取載入（v1.19）
+    let cache = std::env::temp_dir().join(format!("ruolean-frontend-cache-{}", std::process::id()));
+    for name in CASES.iter().flat_map(|n| [n, n]) {
         let src = root.join(format!("tests/frontend/{name}.lean"));
         let expected = std::fs::read_to_string(root.join(format!("tests/frontend/{name}.expected"))).unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_ruolean"))
             .args(["lean".as_ref(), src.as_os_str()])
             .env("LEAN_SYSROOT", sysroot)
+            .env("RUOLEAN_CODE_CACHE", &cache)
             .output()
             .expect("執行 ruolean");
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -36,6 +39,7 @@ fn frontend_matches_native_lean() {
 
     let native = root.join("samples/.lake/build/bin/leandriver");
     if !native.exists() {
+        let _ = std::fs::remove_dir_all(&cache);
         return;
     }
     let src = root.join("samples/Samples.lean");
@@ -47,10 +51,12 @@ fn frontend_matches_native_lean() {
     let out = Command::new(env!("CARGO_BIN_EXE_ruolean"))
         .args(["lean".as_ref(), src.as_os_str(), "-o".as_ref(), b.as_os_str()])
         .env("LEAN_SYSROOT", sysroot)
+        .env("RUOLEAN_CODE_CACHE", &cache)
         .output()
         .expect("執行 ruolean");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let (x, y) = (std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
     assert!(x == y, "olean 不同：原生 {} 位元組、JIT {} 位元組", x.len(), y.len());
     std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(&cache);
 }

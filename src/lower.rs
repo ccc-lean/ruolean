@@ -332,6 +332,14 @@ impl Program {
         self.decls.len()
     }
 
+    /// 載入的模組檔案的身分（路徑、大小、修改時間），機器碼快取的鍵用。
+    pub fn fingerprint(&self, h: &mut impl std::hash::Hasher) {
+        for p in &self.olean_paths {
+            crate::codecache::hash_file(h, p);
+            crate::codecache::hash_file(h, &ir_source(p));
+        }
+    }
+
     /// 以多執行緒預先解碼這些宣告（結果快取在各自的 `OnceLock`，之後的 `get` 不再解碼）。
     pub fn prefetch(&self, names: &[Name]) {
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -458,8 +466,7 @@ fn define_native_adapter(
         fb.seal_all_blocks();
         fb.finalize(module.target_config());
     }
-    module.define_function(id, ctx).map_err(|e| format!("原生轉接函式: {e:?}"))?;
-    module.clear_context(ctx);
+    define_ctx(module, ctx, id, "原生轉接函式")?;
     Ok(())
 }
 
@@ -470,21 +477,22 @@ fn define_native_constant(
     fbctx: &mut FunctionBuilderContext,
     result: &IrType,
     id: FuncId,
-    addr: usize,
+    name: &Name,
 ) -> Result<(), String> {
     ctx.func.signature = signature(module, &[], result)?;
+    // 全域變數的位址：資料符號 `lnat:名稱` 的重定位（`jb.symbol` 登記了位址）
+    let data = module.declare_data(&format!("lnat:{name}"), Linkage::Import, false, false).map_err(|e| e.to_string())?;
     {
         let mut fb = FunctionBuilder::new(&mut ctx.func, fbctx);
         let entry = fb.create_block();
         fb.switch_to_block(entry);
-        let a = fb.ins().iconst(types::I64, addr as i64);
+        let a = data_addr(&mut fb, data, 0);
         let v = fb.ins().load(cl(result)?, MemFlagsData::trusted(), a, 0);
         fb.ins().return_(&[v]);
         fb.seal_all_blocks();
         fb.finalize(module.target_config());
     }
-    module.define_function(id, ctx).map_err(|e| format!("原生常數: {e:?}"))?;
-    module.clear_context(ctx);
+    define_ctx(module, ctx, id, "原生常數")?;
     Ok(())
 }
 
@@ -519,8 +527,7 @@ fn define_array_adapter(
         fb.seal_all_blocks();
         fb.finalize(module.target_config());
     }
-    module.define_function(id, ctx).map_err(|e| format!("參數陣列轉接函式: {e:?}"))?;
-    module.clear_context(ctx);
+    define_ctx(module, ctx, id, "參數陣列轉接函式")?;
     Ok(())
 }
 
@@ -572,8 +579,7 @@ fn define_c_adapter(
         fb.seal_all_blocks();
         fb.finalize(module.target_config());
     }
-    module.define_function(id, ctx).map_err(|e| format!("C 轉接函式: {e:?}"))?;
-    module.clear_context(ctx);
+    define_ctx(module, ctx, id, "C 轉接函式")?;
     Ok(())
 }
 
@@ -926,7 +932,11 @@ struct Shared<'a> {
     arrs: &'a HashMap<Name, FuncId>,
     /// 惰性編譯的函式：FuncId → 位址槽的索引（見 `emit_lazy_addr`）
     lazy: Option<&'a HashMap<FuncId, usize>>,
+    /// 這個行程中第幾次編譯：常數的快取格以它區分（同一行程編譯兩個程式時不共用）
+    gen: usize,
 }
+
+static COMPILE_GEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 impl Shared<'_> {
     fn lazy_slot(&self, id: FuncId) -> Option<usize> {
@@ -953,7 +963,14 @@ struct Job<'p> {
 fn compile_parallel(module: &mut JITModule, sh: &Shared, jobs: &[Job]) -> Result<(), String> {
     type Out = Code;
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-    for batch in jobs.chunks(BATCH) {
+    // 機器碼快取中有的直接放入（v1.19）
+    let mut rest: Vec<&Job> = Vec::with_capacity(jobs.len());
+    for j in jobs {
+        if !crate::codecache::define_cached(module, j.id)? {
+            rest.push(j);
+        }
+    }
+    for batch in rest.chunks(BATCH) {
         let t = std::time::Instant::now();
         let m = Env::of(module);
         let next = std::sync::atomic::AtomicUsize::new(0);
@@ -988,9 +1005,11 @@ fn compile_parallel(module: &mut JITModule, sh: &Shared, jobs: &[Job]) -> Result
         }
         // 依原本的順序放入（JIT 記憶體的佈局與單執行緒時相同）
         all.sort_unstable_by_key(|(i, _)| *i);
-        for (_, (id, align, bytes, relocs)) in all {
-            module.define_function_bytes(id, align, &bytes, &relocs).map_err(|e| format!("{e:?}"))?;
+        for (_, (id, align, bytes, relocs)) in &all {
+            module.define_function_bytes(*id, *align, bytes, relocs).map_err(|e| format!("{e:?}"))?;
         }
+        let codes: Vec<Code> = all.into_iter().map(|(_, c)| c).collect();
+        crate::codecache::record(module.declarations(), &codes);
         CODEGEN_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     }
     Ok(())
@@ -1001,12 +1020,75 @@ fn compile_parallel(module: &mut JITModule, sh: &Shared, jobs: &[Job]) -> Result
 struct Env<'m> {
     decls: &'m cranelift_module::ModuleDeclarations,
     isa: &'m dyn cranelift_codegen::isa::TargetIsa,
+    data: RtData,
 }
 
 impl<'m> Env<'m> {
     fn of(module: &'m JITModule) -> Self {
-        Env { decls: module.declarations(), isa: module.isa() }
+        Env { decls: module.declarations(), isa: module.isa(), data: RtData::of(module) }
     }
+}
+
+/// 程式碼引用的執行期資料符號（v1.19：以重定位取代內嵌的行程位址，機器碼才能快取）。
+#[derive(Clone, Copy)]
+struct RtData {
+    /// 常數池（`codecache::pool_base`）
+    pool: cranelift_module::DataId,
+    /// 惰性編譯的位址槽
+    slots: cranelift_module::DataId,
+    /// `rt::PENDING_ANY`
+    pending: cranelift_module::DataId,
+}
+
+const RT_DATA: [&str; 3] = ["rt:pool", "rt:lazy_slots", "rt:pending_any"];
+
+impl RtData {
+    fn declare(module: &mut JITModule) -> Result<(), String> {
+        for n in RT_DATA {
+            module.declare_data(n, Linkage::Import, true, false).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn of(module: &JITModule) -> Self {
+        let d = |n: &str| match module.get_name(n) {
+            Some(cranelift_module::FuncOrDataId::Data(d)) => d,
+            _ => panic!("未宣告的資料符號 {n}"),
+        };
+        RtData { pool: d(RT_DATA[0]), slots: d(RT_DATA[1]), pending: d(RT_DATA[2]) }
+    }
+}
+
+/// 資料符號的位址加上位移（重定位，不內嵌行程位址）。
+fn data_addr(fb: &mut FunctionBuilder, id: cranelift_module::DataId, offset: i64) -> Value {
+    let r = fb.func.declare_imported_user_function(cranelift_codegen::ir::UserExternalName { namespace: 1, index: id.as_u32() });
+    let gv = fb.create_global_value(cranelift_codegen::ir::GlobalValueData::Symbol {
+        name: cranelift_codegen::ir::ExternalName::user(r),
+        offset: cranelift_codegen::ir::immediates::Imm64::new(offset),
+        colocated: false,
+        tls: false,
+    });
+    fb.ins().symbol_value(types::I64, gv)
+}
+
+/// 永久保存的位元組的位址（放在常數池，程式碼從池中讀取）。
+fn pool_bytes(fb: &mut FunctionBuilder, env: Env, b: &[u8]) -> Value {
+    let k = crate::codecache::intern_bytes(b);
+    let a = data_addr(fb, env.data.pool, 8 * k as i64);
+    fb.ins().load(types::I64, MemFlagsData::trusted(), a, 0)
+}
+
+/// 定義函式：快取中有就直接放入機器碼，否則編譯 `ctx.func` 並記錄到快取。
+fn define_ctx(module: &mut JITModule, ctx: &mut Context, id: FuncId, what: &str) -> Result<(), String> {
+    if crate::codecache::define_cached(module, id).map_err(|e| format!("{what}: {e}"))? {
+    } else {
+        let mut cp = cranelift_codegen::control::ControlPlane::default();
+        let code = codegen(Env::of(module), ctx, &mut cp, &Name::anonymous(), id).map_err(|e| format!("{what}: {e}"))?;
+        module.define_function_bytes(code.0, code.1, &code.2, &code.3).map_err(|e| format!("{what}: {e:?}"))?;
+        crate::codecache::record(module.declarations(), std::slice::from_ref(&code));
+    }
+    module.clear_context(ctx);
+    Ok(())
 }
 
 /// 一個函式的機器碼與重定位（之後以 `define_function_bytes` 放進模組）。
@@ -1107,7 +1189,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         let maybe = self.fb.create_block();
         self.fb.append_block_param(join, ty);
         // 快速路徑：全域計數為 0 表示沒有任何執行緒有待處理錯誤（一次讀取，不呼叫執行期）
-        let ga = self.fb.ins().iconst(types::I64, &rt::PENDING_ANY as *const _ as i64);
+        let ga = data_addr(&mut self.fb, self.module.data.pending, 0);
         let any = self.fb.ins().load(types::I64, MemFlagsData::trusted(), ga, 0);
         self.fb.ins().brif(any, maybe, &[], okb, &[]);
         self.fb.switch_to_block(maybe);
@@ -1146,9 +1228,8 @@ impl<'a, 'b> Lower<'a, 'b> {
 
     /// 執行期發現的錯誤（例如不可達的分支）：設定旗標並回傳。
     fn raise_and_return(&mut self, msg: &str) {
-        let bytes: &'static [u8] = Box::leak(msg.as_bytes().to_vec().into_boxed_slice());
-        let ptr = self.fb.ins().iconst(types::I64, bytes.as_ptr() as i64);
-        let len = self.fb.ins().iconst(types::I64, bytes.len() as i64);
+        let ptr = pool_bytes(&mut self.fb, self.module, msg.as_bytes());
+        let len = self.fb.ins().iconst(types::I64, msg.len() as i64);
         self.rt("fail", &[ptr, len]);
         let d = self.default_ret();
         self.fb.ins().return_(&[d]);
@@ -1431,8 +1512,8 @@ impl<'a, 'b> Lower<'a, 'b> {
             FnBody::Del { x, b } => {
                 let v = self.use_var(*x);
                 // 第二個參數：所在函式名（除錯模式下錯誤的 del 會印出來）
-                let name: &'static str = Box::leak(format!("{}\0", self.self_name).into_boxed_str());
-                let w = self.fb.ins().iconst(types::I64, name.as_ptr() as i64);
+                let name = format!("{}\0", self.self_name);
+                let w = pool_bytes(&mut self.fb, self.module, name.as_bytes());
                 self.rt("del", &[v, w]);
                 self.lower_body(b)
             }
@@ -1465,7 +1546,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             }
             FnBody::Unreachable => {
                 let msg = format!("執行到不可達的程式碼（unreachable，在 {}）", self.self_name);
-                self.raise_and_return(Box::leak(msg.into_boxed_str()));
+                self.raise_and_return(&msg);
                 Ok(())
             }
         }
@@ -1662,8 +1743,9 @@ impl<'a, 'b> Lower<'a, 'b> {
                         Some(v) if v <= rt::MAX_SMALL_NAT => self.fb.ins().iconst(i, rt::box_nat(v) as i64),
                         _ => {
                             // 大數：limb 永久保存，執行期建立大數物件
-                            let limbs: &'static [u64] = Box::leak(n.to_u64_digits().into_boxed_slice());
-                            let ptr = self.fb.ins().iconst(i, limbs.as_ptr() as i64);
+                            let limbs = n.to_u64_digits();
+                            let bytes: Vec<u8> = limbs.iter().flat_map(|l| l.to_ne_bytes()).collect();
+                            let ptr = pool_bytes(&mut self.fb, self.module, &bytes);
                             let len = self.fb.ins().iconst(i, limbs.len() as i64);
                             self.rt_val("mk_big", &[ptr, len])
                         }
@@ -1675,9 +1757,8 @@ impl<'a, 'b> Lower<'a, 'b> {
             }
             Expr::Lit(LitVal::Str(s)) => {
                 // 字串常數的位元組永久保存（程式碼產生時配置，不釋放）
-                let bytes: &'static [u8] = Box::leak(s.as_bytes().to_vec().into_boxed_slice());
-                let ptr = self.fb.ins().iconst(i, bytes.as_ptr() as i64);
-                let len = self.fb.ins().iconst(i, bytes.len() as i64);
+                let ptr = pool_bytes(&mut self.fb, self.module, s.as_bytes());
+                let len = self.fb.ins().iconst(i, s.len() as i64);
                 self.rt_val("mk_string", &[ptr, len])
             }
             Expr::IsShared(x) => {
@@ -1715,10 +1796,7 @@ fn define_body(
     is_const: bool,
 ) -> Result<(), String> {
     build_body(Env::of(module), ctx, fbctx, sh, name, params, result, body, is_const)?;
-    module
-        .define_function(id, ctx)
-        .map_err(|e| format!("{name}: 編譯失敗: {e:?}"))?;
-    module.clear_context(ctx);
+    define_ctx(module, ctx, id, &format!("{name}"))?;
     Ok(())
 }
 
@@ -1791,8 +1869,7 @@ fn define_init_body(
         fb.seal_all_blocks();
         fb.finalize(module.target_config());
     }
-    module.define_function(id, ctx).map_err(|e| format!("初始化本體: {e:?}"))?;
-    module.clear_context(ctx);
+    define_ctx(module, ctx, id, "初始化本體")?;
     Ok(())
 }
 
@@ -1807,10 +1884,7 @@ fn define_getter(
     body_id: FuncId,
 ) -> Result<(), String> {
     build_getter(Env::of(module), ctx, fbctx, sh, result, body_id)?;
-    module
-        .define_function(id, ctx)
-        .map_err(|e| format!("取值函式編譯失敗: {e:?}"))?;
-    module.clear_context(ctx);
+    define_ctx(module, ctx, id, "取值函式")?;
     Ok(())
 }
 
@@ -1826,10 +1900,10 @@ fn build_getter(
     let i = types::I64;
     let t = cl(result)?;
     ctx.func.signature = signature_cc(module.isa.default_call_conv(), &[], result)?;
-    let val_cell: &'static mut u64 = Box::leak(Box::new(0u64));
-    let flag_cell: &'static mut u64 = Box::leak(Box::new(0u64));
-    let val_addr = val_cell as *mut u64 as i64;
-    let flag_addr = flag_cell as *mut u64 as i64;
+    // 快取格放在常數池，以本體的名稱識別（機器碼快取載入時仍指向同一格）
+    let bname = module.decls.get_function_decl(body_id).name.clone().unwrap_or_default();
+    let val_cell = crate::codecache::named_cell(&format!("{}:val:{bname}", sh.gen));
+    let flag_cell = crate::codecache::named_cell(&format!("{}:flag:{bname}", sh.gen));
     let obj = is_obj(result);
     {
         let mut fb = FunctionBuilder::new(&mut ctx.func, fbctx);
@@ -1841,9 +1915,9 @@ fn build_getter(
         // 多執行緒（Task）可能同時第一次取值：先讀旗標、fence（acquire）後才讀值；
         // 寫入端先寫值、fence（release）後才設旗標。兩個執行緒同時計算時各自得到有效值
         //（值已標為永久物件，晚到的那份只是不被快取）。
-        let fa = fb.ins().iconst(i, flag_addr);
+        let fa = data_addr(&mut fb, module.data.pool, 8 * flag_cell as i64);
         let flag = fb.ins().load(i, MemFlagsData::trusted(), fa, 0);
-        let va = fb.ins().iconst(i, val_addr);
+        let va = data_addr(&mut fb, module.data.pool, 8 * val_cell as i64);
         let hit = fb.create_block();
         fb.ins().brif(flag, hit, &[], comp, &[]);
 
@@ -1949,6 +2023,7 @@ fn compile_with(
     native: &HashMap<String, usize>,
     lazy: bool,
 ) -> Result<Compiled, String> {
+    let gen = COMPILE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut tph = std::time::Instant::now();
     // 1. 收集可達宣告
     let mut order: Vec<Name> = Vec::new();
@@ -2054,6 +2129,13 @@ fn compile_with(
     for h in &helpers {
         jb.symbol(format!("rt:{}", h.name), h.ptr as *const u8);
     }
+    jb.symbol(RT_DATA[0], crate::codecache::pool_base());
+    jb.symbol(RT_DATA[2], &rt::PENDING_ANY as *const _ as *const u8);
+    // 位址槽在宣告之後才配置：finalize 時才查
+    jb.symbol_lookup_fn(Box::new(|n| match n {
+        "rt:lazy_slots" => LAZY_SLOTS.get().map(|s| s.as_ptr() as *const u8),
+        _ => None,
+    }));
     let mut externs: HashMap<Name, usize> = HashMap::new();
     // C ABI 且有 ◾/void 參數的 extern：經轉接函式呼叫
     let mut cabi: HashSet<Name> = HashSet::new();
@@ -2082,6 +2164,7 @@ fn compile_with(
         }
     }
     let mut module = JITModule::new(jb);
+    RtData::declare(&mut module)?;
 
     phase("可達性與外部函式", &mut tph);
     // 3. 宣告所有函式（前向參照需要先宣告）
@@ -2206,6 +2289,21 @@ fn compile_with(
     } else {
         None
     };
+    // 機器碼快取（v1.19）：鍵是程式（載入的檔案）、入口與影響降階的設定
+    {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        prog.fingerprint(&mut h);
+        roots.hash(&mut h);
+        (lenient, lazy, crate::leanmode::enabled(), crate::leanmode::jit_toolchain()).hash(&mut h);
+        for v in ["RUOLEAN_EXT_FIRST", "RUOLEAN_REGALLOC", "RUOLEAN_LEAN_RUNTIME"] {
+            std::env::var(v).ok().hash(&mut h);
+        }
+        let mut nk: Vec<&String> = native.keys().collect();
+        nk.sort();
+        nk.hash(&mut h);
+        crate::codecache::begin(&module, h.finish(), lazy_jobs.len());
+    }
     // 4. 定義函式本體
     let shared = Shared {
         prog,
@@ -2213,6 +2311,7 @@ fn compile_with(
         rts: &rts,
         arrs: &arrs,
         lazy: lazy_ids.as_ref(),
+        gen,
     };
     let mut ctx = module.make_context();
     let mut fbctx = FunctionBuilderContext::new();
@@ -2230,10 +2329,10 @@ fn compile_with(
             define_c_adapter(&mut module, &mut ctx, &mut fbctx, &decl.params, &decl.result, fns[n], *cid)?;
             continue;
         }
-        if let Some(&addr) = lean_natives.get(n) {
+        if lean_natives.contains_key(n) {
             match native_imports.get(n) {
                 Some(imp) => define_native_adapter(&mut module, &mut ctx, &mut fbctx, &decl.params, &decl.result, fns[n], *imp)?,
-                None => define_native_constant(&mut module, &mut ctx, &mut fbctx, &decl.result, fns[n], addr)?,
+                None => define_native_constant(&mut module, &mut ctx, &mut fbctx, &decl.result, fns[n], n)?,
             }
             continue;
         }
@@ -2261,8 +2360,20 @@ fn compile_with(
         let cg = std::time::Duration::from_nanos(CODEGEN_NS.load(std::sync::atomic::Ordering::Relaxed));
         eprintln!("[timing]   定義本體 {:?}（其中 Cranelift 程式碼產生 {cg:?}）", tph.elapsed());
     }
+    // 快取中有的惰性函式直接放入，finalize 後填位址槽
+    let mut lazy_cached = Vec::new();
+    for (k, (_, id, _)) in lazy_jobs.iter().enumerate() {
+        if crate::codecache::define_cached(&mut module, *id)? {
+            lazy_cached.push((k, *id));
+        }
+    }
     tph = std::time::Instant::now();
     module.finalize_definitions().map_err(|e| e.to_string())?;
+    if let Some(slots) = LAZY_SLOTS.get().filter(|_| lazy_ids.is_some()) {
+        for (k, id) in lazy_cached {
+            slots[k].store(module.get_finalized_function(id) as u64, std::sync::atomic::Ordering::Release);
+        }
+    }
     phase("finalize", &mut tph);
     if std::env::var_os("RUOLEAN_PERFMAP").is_some() {
         write_perf_map(&module, fns.iter().chain(bodies.iter()));
@@ -2280,14 +2391,17 @@ fn compile_with(
         arrs: Box::leak(Box::new(arrs)),
         ids: Box::leak(Box::new(ids.clone())),
         jobs: lazy_jobs,
+        gen,
     };
     let _ = LAZY_MODULE.set(std::sync::Mutex::new(SendModule(module)));
     let isa: &'static dyn cranelift_codegen::isa::TargetIsa = &**Box::leak(Box::new(isa_keep));
     // SAFETY：模組放在靜態的 Mutex 裡，之後不會移動；宣告表在宣告階段後不再改變
     //（惰性編譯只定義函式），所以編譯執行緒可以不持鎖讀取它。
-    let decls: &'static cranelift_module::ModuleDeclarations =
-        unsafe { &*(LAZY_MODULE.get().expect("剛設定").lock().unwrap().0.declarations() as *const _) };
-    let lz: &'static Lazy = Box::leak(Box::new(Lazy { st, env: Env { decls, isa } }));
+    let (decls, data): (&'static cranelift_module::ModuleDeclarations, RtData) = {
+        let g = LAZY_MODULE.get().expect("剛設定").lock().unwrap();
+        (unsafe { &*(g.0.declarations() as *const _) }, RtData::of(&g.0))
+    };
+    let lz: &'static Lazy = Box::leak(Box::new(Lazy { st, env: Env { decls, isa, data } }));
     let (tx, rx) = std::sync::mpsc::channel();
     let _ = LAZY_TX.set(std::sync::Mutex::new(tx));
     std::thread::Builder::new()
@@ -2323,6 +2437,7 @@ struct LazyState {
     ids: &'static HashMap<FuncId, usize>,
     /// 位址槽索引 → (宣告, 要定義的 FuncId, 是否為常數的本體)
     jobs: Vec<(Name, FuncId, bool)>,
+    gen: usize,
 }
 
 /// 是否啟用惰性編譯（`RUOLEAN_LAZY=0` 關閉；`RUOLEAN_PERFMAP` 需要全部的位址，也關閉）。
@@ -2359,7 +2474,7 @@ struct Lazy {
 impl Lazy {
     fn shared(&self) -> Shared<'static> {
         let st: &'static LazyState = unsafe { &*(&self.st as *const LazyState) };
-        Shared { prog: st.prog, fns: st.fns, rts: st.rts, arrs: st.arrs, lazy: Some(st.ids) }
+        Shared { prog: st.prog, fns: st.fns, rts: st.rts, arrs: st.arrs, lazy: Some(st.ids), gen: st.gen }
     }
 
     /// 降階並產生 `k` 的機器碼（不持模組的鎖）。
@@ -2386,12 +2501,13 @@ impl Lazy {
         let slots = LAZY_SLOTS.get().expect("惰性編譯的位址槽");
         let mut guard = LAZY_MODULE.get().expect("惰性編譯的模組").lock().unwrap();
         let module = &mut guard.0;
-        for (id, align, bytes, relocs) in codes {
-            if let Err(e) = module.define_function_bytes(id, align, &bytes, &relocs) {
+        for (id, align, bytes, relocs) in &codes {
+            if let Err(e) = module.define_function_bytes(*id, *align, bytes, relocs) {
                 eprintln!("惰性編譯失敗: {e}");
                 std::process::exit(1);
             }
         }
+        crate::codecache::record(module.declarations(), &codes);
         if let Err(e) = module.finalize_definitions() {
             eprintln!("惰性編譯失敗: {e}");
             std::process::exit(1);
@@ -2426,8 +2542,7 @@ fn lazy_thread(lz: &'static Lazy, rx: std::sync::mpsc::Receiver<LazyRequest>) {
 /// 產生「取得惰性函式 `k` 的位址」的程式碼：讀位址槽，是 0 才呼叫 `rt_lazy_compile`。
 fn emit_lazy_addr(fb: &mut FunctionBuilder, env: Env, sh: &Shared, k: usize) -> Value {
     let i = types::I64;
-    let base = LAZY_SLOTS.get().expect("惰性編譯的位址槽").as_ptr() as i64 + 8 * k as i64;
-    let a = fb.ins().iconst(i, base);
+    let a = data_addr(fb, env.data.slots, 8 * k as i64);
     let p = fb.ins().load(i, MemFlagsData::trusted(), a, 0);
     let slow = fb.create_block();
     let done = fb.create_block();
@@ -2477,6 +2592,7 @@ pub fn check_lowering(prog: &Program, names: &[Name]) -> Vec<(Name, String)> {
     };
     let jb = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
     let mut module = JITModule::new(jb);
+    RtData::declare(&mut module).expect("資料符號");
     let helpers = rt_helpers();
     let mut rts: HashMap<&'static str, FuncId> = HashMap::new();
     for h in &helpers {
@@ -2539,7 +2655,7 @@ pub fn check_lowering(prog: &Program, names: &[Name]) -> Vec<(Name, String)> {
         }
     }
     let no_arrs = HashMap::new();
-    let shared = Shared { prog, fns: &fns, rts: &rts, arrs: &no_arrs, lazy: None };
+    let shared = Shared { prog, fns: &fns, rts: &rts, arrs: &no_arrs, lazy: None, gen: usize::MAX };
     let mut ctx = module.make_context();
     let mut fbctx = FunctionBuilderContext::new();
     for (n, bid, getter) in &bodies {
@@ -2647,9 +2763,8 @@ fn define_stub(
         let entry = fb.create_block();
         fb.append_block_params_for_function_params(entry);
         fb.switch_to_block(entry);
-        let bytes: &'static [u8] = Box::leak(msg.into_bytes().into_boxed_slice());
-        let ptr = fb.ins().iconst(types::I64, bytes.as_ptr() as i64);
-        let len = fb.ins().iconst(types::I64, bytes.len() as i64);
+        let ptr = pool_bytes(&mut fb, Env::of(module), msg.as_bytes());
+        let len = fb.ins().iconst(types::I64, msg.len() as i64);
         let fr = module.declare_func_in_func(rts["fail"], fb.func);
         fb.ins().call(fr, &[ptr, len]);
         let d = if is_obj(result) {
@@ -2661,10 +2776,7 @@ fn define_stub(
         fb.seal_all_blocks();
         fb.finalize(module.target_config());
     }
-    module
-        .define_function(id, ctx)
-        .map_err(|e| format!("stub 編譯失敗: {e:?}"))?;
-    module.clear_context(ctx);
+    define_ctx(module, ctx, id, "stub")?;
     Ok(())
 }
 

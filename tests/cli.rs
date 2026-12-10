@@ -41,3 +41,37 @@ fn search_path_includes_workspace_packages() {
     assert!(!search.iter().any(|p| p.to_string_lossy().contains("unbuilt")), "{search:?}");
     std::fs::remove_dir_all(&ws).unwrap();
 }
+
+/// 機器碼快取（v1.19）：第一次執行寫入快取；驗證模式在另一個行程重新編譯，機器碼要與快取逐位元組相同
+///（不可以內嵌行程相關的位址）；第三次全部從快取載入、不再編譯，結果相同。一般與惰性編譯各一次。
+#[test]
+fn code_cache_round_trip() {
+    let Some(olean) = samples_olean("InitRun") else { return };
+    for lazy in ["0", "1"] {
+        let dir = std::env::temp_dir().join(format!("ruolean-cc-{}-{lazy}", std::process::id()));
+        let run = |verify: bool| {
+            let out = Command::new(env!("CARGO_BIN_EXE_ruolean"))
+                .arg("run")
+                .arg(&olean)
+                .arg("main")
+                .env("RUOLEAN_CODE_CACHE", &dir)
+                .env("RUOLEAN_CODE_CACHE_VERIFY", if verify { "1" } else { "0" })
+                .env("RUOLEAN_LAZY", lazy)
+                .env("RUOLEAN_TIMING", "1")
+                .output()
+                .expect("執行 ruolean");
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "lazy={lazy}: {stderr}");
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "counter=30 initializing=false", "lazy={lazy}: {stderr}");
+            stderr
+        };
+        let first = run(false);
+        assert!(first.contains("從快取載入 0 個函式"), "lazy={lazy}: {first}");
+        let verify = run(true);
+        assert!(verify.contains("個與快取相同，0 個不同"), "lazy={lazy}: {verify}");
+        assert!(!verify.contains("驗證：0 個"), "lazy={lazy}: 沒有比較到任何函式: {verify}");
+        let cached = run(false);
+        assert!(cached.contains("新編譯 0 個") && !cached.contains("從快取載入 0 個"), "lazy={lazy}: {cached}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
