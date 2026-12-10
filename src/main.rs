@@ -340,10 +340,15 @@ fn run_entry(args: &[String]) -> AnyResult {
         call_args.push(rt::box_nat(0)); // IO 世界狀態
     }
     let t1 = std::time::Instant::now();
-    let compiled = if std::env::var("RUOLEAN_LENIENT").as_deref() == Ok("1") {
-        ruolean::lower::compile_native_lenient(&prog, &roots, libs.symbols())?
+    let lenient = std::env::var("RUOLEAN_LENIENT").as_deref() == Ok("1");
+    // 惰性編譯（v1.18）：函式第一次被呼叫時才編譯；程式要活到行程結束
+    let prog: &'static ruolean::lower::Program = Box::leak(Box::new(prog));
+    let compiled = if ruolean::lower::lazy_enabled() {
+        ruolean::lower::compile_native_lazy(prog, &roots, libs.symbols(), lenient)?
+    } else if lenient {
+        ruolean::lower::compile_native_lenient(prog, &roots, libs.symbols())?
     } else {
-        ruolean::lower::compile_native(&prog, &roots, libs.symbols())?
+        ruolean::lower::compile_native(prog, &roots, libs.symbols())?
     };
     for (d, f) in &inits {
         let g = compiled.entry(d).ok_or_else(|| format!("無法取得 {d} 的位址"))?;
@@ -372,14 +377,31 @@ fn run_entry(args: &[String]) -> AnyResult {
     if timing {
         // RUOLEAN_TIMING=1：啟動時間分解（載入 IR / JIT 編譯）
         eprintln!(
-            "[timing] 載入 {} 條宣告 {:?}；編譯 {} 個函式 {:?}",
+            "[timing] 載入 {} 條宣告 {:?}；編譯 {} 個函式 {:?}（其中惰性編譯了 {} 個）",
             prog.len(),
             t1 - t0,
             compiled.len(),
-            t1.elapsed()
+            t1.elapsed(),
+            ruolean::lower::LAZY_COMPILED.load(std::sync::atomic::Ordering::Relaxed)
         );
+        let ns = |i: usize| std::time::Duration::from_nanos(ruolean::lower::LAZY_NS[i].load(std::sync::atomic::Ordering::Relaxed));
+        eprintln!("[timing]   惰性編譯：降階與程式碼產生 {:?}、finalize {:?}", ns(0), ns(1));
     }
+    let t2 = std::time::Instant::now();
     let result = unsafe { invoke(p, &call_args) };
+    if timing {
+        let ns = |i: usize| std::time::Duration::from_nanos(ruolean::lower::LAZY_NS[i].load(std::sync::atomic::Ordering::Relaxed));
+        eprintln!(
+            "[timing] 執行 {entry_name} {:?}（惰性編譯累計 {} 個：{:?} + finalize {:?}；呼叫端等待 {} 次 {:?}）",
+            t2.elapsed(),
+            ruolean::lower::LAZY_COMPILED.load(std::sync::atomic::Ordering::Relaxed),
+            ns(0),
+            ns(1),
+            ruolean::lower::LAZY_NS[3].load(std::sync::atomic::Ordering::Relaxed),
+            ns(2)
+        );
+        eprintln!("[timing]   其中降階 {:?}", std::time::Duration::from_nanos(ruolean::lower::LAZY_BUILD_NS.load(std::sync::atomic::Ordering::Relaxed)));
+    }
     if is_io {
         // IO 入口：執行期錯誤轉成 Lean 的 IO 錯誤結果
         let r = ruolean::rt::finish_io(result, rt::box_nat(0));

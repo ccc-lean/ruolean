@@ -300,24 +300,33 @@ fn samples_match_lean_golden() {
             funcs.sort();
             funcs.dedup();
             let roots: Vec<_> = funcs.iter().map(|f| parse_name(f)).collect();
-            let compiled = compile(&prog, &roots).expect("編譯 golden 中的函式");
-
+            // 先一般編譯，再惰性編譯（v1.18：函式第一次被呼叫時才編譯），各跑一次全部案例
+            let prog: &'static Program = Box::leak(Box::new(prog));
             let mut failures = Vec::new();
-            let mut passed = 0usize;
-            for c in &cases {
-                if std::env::var("RUOLEAN_TRACE").is_ok() {
-                    eprintln!("CASE {}", c.id);
-                }
-                let p = compiled.entry(&parse_name(&c.func)).expect("入口");
-                let args: Vec<Av> = c.args.iter().map(|s| make_arg(s)).collect();
-                let got = unsafe { render(&c.kind, call(p, &args, &c.kind)) };
-                if got == c.expected {
-                    passed += 1;
+            for lazy in [false, true] {
+                let compiled = if lazy {
+                    ruolean::lower::compile_native_lazy(prog, &roots, &Default::default(), false).expect("惰性編譯 golden 中的函式")
                 } else {
-                    failures.push(format!("{} ({}): 得到 {got:?}，Lean 期望 {:?}", c.id, c.func, c.expected));
+                    compile(prog, &roots).expect("編譯 golden 中的函式")
+                };
+                let mode = if lazy { "惰性" } else { "一般" };
+
+                let mut passed = 0usize;
+                for c in &cases {
+                    if std::env::var("RUOLEAN_TRACE").is_ok() {
+                        eprintln!("CASE {}", c.id);
+                    }
+                    let p = compiled.entry(&parse_name(&c.func)).expect("入口");
+                    let args: Vec<Av> = c.args.iter().map(|s| make_arg(s)).collect();
+                    let got = unsafe { render(&c.kind, call(p, &args, &c.kind)) };
+                    if got == c.expected {
+                        passed += 1;
+                    } else {
+                        failures.push(format!("[{mode}] {} ({}): 得到 {got:?}，Lean 期望 {:?}", c.id, c.func, c.expected));
+                    }
                 }
+                println!("差分測試（{mode}編譯）：{passed}/{} 通過", cases.len());
             }
-            println!("差分測試：{passed}/{} 通過", cases.len());
             failures
         })
         .expect("spawn");

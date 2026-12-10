@@ -42,7 +42,8 @@ ruolean lean <檔案.lean> [-o 輸出.olean]         # 以 JIT 的 Lean 前端�
 ruolean lean 檔案.lean [-o 輸出.olean]
 ```
 
-parser、elaborator、tactic 等 Lean 寫的部分都由 ruolean JIT（啟動時平行編譯約 19 萬個函式，約半分鐘），
+parser、elaborator、tactic 等 Lean 寫的部分都由 ruolean JIT（v1.18 起惰性編譯：函式第一次被呼叫時才編譯，
+只需要約 19 萬個中的 6 萬個；`RUOLEAN_LAZY=0` 改回啟動時全部平行編譯），
 kernel 與 olean 讀寫呼叫 libleanshared；訊息與寫出的 olean 與原生 `lean` 逐位元組相同。
 工具鏈取 `LEAN_SYSROOT`（預設 elan 的 4.37.0-rc2）。驅動程式（`samples/LeanDriver.lean`）
 第一次使用時以工具鏈的 `lean` 編譯一次，快取在 `~/.cache/ruolean/leandriver/`。

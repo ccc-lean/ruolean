@@ -778,6 +778,7 @@ fn rt_helpers() -> Vec<RtHelper> {
         h("reset", rt::rt_reset as *const () as usize, vec![i, i], Some(i)),
         h("reuse", rt::rt_reuse as *const () as usize, vec![i, i, i, i, i], Some(i)),
         h("closure", rt::rt_closure as *const () as usize, vec![i, i, i], Some(i)),
+        h("lazy_compile", rt_lazy_compile as *const () as usize, vec![i], Some(i)),
         h("apply", rt::rt_apply as *const () as usize, vec![i, i, i], Some(i)),
         h("mk_string", rt::rt_mk_string as *const () as usize, vec![i, i], Some(i)),
         h("is_shared", rt::rt_is_shared as *const () as usize, vec![i], Some(i)),
@@ -800,10 +801,18 @@ fn rt_helpers() -> Vec<RtHelper> {
 
 /// 已編譯並 finalize 的程式。
 pub struct Compiled {
-    module: JITModule,
+    module: Mod,
     fns: HashMap<Name, FuncId>,
     /// 外部函式的實作位址（它們不是 JIT 編譯的，只是 import）。
     externs: HashMap<Name, usize>,
+    /// 惰性編譯的函式（FuncId → 位址槽）
+    lazy: Option<HashMap<FuncId, usize>>,
+}
+
+enum Mod {
+    Own(Box<JITModule>),
+    /// 惰性編譯：模組由編譯執行緒與 `entry` 共用
+    Lazy(&'static std::sync::Mutex<SendModule>),
 }
 
 impl Compiled {
@@ -812,7 +821,14 @@ impl Compiled {
         if let Some(p) = self.externs.get(name) {
             return Some(*p as *const u8);
         }
-        self.fns.get(name).map(|id| self.module.get_finalized_function(*id))
+        let id = *self.fns.get(name)?;
+        if let Some(&k) = self.lazy.as_ref().and_then(|m| m.get(&id)) {
+            return Some(rt_lazy_compile(k as u64) as *const u8);
+        }
+        Some(match &self.module {
+            Mod::Own(m) => m.get_finalized_function(id),
+            Mod::Lazy(m) => m.lock().unwrap().0.get_finalized_function(id),
+        })
     }
 
     /// 編譯（或匯入）的宣告數。
@@ -908,6 +924,14 @@ struct Shared<'a> {
     rts: &'a HashMap<&'static str, FuncId>,
     /// 參數超過 16 個的函式的「參數陣列」轉接（閉包要存它，見 `define_array_adapter`）
     arrs: &'a HashMap<Name, FuncId>,
+    /// 惰性編譯的函式：FuncId → 位址槽的索引（見 `emit_lazy_addr`）
+    lazy: Option<&'a HashMap<FuncId, usize>>,
+}
+
+impl Shared<'_> {
+    fn lazy_slot(&self, id: FuncId) -> Option<usize> {
+        self.lazy.and_then(|m| m.get(&id).copied())
+    }
 }
 
 /// 每批平行處理的函式數：夠大才值得分給多條執行緒，又不會同時保留太多機器碼。
@@ -920,12 +944,14 @@ struct Job<'p> {
     body: &'p FnBody,
     id: FuncId,
     is_const: bool,
+    /// 有值時這是常數的取值函式（呼叫這個本體），不是本體
+    getter_of: Option<FuncId>,
 }
 
 /// 平行地降階並產生機器碼，再依序放進 JIT 模組（`define_function_bytes`）。降階只讀模組的宣告
 /// （`import_func`），程式碼產生只需要目標 ISA，所以每條執行緒各用自己的 `Context`。
 fn compile_parallel(module: &mut JITModule, sh: &Shared, jobs: &[Job]) -> Result<(), String> {
-    type Out = (FuncId, u64, Vec<u8>, Vec<cranelift_module::ModuleReloc>);
+    type Out = Code;
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     for batch in jobs.chunks(BATCH) {
         let t = std::time::Instant::now();
@@ -944,18 +970,11 @@ fn compile_parallel(module: &mut JITModule, sh: &Shared, jobs: &[Job]) -> Result
                             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let Some(j) = batch.get(i) else { break };
                             ctx.clear();
-                            build_body(m, &mut ctx, &mut fbctx, sh, j.name, &j.decl.params, &j.decl.result, j.body, j.is_const)?;
-                            let res = ctx.compile(m.isa, &mut cp).map_err(|e| format!("{}: 編譯失敗: {:?}", j.name, e.inner))?;
-                            let align = res.buffer.min_alignment as u64;
-                            let cc = ctx.compiled_code().expect("剛編譯");
-                            let code = cc.code_buffer().to_vec();
-                            let relocs = cc
-                                .buffer
-                                .relocs()
-                                .iter()
-                                .map(|r| cranelift_module::ModuleReloc::from_mach_reloc(r, &ctx.func, j.id))
-                                .collect();
-                            out.push((i, (j.id, align, code, relocs)));
+                            match j.getter_of {
+                                Some(bid) => build_getter(m, &mut ctx, &mut fbctx, sh, &j.decl.result, bid)?,
+                                None => build_body(m, &mut ctx, &mut fbctx, sh, j.name, &j.decl.params, &j.decl.result, j.body, j.is_const)?,
+                            }
+                            out.push((i, codegen(m, &mut ctx, &mut cp, j.name, j.id)?));
                         }
                         Ok(out)
                     })
@@ -988,6 +1007,19 @@ impl<'m> Env<'m> {
     fn of(module: &'m JITModule) -> Self {
         Env { decls: module.declarations(), isa: module.isa() }
     }
+}
+
+/// 一個函式的機器碼與重定位（之後以 `define_function_bytes` 放進模組）。
+type Code = (FuncId, u64, Vec<u8>, Vec<cranelift_module::ModuleReloc>);
+
+/// 為 `ctx.func`（已降階）產生機器碼。
+fn codegen(env: Env, ctx: &mut Context, cp: &mut cranelift_codegen::control::ControlPlane, name: &Name, id: FuncId) -> Result<Code, String> {
+    let res = ctx.compile(env.isa, cp).map_err(|e| format!("{name}: 編譯失敗: {:?}", e.inner))?;
+    let align = res.buffer.min_alignment as u64;
+    let cc = ctx.compiled_code().expect("剛編譯");
+    let code = cc.code_buffer().to_vec();
+    let relocs = cc.buffer.relocs().iter().map(|r| cranelift_module::ModuleReloc::from_mach_reloc(r, &ctx.func, id)).collect();
+    Ok((id, align, code, relocs))
 }
 
 /// `Module::declare_func_in_func`，但只讀宣告表（可以在多條執行緒同時降階）。
@@ -1030,6 +1062,12 @@ impl<'a, 'b> Lower<'a, 'b> {
     }
 
     fn call_id(&mut self, id: FuncId, args: &[Value]) -> Option<Value> {
+        if let Some(k) = self.sh.lazy_slot(id) {
+            let p = emit_lazy_addr(&mut self.fb, self.module, self.sh, k);
+            let sig = self.fb.import_signature(self.module.decls.get_function_decl(id).signature.clone());
+            let inst = self.fb.ins().call_indirect(sig, p, args);
+            return self.fb.inst_results(inst).first().copied();
+        }
         let r = self.fref(id);
         let inst = self.fb.ins().call(r, args);
         self.fb.inst_results(inst).first().copied()
@@ -1561,8 +1599,13 @@ impl<'a, 'b> Lower<'a, 'b> {
                     .map(|d| d.params.len())
                     .ok_or_else(|| format!("找不到宣告: {c}"))?;
                 let target = if arity > MAX_CLOSURE_ARGS { self.sh.arrs.get(c).copied().unwrap_or(id) } else { id };
-                let r = self.fref(target);
-                let addr = self.fb.ins().func_addr(i, r);
+                let addr = match self.sh.lazy_slot(target) {
+                    Some(k) => emit_lazy_addr(&mut self.fb, self.module, self.sh, k),
+                    None => {
+                        let r = self.fref(target);
+                        self.fb.ins().func_addr(i, r)
+                    }
+                };
                 let ar = self.fb.ins().iconst(i, arity as i64);
                 let nf = self.fb.ins().iconst(i, args.len() as i64);
                 let clo = self.rt_val("closure", &[addr, ar, nf]);
@@ -1763,9 +1806,26 @@ fn define_getter(
     id: FuncId,
     body_id: FuncId,
 ) -> Result<(), String> {
+    build_getter(Env::of(module), ctx, fbctx, sh, result, body_id)?;
+    module
+        .define_function(id, ctx)
+        .map_err(|e| format!("取值函式編譯失敗: {e:?}"))?;
+    module.clear_context(ctx);
+    Ok(())
+}
+
+/// 常數的取值函式：第一次呼叫時執行本體並快取（只讀模組的宣告表，可以平行建構）。
+fn build_getter(
+    module: Env,
+    ctx: &mut Context,
+    fbctx: &mut FunctionBuilderContext,
+    sh: &Shared,
+    result: &IrType,
+    body_id: FuncId,
+) -> Result<(), String> {
     let i = types::I64;
     let t = cl(result)?;
-    ctx.func.signature = signature(module, &[], result)?;
+    ctx.func.signature = signature_cc(module.isa.default_call_conv(), &[], result)?;
     let val_cell: &'static mut u64 = Box::leak(Box::new(0u64));
     let flag_cell: &'static mut u64 = Box::leak(Box::new(0u64));
     let val_addr = val_cell as *mut u64 as i64;
@@ -1793,12 +1853,21 @@ fn define_getter(
         fb.ins().jump(done, &[cached.into()]);
 
         fb.switch_to_block(comp);
-        let bref = module.declare_func_in_func(body_id, fb.func);
-        let inst = fb.ins().call(bref, &[]);
+        let inst = match sh.lazy_slot(body_id) {
+            Some(k) => {
+                let p = emit_lazy_addr(&mut fb, module, sh, k);
+                let sig = fb.import_signature(module.decls.get_function_decl(body_id).signature.clone());
+                fb.ins().call_indirect(sig, p, &[])
+            }
+            None => {
+                let bref = import_func(module, body_id, fb.func);
+                fb.ins().call(bref, &[])
+            }
+        };
         let v = fb.inst_results(inst)[0];
         // 本體失敗時不快取，直接把錯誤往上回傳
         let pr = sh.rts["pending"];
-        let pref = module.declare_func_in_func(pr, fb.func);
+        let pref = import_func(module, pr, fb.func);
         let pinst = fb.ins().call(pref, &[]);
         let pend = fb.inst_results(pinst)[0];
         let errb = fb.create_block();
@@ -1810,7 +1879,7 @@ fn define_getter(
         fb.switch_to_block(okb);
         if obj {
             let mp = sh.rts["mark_persistent"];
-            let r = module.declare_func_in_func(mp, fb.func);
+            let r = import_func(module, mp, fb.func);
             fb.ins().call(r, &[v]);
         }
         fb.ins().store(MemFlagsData::trusted(), v, va, 0);
@@ -1823,12 +1892,8 @@ fn define_getter(
         let r = fb.block_params(done)[0];
         fb.ins().return_(&[r]);
         fb.seal_all_blocks();
-        fb.finalize(module.target_config());
+        fb.finalize(module.isa.frontend_config());
     }
-    module
-        .define_function(id, ctx)
-        .map_err(|e| format!("取值函式編譯失敗: {e:?}"))?;
-    module.clear_context(ctx);
     Ok(())
 }
 
@@ -1843,17 +1908,28 @@ pub fn compile_native(
     roots: &[Name],
     native: &HashMap<String, usize>,
 ) -> Result<Compiled, String> {
-    compile_with(prog, roots, false, native)
+    compile_with(prog, roots, false, native, false)
+}
+
+/// 同 `compile_native`，但函式第一次被呼叫時才編譯（v1.18）。每個行程只能用一次
+///（之後的呼叫退回一般編譯）；程式要活到行程結束。
+pub fn compile_native_lazy(
+    prog: &'static Program,
+    roots: &[Name],
+    native: &HashMap<String, usize>,
+    lenient: bool,
+) -> Result<Compiled, String> {
+    compile_with(prog, roots, lenient, native, true)
 }
 
 /// 寬鬆編譯＋dylib 符號：未實作的外部函式變成 stub（被呼叫時才設定執行期錯誤）。
 pub fn compile_native_lenient(prog: &Program, roots: &[Name], native: &HashMap<String, usize>) -> Result<Compiled, String> {
-    compile_with(prog, roots, true, native)
+    compile_with(prog, roots, true, native, false)
 }
 
 /// 寬鬆編譯：未實作的外部函式變成 stub，被呼叫時才設定「未實作」的執行期錯誤。
 pub fn compile_lenient(prog: &Program, roots: &[Name]) -> Result<Compiled, String> {
-    compile_with(prog, roots, true, &HashMap::new())
+    compile_with(prog, roots, true, &HashMap::new(), false)
 }
 
 /// `RUOLEAN_TIMING`：函式本體在 Cranelift 程式碼產生（`define_function`）花的時間。
@@ -1871,6 +1947,7 @@ fn compile_with(
     roots: &[Name],
     lenient: bool,
     native: &HashMap<String, usize>,
+    lazy: bool,
 ) -> Result<Compiled, String> {
     let mut tph = std::time::Instant::now();
     // 1. 收集可達宣告
@@ -1961,10 +2038,17 @@ fn compile_with(
     let mut flags = settings::builder();
     flags.set("use_colocated_libcalls", "false").map_err(|e| e.to_string())?;
     flags.set("is_pic", "false").map_err(|e| e.to_string())?;
+    if let Ok(a) = std::env::var("RUOLEAN_REGALLOC") {
+        flags.set("regalloc_algorithm", &a).map_err(|e| e.to_string())?;
+    }
+    if std::env::var("RUOLEAN_VERIFY").as_deref() != Ok("1") {
+        flags.set("enable_verifier", "false").map_err(|e| e.to_string())?;
+    }
     let isa = cranelift_native::builder()
         .map_err(|e| e.to_string())?
         .finish(settings::Flags::new(flags))
         .map_err(|e| e.to_string())?;
+    let isa_keep = isa.clone();
     let mut jb = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
     let helpers = rt_helpers();
     for h in &helpers {
@@ -2097,12 +2181,38 @@ fn compile_with(
     }
 
     phase("宣告", &mut tph);
+    // 惰性編譯：一般函式與常數的本體先不編譯，第一次呼叫時才編譯（`rt_lazy_compile`）。
+    // 被非降階的程式碼直接呼叫的（參數陣列轉接的目標、`initialize` 的函式）照常編譯。
+    let lazy = lazy && LAZY_SLOTS.get().is_none();
+    let mut lazy_jobs: Vec<(Name, FuncId, bool)> = Vec::new();
+    let lazy_ids: Option<HashMap<FuncId, usize>> = if lazy {
+        let eager: HashSet<&Name> = arrs.keys().chain(init_decls.values()).collect();
+        let mut m = HashMap::new();
+        for n in &order {
+            if stubs.contains(n) || cimports.contains_key(n) || lean_natives.contains_key(n) || init_decls.contains_key(n) || eager.contains(n) {
+                continue;
+            }
+            let Some(decl) = prog.get(n) else { continue };
+            if !matches!(decl.kind, DeclKind::Fn(_)) {
+                continue;
+            }
+            let (id, is_const) = if decl.params.is_empty() { (bodies[n], true) } else { (fns[n], false) };
+            m.insert(id, lazy_jobs.len());
+            lazy_jobs.push((n.clone(), id, is_const));
+        }
+        let slots: Box<[std::sync::atomic::AtomicU64]> = (0..lazy_jobs.len()).map(|_| Default::default()).collect();
+        let _ = LAZY_SLOTS.set(slots);
+        Some(m)
+    } else {
+        None
+    };
     // 4. 定義函式本體
     let shared = Shared {
         prog,
         fns: &fns,
         rts: &rts,
         arrs: &arrs,
+        lazy: lazy_ids.as_ref(),
     };
     let mut ctx = module.make_context();
     let mut fbctx = FunctionBuilderContext::new();
@@ -2134,12 +2244,15 @@ fn compile_with(
             define_getter(&mut module, &mut ctx, &mut fbctx, &shared, &decl.result, fns[n], bid)?;
             continue;
         }
+        let is_lazy = |id: FuncId| lazy_ids.as_ref().is_some_and(|m| m.contains_key(&id));
         if decl.params.is_empty() {
             let bid = bodies[n];
-            jobs.push(Job { name: n, decl, body, id: bid, is_const: true });
-            define_getter(&mut module, &mut ctx, &mut fbctx, &shared, &decl.result, fns[n], bid)?;
-        } else {
-            jobs.push(Job { name: n, decl, body, id: fns[n], is_const: false });
+            if !is_lazy(bid) {
+                jobs.push(Job { name: n, decl, body, id: bid, is_const: true, getter_of: None });
+            }
+            jobs.push(Job { name: n, decl, body, id: fns[n], is_const: false, getter_of: Some(bid) });
+        } else if !is_lazy(fns[n]) {
+            jobs.push(Job { name: n, decl, body, id: fns[n], is_const: false, getter_of: None });
         }
     }
 
@@ -2154,7 +2267,181 @@ fn compile_with(
     if std::env::var_os("RUOLEAN_PERFMAP").is_some() {
         write_perf_map(&module, fns.iter().chain(bodies.iter()));
     }
-    Ok(Compiled { module, fns, externs })
+    let Some(ids) = lazy_ids else {
+        return Ok(Compiled { module: Mod::Own(Box::new(module)), fns, externs, lazy: None });
+    };
+    // 惰性編譯的狀態交給編譯執行緒（行程結束前一直存在；`compile_native_lazy` 要求 `'static` 的 Program）
+    let prog: &'static Program = unsafe { &*(prog as *const Program) };
+    let leak = |x| -> &'static _ { Box::leak(Box::new(x)) };
+    let st = LazyState {
+        prog,
+        fns: leak(fns.clone()),
+        rts: Box::leak(Box::new(rts)),
+        arrs: Box::leak(Box::new(arrs)),
+        ids: Box::leak(Box::new(ids.clone())),
+        jobs: lazy_jobs,
+    };
+    let _ = LAZY_MODULE.set(std::sync::Mutex::new(SendModule(module)));
+    let isa: &'static dyn cranelift_codegen::isa::TargetIsa = &**Box::leak(Box::new(isa_keep));
+    // SAFETY：模組放在靜態的 Mutex 裡，之後不會移動；宣告表在宣告階段後不再改變
+    //（惰性編譯只定義函式），所以編譯執行緒可以不持鎖讀取它。
+    let decls: &'static cranelift_module::ModuleDeclarations =
+        unsafe { &*(LAZY_MODULE.get().expect("剛設定").lock().unwrap().0.declarations() as *const _) };
+    let lz: &'static Lazy = Box::leak(Box::new(Lazy { st, env: Env { decls, isa } }));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = LAZY_TX.set(std::sync::Mutex::new(tx));
+    std::thread::Builder::new()
+        .name("ruolean-lazy-jit".into())
+        .stack_size(256 * 1024 * 1024)
+        .spawn(move || lazy_thread(lz, rx))
+        .map_err(|e| e.to_string())?;
+    Ok(Compiled { module: Mod::Lazy(LAZY_MODULE.get().expect("剛設定")), fns, externs, lazy: Some(ids) })
+}
+
+// ───────────────────── 惰性編譯（v1.18） ─────────────────────
+
+/// 惰性編譯函式的位址槽（0 表示還沒編譯）。每個行程只有一個惰性編譯的程式。
+static LAZY_SLOTS: std::sync::OnceLock<Box<[std::sync::atomic::AtomicU64]>> = std::sync::OnceLock::new();
+static LAZY_MODULE: std::sync::OnceLock<std::sync::Mutex<SendModule>> = std::sync::OnceLock::new();
+type LazyRequest = (usize, std::sync::mpsc::SyncSender<u64>);
+static LAZY_TX: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<LazyRequest>>> = std::sync::OnceLock::new();
+/// 惰性編譯過的函式數（`RUOLEAN_TIMING`）。
+pub static LAZY_COMPILED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// 惰性編譯花的時間（奈秒）：降階與程式碼產生、finalize。
+pub static LAZY_BUILD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static LAZY_NS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// `JITModule` 有裸指標，不是 `Send`；它只在持有鎖時使用。
+struct SendModule(JITModule);
+unsafe impl Send for SendModule {}
+
+struct LazyState {
+    prog: &'static Program,
+    fns: &'static HashMap<Name, FuncId>,
+    rts: &'static HashMap<&'static str, FuncId>,
+    arrs: &'static HashMap<Name, FuncId>,
+    ids: &'static HashMap<FuncId, usize>,
+    /// 位址槽索引 → (宣告, 要定義的 FuncId, 是否為常數的本體)
+    jobs: Vec<(Name, FuncId, bool)>,
+}
+
+/// 是否啟用惰性編譯（`RUOLEAN_LAZY=0` 關閉；`RUOLEAN_PERFMAP` 需要全部的位址，也關閉）。
+pub fn lazy_enabled() -> bool {
+    std::env::var("RUOLEAN_LAZY").as_deref() != Ok("0") && std::env::var_os("RUOLEAN_PERFMAP").is_none()
+}
+
+/// 取得惰性函式 `k` 的位址：先讀位址槽，沒有就請編譯執行緒編譯（JIT 程式碼的慢路徑呼叫它）。
+extern "C" fn rt_lazy_compile(k: u64) -> u64 {
+    let slots = LAZY_SLOTS.get().expect("惰性編譯的位址槽");
+    let v = slots[k as usize].load(std::sync::atomic::Ordering::Acquire);
+    if v != 0 {
+        return v;
+    }
+    let t = std::time::Instant::now();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    LAZY_TX.get().expect("惰性編譯執行緒").lock().unwrap().send((k as usize, tx)).expect("惰性編譯執行緒");
+    let r = rx.recv().expect("惰性編譯執行緒");
+    LAZY_NS[2].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    LAZY_NS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    r
+}
+
+/// 惰性編譯的狀態（編譯執行緒擁有）。
+///
+/// 試過但沒有採用的做法（T1 實測，8 核心）：一起編譯被呼叫者（`cluster` 32、256：多編譯 70%～3 倍，較慢）；
+/// 背景執行緒依可達性順序編譯全部（與主程式搶 CPU，較慢）；背景預先編譯剛編譯的函式的被呼叫者
+///（深度 1、2：牆鐘時間相同，CPU 多 15～50%）。
+struct Lazy {
+    st: LazyState,
+    env: Env<'static>,
+}
+
+impl Lazy {
+    fn shared(&self) -> Shared<'static> {
+        let st: &'static LazyState = unsafe { &*(&self.st as *const LazyState) };
+        Shared { prog: st.prog, fns: st.fns, rts: st.rts, arrs: st.arrs, lazy: Some(st.ids) }
+    }
+
+    /// 降階並產生 `k` 的機器碼（不持模組的鎖）。
+    fn build(&self, ctx: &mut Context, fbctx: &mut FunctionBuilderContext, cp: &mut cranelift_codegen::control::ControlPlane, k: usize) -> Code {
+        let (n, id, is_const) = &self.st.jobs[k];
+        let d = self.st.prog.get(n).expect("已檢查");
+        let DeclKind::Fn(body) = &d.kind else { unreachable!() };
+        ctx.clear();
+        let t = std::time::Instant::now();
+        let r = build_body(self.env, ctx, fbctx, &self.shared(), n, &d.params, &d.result, body, *is_const).and_then(|_| {
+            LAZY_BUILD_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            codegen(self.env, ctx, cp, n, *id)
+        });
+        r.unwrap_or_else(|e| {
+            eprintln!("惰性編譯失敗: {e}");
+            std::process::exit(1)
+        })
+    }
+
+    /// 把機器碼放進模組、finalize，再填位址槽。
+    fn install(&self, ks: &[usize], codes: Vec<Code>) {
+        use std::sync::atomic::Ordering;
+        let t = std::time::Instant::now();
+        let slots = LAZY_SLOTS.get().expect("惰性編譯的位址槽");
+        let mut guard = LAZY_MODULE.get().expect("惰性編譯的模組").lock().unwrap();
+        let module = &mut guard.0;
+        for (id, align, bytes, relocs) in codes {
+            if let Err(e) = module.define_function_bytes(id, align, &bytes, &relocs) {
+                eprintln!("惰性編譯失敗: {e}");
+                std::process::exit(1);
+            }
+        }
+        if let Err(e) = module.finalize_definitions() {
+            eprintln!("惰性編譯失敗: {e}");
+            std::process::exit(1);
+        }
+        for &k in ks {
+            slots[k].store(module.get_finalized_function(self.st.jobs[k].1) as u64, Ordering::Release);
+        }
+        LAZY_COMPILED.fetch_add(ks.len(), Ordering::Relaxed);
+        LAZY_NS[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+/// 編譯執行緒：處理被呼叫、還沒編譯的函式（呼叫端在等，優先處理）。
+fn lazy_thread(lz: &'static Lazy, rx: std::sync::mpsc::Receiver<LazyRequest>) {
+    use std::sync::atomic::Ordering;
+    let slots = LAZY_SLOTS.get().expect("惰性編譯的位址槽");
+    let mut ctx = Context::new();
+    let mut fbctx = FunctionBuilderContext::new();
+    let mut cp = cranelift_codegen::control::ControlPlane::default();
+    while let Ok((k, reply)) = rx.recv() {
+        // 同一函式可能被多個執行緒同時請求：已編譯的直接回覆
+        if slots[k].load(Ordering::Acquire) == 0 {
+            let t = std::time::Instant::now();
+            let code = lz.build(&mut ctx, &mut fbctx, &mut cp, k);
+            LAZY_NS[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            lz.install(&[k], vec![code]);
+        }
+        let _ = reply.send(slots[k].load(Ordering::Acquire));
+    }
+}
+
+/// 產生「取得惰性函式 `k` 的位址」的程式碼：讀位址槽，是 0 才呼叫 `rt_lazy_compile`。
+fn emit_lazy_addr(fb: &mut FunctionBuilder, env: Env, sh: &Shared, k: usize) -> Value {
+    let i = types::I64;
+    let base = LAZY_SLOTS.get().expect("惰性編譯的位址槽").as_ptr() as i64 + 8 * k as i64;
+    let a = fb.ins().iconst(i, base);
+    let p = fb.ins().load(i, MemFlagsData::trusted(), a, 0);
+    let slow = fb.create_block();
+    let done = fb.create_block();
+    fb.append_block_param(done, i);
+    fb.ins().brif(p, done, &[p.into()], slow, &[]);
+    fb.switch_to_block(slow);
+    fb.set_cold_block(slow);
+    let f = import_func(env, sh.rts["lazy_compile"], fb.func);
+    let kk = fb.ins().iconst(i, k as i64);
+    let c = fb.ins().call(f, &[kk]);
+    let q = fb.inst_results(c)[0];
+    fb.ins().jump(done, &[q.into()]);
+    fb.switch_to_block(done);
+    fb.block_params(done)[0]
 }
 
 /// `RUOLEAN_PERFMAP=1`：寫出 `/tmp/perf-<pid>.map`（`起點 長度 名稱`，perf、samply 等工具讀取的格式），
@@ -2252,7 +2539,7 @@ pub fn check_lowering(prog: &Program, names: &[Name]) -> Vec<(Name, String)> {
         }
     }
     let no_arrs = HashMap::new();
-    let shared = Shared { prog, fns: &fns, rts: &rts, arrs: &no_arrs };
+    let shared = Shared { prog, fns: &fns, rts: &rts, arrs: &no_arrs, lazy: None };
     let mut ctx = module.make_context();
     let mut fbctx = FunctionBuilderContext::new();
     for (n, bid, getter) in &bodies {
