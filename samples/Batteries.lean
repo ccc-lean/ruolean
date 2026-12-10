@@ -492,3 +492,22 @@ def v437IoBattery (_ : String) : IO String := do
   let gone := !(← p1.pathExists)
   IO.FS.removeDirAll dir
   return s!"dc:{b} r1:{r1} c:{c} gone:{gone}"
+
+/-! v1.15：捕獲超過 16 個變數的閉包交給執行期的 C 程式碼套用（`Task.spawn`、`IO.asTask`）。
+Lean 的閉包慣例：目標函式參數超過 16 個時以參數陣列 `f(args*)` 呼叫。 -/
+
+@[noinline] def bigCapture (k : Nat) : Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat →
+    Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Unit → Nat :=
+  fun a b c d e f g h i j l m n o p q r t _ => a + 2*b + 3*c + 4*d + 5*e + 6*f + 7*g + 8*h + 9*i + 10*j +
+    11*l + 12*m + 13*n + 14*o + 15*p + 16*q + 17*r + 18*t + k
+
+def bigClosureBattery (_ : String) : IO String := do
+  let ns := (List.range 18).map (· + 1)
+  let f := bigCapture 1000
+  let get (i : Nat) := ns.getD i 0
+  let g : Unit → Nat := f (get 0) (get 1) (get 2) (get 3) (get 4) (get 5) (get 6) (get 7) (get 8) (get 9)
+    (get 10) (get 11) (get 12) (get 13) (get 14) (get 15) (get 16) (get 17)
+  let t := Task.spawn g
+  let io ← IO.asTask (pure (g ()))
+  let r ← IO.ofExcept io.get
+  return s!"spawn={t.get} asTask={r} direct={g ()}"

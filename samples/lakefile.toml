@@ -10,3 +10,9 @@ roots = ["Samples", "Batteries", "KernelBattery", "InitRun"]
 [[lean_exe]]
 name = "initrun"
 root = "InitRun"
+
+# v1.15：Lean 前端的驅動程式（原生版本是 ruolean JIT 執行前端的比對基準）
+[[lean_exe]]
+name = "leandriver"
+root = "LeanDriver"
+supportInterpreter = true

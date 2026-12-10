@@ -965,13 +965,15 @@ extern "C" fn arr_uget(_t: u64, a: u64, i: u64, _p: u64) -> u64 {
 extern "C" fn arr_get_internal(_t: u64, a: u64, i: u64, _p: u64) -> u64 {
     arr_uget(0, a, nat_sat(i), 0)
 }
+/// `a[i]!`（`lean_array_get`）：預設值 `d` 是借用的（IR 的 `@&`、lean.h 的 `b_lean_obj_arg`），
+/// 不可以釋放；越界時回傳它的一個新引用。
 extern "C" fn arr_get_bang(_t: u64, d: u64, a: u64, i: u64) -> u64 {
     let idx = nat_sat(i);
     if idx < unsafe { rd(a, 8) } {
-        rt_dec(d);
         arr_uget(0, a, idx, 0)
     } else {
         eprintln!("PANIC: index out of bounds");
+        rt_inc(d, 1);
         d
     }
 }

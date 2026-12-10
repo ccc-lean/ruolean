@@ -44,6 +44,12 @@ pub struct Rt {
     pub task_get: unsafe extern "C" fn(Obj) -> Obj,
     pub task_map_core: unsafe extern "C" fn(Obj, Obj, u32, bool, bool) -> Obj,
     pub task_bind_core: unsafe extern "C" fn(Obj, Obj, u32, bool, bool) -> Obj,
+    // lean.h 的 inline 函式（由 C 轉接層編進 ruolean）會呼叫以下函式；連結時解析到 ruolean 的同名實作，
+    // 所以 Lean 執行期模式下要在那些實作中轉給 libleanshared（多執行緒標記、thunk 同步、heartbeat 計數）
+    pub thunk_get_core: unsafe extern "C" fn(Obj) -> Obj,
+    pub mark_mt: unsafe extern "C" fn(Obj),
+    pub mark_persistent: unsafe extern "C" fn(Obj),
+    pub inc_heartbeat: unsafe extern "C" fn(),
 }
 
 static RT: OnceLock<Rt> = OnceLock::new();
@@ -140,6 +146,10 @@ pub fn enable() -> Result<(), String> {
             task_get: f!("lean_task_get"),
             task_map_core: f!("lean_task_map_core"),
             task_bind_core: f!("lean_task_bind_core"),
+            thunk_get_core: f!("lean_thunk_get_core"),
+            mark_mt: f!("lean_mark_mt"),
+            mark_persistent: f!("lean_mark_persistent"),
+            inc_heartbeat: f!("lean_inc_heartbeat"),
         };
         let init_rt: extern "C" fn() = f!("lean_initialize_runtime_module");
         let init: extern "C" fn() = f!("lean_initialize");
@@ -158,6 +168,14 @@ pub fn enable() -> Result<(), String> {
     }
     ENABLED.store(true, Ordering::SeqCst);
     Ok(())
+}
+
+/// `RUOLEAN_JIT_TOOLCHAIN=1`：Lean 執行期模式下，工具鏈中以 Lean 寫的函式（parser、elaborator、tactic…）
+/// 也由 ruolean JIT，只有 C/C++ 實作的外部函式（kernel、olean 載入、執行期）呼叫 libleanshared。
+/// 這時工具鏈的模組初始化也由 ruolean 在啟動時執行（JIT 的程式碼有自己的一份全域狀態）。
+pub fn jit_toolchain() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("RUOLEAN_JIT_TOOLCHAIN").as_deref() == Ok("1"))
 }
 
 static DEFER_END_INIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

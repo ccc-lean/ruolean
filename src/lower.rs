@@ -142,16 +142,18 @@ impl Program {
         let mut es = crate::module::init_entries(&olean).unwrap_or_default();
         // `builtin_initialize` 的項目只在 `.olean`（不在 `.ir`）。工具鏈中不在 libleanshared 的模組
         // （Lake）由 ruolean 自己執行，所以要讀它們的 `.olean.private`（含前面的 `.olean` 部分）
-        if from_ir && es.is_empty() && !is_toolchain_path(src) && src.parent().is_some_and(is_toolchain_dir) {
-            let private = src.with_extension("olean.private");
-            let part = if private.exists() { private } else { src.with_extension("olean") };
-            if let Ok(o) = Olean::open(&part) {
+        // （`RUOLEAN_JIT_TOOLCHAIN=1` 時 Init/Std/Lean 也一樣）。公開的 `.olean` 就有全部項目。
+        let jit_tc = crate::leanmode::jit_toolchain();
+        let in_lib = (jit_tc || !is_toolchain_path(src)) && src.parent().is_some_and(is_toolchain_dir);
+        if from_ir && es.is_empty() && in_lib {
+            if let Ok(o) = Olean::open(src.with_extension("olean")) {
                 es = crate::module::init_entries(&o).unwrap_or_default();
             }
         }
         {
-            // 模組系統的專案（例如 Mathlib）從 `.ir` 載入，項目也在那裡
-            let project = !is_toolchain_path(src);
+            // 模組系統的專案（例如 Mathlib）從 `.ir` 載入，項目也在那裡；
+            // 這些初始化由 ruolean 在啟動時執行（JIT 工具鏈時也包括 Init/Std/Lean）
+            let project = jit_tc || !is_toolchain_path(src);
             for (d, f) in es {
                 self.init_fns.insert(d.clone(), f.clone());
                 if project {
@@ -316,18 +318,41 @@ pub fn extern_impl_abi(prog: &Program, n: &Name) -> Option<(usize, bool)> {
     if let Some(p) = crate::leanmode::lookup(&sym) {
         return Some((p, true));
     }
+    // Lean 執行期模式：物件由 Lean 的執行期擁有，lean.h 的 inline 函式（C 轉接層）優先於 ruolean 自己的實作
+    //（容量、原地更新、多執行緒標記等細節與 Lean 完全相同）
+    if crate::leanmode::enabled() && !ext_first(n) {
+        if let Some(p) = crate::leanrt::inline_lookup(&sym) {
+            return Some((p, true));
+        }
+    }
     if let Some(p) = ext::lookup(&n.to_string()) {
+        if std::env::var_os("RUOLEAN_EXTERN_LOG").is_some() {
+            let inl = if crate::leanrt::inline_lookup(&sym).is_some() { " inline" } else { "" };
+            eprintln!("[extern] ext {n} ({sym}){inl}");
+        }
         return Some((p, false));
+    }
+    if std::env::var_os("RUOLEAN_EXTERN_LOG").is_some() {
+        eprintln!("[extern] rt {n} ({sym})");
     }
     crate::leanrt::lookup(&sym)
         .or_else(|| crate::leanrt::libc_lookup(&sym))
         .map(|p| (p, true))
 }
 
+/// 除錯用：`RUOLEAN_EXT_FIRST=all` 或 `=名稱1,名稱2`：Lean 執行期模式下這些 extern 仍優先用 ruolean 自己的實作。
+fn ext_first(n: &Name) -> bool {
+    static V: std::sync::OnceLock<Option<HashSet<String>>> = std::sync::OnceLock::new();
+    match V.get_or_init(|| std::env::var("RUOLEAN_EXT_FIRST").ok().map(|v| v.split(',').map(str::to_string).collect())) {
+        None => false,
+        Some(set) => set.contains("all") || set.contains(&n.to_string()),
+    }
+}
+
 /// Lean 執行期模式：工具鏈宣告在 libleanshared 中的原生符號（`l_` ＋ `Name.mangle`）。
 /// 超過 16 個參數的 `_boxed` 版本在 C 中改用陣列傳參，不使用。
 fn lean_native_symbol(prog: &Program, n: &Name, decl: &Decl) -> Option<usize> {
-    if !crate::leanmode::enabled() || !prog.is_toolchain(n) {
+    if !crate::leanmode::enabled() || crate::leanmode::jit_toolchain() || !prog.is_toolchain(n) {
         return None;
     }
     if decl.params.len() > 16 {
@@ -394,6 +419,42 @@ fn define_native_constant(
         fb.finalize(module.target_config());
     }
     module.define_function(id, ctx).map_err(|e| format!("原生常數: {e:?}"))?;
+    module.clear_context(ctx);
+    Ok(())
+}
+
+/// Lean 的閉包慣例：目標函式的參數超過這個數目時，`lean_apply_*` 以 `f(lean_object** args)` 呼叫
+///（`LEAN_CLOSURE_MAX_ARGS`）。
+pub const MAX_CLOSURE_ARGS: usize = 16;
+
+/// 「參數陣列」轉接函式：`(args: *const u64) -> u64`，依序讀出 `n` 個參數後呼叫 `target`。
+/// 參數超過 16 個的函式做成閉包時存它，libleanshared 與 ruolean 的 apply 才能正確呼叫。
+fn define_array_adapter(
+    module: &mut JITModule,
+    ctx: &mut Context,
+    fbctx: &mut FunctionBuilderContext,
+    n: usize,
+    id: FuncId,
+    target: FuncId,
+) -> Result<(), String> {
+    ctx.func.signature.params.push(AbiParam::new(types::I64));
+    ctx.func.signature.returns.push(AbiParam::new(types::I64));
+    {
+        let mut fb = FunctionBuilder::new(&mut ctx.func, fbctx);
+        let entry = fb.create_block();
+        fb.append_block_params_for_function_params(entry);
+        fb.switch_to_block(entry);
+        let base = fb.block_params(entry)[0];
+        let args: Vec<Value> =
+            (0..n).map(|k| fb.ins().load(types::I64, MemFlagsData::trusted(), base, 8 * k as i32)).collect();
+        let fr = module.declare_func_in_func(target, fb.func);
+        let call = fb.ins().call(fr, &args);
+        let r = fb.inst_results(call)[0];
+        fb.ins().return_(&[r]);
+        fb.seal_all_blocks();
+        fb.finalize(module.target_config());
+    }
+    module.define_function(id, ctx).map_err(|e| format!("參數陣列轉接函式: {e:?}"))?;
     module.clear_context(ctx);
     Ok(())
 }
@@ -776,6 +837,8 @@ struct Shared<'a> {
     prog: &'a Program,
     fns: &'a HashMap<Name, FuncId>,
     rts: &'a HashMap<&'static str, FuncId>,
+    /// 參數超過 16 個的函式的「參數陣列」轉接（閉包要存它，見 `define_array_adapter`）
+    arrs: &'a HashMap<Name, FuncId>,
 }
 
 struct Lower<'a, 'b> {
@@ -1335,7 +1398,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                     .get(c)
                     .map(|d| d.params.len())
                     .ok_or_else(|| format!("找不到宣告: {c}"))?;
-                let r = self.fref(id);
+                let target = if arity > MAX_CLOSURE_ARGS { self.sh.arrs.get(c).copied().unwrap_or(id) } else { id };
+                let r = self.fref(target);
                 let addr = self.fb.ins().func_addr(i, r);
                 let ar = self.fb.ins().iconst(i, arity as i64);
                 let nf = self.fb.ins().iconst(i, args.len() as i64);
@@ -1646,6 +1710,24 @@ fn compile_with(
         }
         match &decl.kind {
             DeclKind::Extern => {
+                // 前向宣告（例如 `@[extern "lean_run_init_attrs"] opaque runInitAttrs`，本體在別的模組以
+                // `@[export lean_run_init_attrs]` 定義）：JIT 工具鏈時一定要呼叫 JIT 的版本，
+                // libleanshared 的原生版本讀寫的是原生那一份全域狀態
+                if crate::leanmode::jit_toolchain() {
+                    // 參數（個數、型別、借用標記）要一致；例如有 `◾` 型別參數的 extern 與其 export 定義不同
+                    let same = |t: &Name| {
+                        prog.get(t).is_some_and(|td| {
+                            td.params.len() == decl.params.len()
+                                && td.params.iter().zip(&decl.params).all(|(a, b)| a.ty == b.ty && a.borrow == b.borrow)
+                        })
+                    };
+                    if let Some(t) = prog.export_target(&prog.extern_symbol(&n)).filter(|t| same(t)) {
+                        aliases.insert(n.clone(), t.clone());
+                        queue.push_back(t.clone());
+                        order.push(n);
+                        continue;
+                    }
+                }
                 if extern_impl(prog, &n).is_none() && !native.contains_key(&n.to_string()) {
                     match prog.export_target(&prog.extern_symbol(&n)) {
                         Some(t) => {
@@ -1808,14 +1890,36 @@ fn compile_with(
         fns.insert(n.clone(), id);
     }
 
+    // 參數超過 16 個的函式：閉包改存「參數陣列」轉接函式（Lean 的閉包慣例）
+    let mut arrs: HashMap<Name, FuncId> = HashMap::new();
+    let mut arr_sig = module.make_signature();
+    arr_sig.params.push(AbiParam::new(types::I64));
+    arr_sig.returns.push(AbiParam::new(types::I64));
+    for n in &order {
+        let Some(d) = prog.get(n) else { continue };
+        if d.params.len() <= MAX_CLOSURE_ARGS || !fns.contains_key(n) {
+            continue;
+        }
+        let sig = signature(&module, &d.params, &d.result)?;
+        if !sig.params.iter().chain(sig.returns.iter()).all(|p| p.value_type == types::I64) || sig.returns.len() != 1 {
+            continue; // 不會成為閉包的目標（閉包目標的參數與結果都是物件）
+        }
+        let id = module.declare_function(&format!("arr:{n}"), Linkage::Local, &arr_sig).map_err(|e| e.to_string())?;
+        arrs.insert(n.clone(), id);
+    }
+
     // 4. 定義函式本體
     let shared = Shared {
         prog,
         fns: &fns,
         rts: &rts,
+        arrs: &arrs,
     };
     let mut ctx = module.make_context();
     let mut fbctx = FunctionBuilderContext::new();
+    for (n, &id) in &arrs {
+        define_array_adapter(&mut module, &mut ctx, &mut fbctx, prog.get(n).expect("已檢查").params.len(), id, fns[n])?;
+    }
     for n in &order {
         let decl = prog.get(n).expect("已檢查");
         if stubs.contains(n) {
@@ -1861,7 +1965,30 @@ fn compile_with(
     }
 
     module.finalize_definitions().map_err(|e| e.to_string())?;
+    if std::env::var_os("RUOLEAN_PERFMAP").is_some() {
+        write_perf_map(&module, fns.iter().chain(bodies.iter()));
+    }
     Ok(Compiled { module, fns, externs })
+}
+
+/// `RUOLEAN_PERFMAP=1`：寫出 `/tmp/perf-<pid>.map`（`起點 長度 名稱`，perf、samply 等工具讀取的格式），
+/// 除錯時從當機位址查出是哪個 JIT 函式。長度取到下一個函式的起點。
+fn write_perf_map<'a>(module: &JITModule, ids: impl Iterator<Item = (&'a Name, &'a FuncId)>) {
+    let mut v: Vec<(usize, String)> =
+        ids.filter(|(_, id)| module.declarations().get_function_decl(**id).linkage != Linkage::Import)
+            .map(|(n, id)| (module.get_finalized_function(*id) as usize, n.to_string()))
+            .collect();
+    v.sort();
+    let mut out = String::new();
+    for (i, (a, n)) in v.iter().enumerate() {
+        let len = v.get(i + 1).map_or(0x1000, |(b, _)| b - a);
+        out.push_str(&format!("{a:x} {len:x} {n}\n"));
+    }
+    let path = format!("/tmp/perf-{}.map", std::process::id());
+    match std::fs::write(&path, out) {
+        Ok(()) => eprintln!("[perfmap] {} 個函式 → {path}", v.len()),
+        Err(e) => eprintln!("[perfmap] 無法寫入 {path}: {e}"),
+    }
 }
 
 /// 降階檢查：對 `names` 中每個有本體的宣告執行完整的降階與 Cranelift 程式碼生成
@@ -1938,7 +2065,8 @@ pub fn check_lowering(prog: &Program, names: &[Name]) -> Vec<(Name, String)> {
             }
         }
     }
-    let shared = Shared { prog, fns: &fns, rts: &rts };
+    let no_arrs = HashMap::new();
+    let shared = Shared { prog, fns: &fns, rts: &rts, arrs: &no_arrs };
     let mut ctx = module.make_context();
     let mut fbctx = FunctionBuilderContext::new();
     for (n, bid, getter) in &bodies {

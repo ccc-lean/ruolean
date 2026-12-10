@@ -29,9 +29,14 @@ extern "C" {
 }
 
 /// lean.h inline 函式的包裝位址（依 C 符號名）。
-pub fn lookup(sym: &str) -> Option<usize> {
+/// `lean.h` 的 inline 函式（C 轉接層編譯的版本，與 Lean 的語意完全相同）。
+pub fn inline_lookup(sym: &str) -> Option<usize> {
+    inline_table().get(sym).copied()
+}
+
+fn inline_table() -> &'static HashMap<String, usize> {
     static TABLE: OnceLock<HashMap<String, usize>> = OnceLock::new();
-    let t = TABLE.get_or_init(|| {
+    TABLE.get_or_init(|| {
         let mut m = HashMap::new();
         if ENABLED {
             unsafe {
@@ -43,9 +48,11 @@ pub fn lookup(sym: &str) -> Option<usize> {
             }
         }
         m
-    });
-    t.get(sym)
-        .copied()
+    })
+}
+
+pub fn lookup(sym: &str) -> Option<usize> {
+    inline_lookup(sym)
         .or_else(|| crate::leanrt_fns::lookup(sym))
         .or_else(|| crate::io::lookup(sym))
         .or_else(|| crate::leanrt_std::lookup(sym))
@@ -100,13 +107,21 @@ pub extern "C" fn lean_inc_ref_huge_n(o: Obj, n: usize) {
 }
 /// ruolean 的 RC 一律正數且原子；不改成負數（負數在 ruolean 代表永久物件）。
 #[no_mangle]
-pub extern "C" fn lean_mark_mt(_o: Obj) {}
+pub extern "C" fn lean_mark_mt(o: Obj) {
+    if crate::leanmode::enabled() {
+        unsafe { (crate::leanmode::rt().mark_mt)(o) }
+    }
+}
 #[no_mangle]
 pub extern "C" fn lean_mark_persistent(o: Obj) {
     rt_mark_persistent(o)
 }
 #[no_mangle]
-pub extern "C" fn lean_inc_heartbeat() {}
+pub extern "C" fn lean_inc_heartbeat() {
+    if crate::leanmode::enabled() {
+        unsafe { (crate::leanmode::rt().inc_heartbeat)() }
+    }
+}
 
 // ───────────── 閉包（擁有 f 與參數） ─────────────
 
@@ -569,6 +584,10 @@ pub extern "C" fn lean_float32_isnan(a: f32) -> u8 {
 /// Thunk（tag 251）：值 @8、閉包 @16。第一次取值時計算並快取（回傳借用的值）。
 #[no_mangle]
 pub unsafe extern "C" fn lean_thunk_get_core(t: Obj) -> Obj {
+    // Lean 執行期模式：thunk 可能被多個執行緒同時取值，由 Lean 處理同步並標記結果為多執行緒物件
+    if crate::leanmode::enabled() {
+        return (crate::leanmode::rt().thunk_get_core)(t);
+    }
     let c = rd(t, 16);
     wr(t, 16, 0);
     let v = apply_vec(c, &[box_nat(0)]);

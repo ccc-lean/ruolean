@@ -35,6 +35,16 @@ ruolean coverage <目錄>                # 統計核心前綴函式的外部函�
 ruolean run <目錄或olean>... <函式> [自然數參數...]   # JIT 執行
 ```
 
+以 JIT 執行 Lean 編譯器前端（v1.15）：先建置驅動程式 `cd samples && lake build leandriver`，再
+
+```bash
+RUOLEAN_JIT_TOOLCHAIN=1 LEAN_SYSROOT=$(lean --print-prefix) \
+  ruolean run samples/.lake/build/lib/lean/LeanDriver.olean main 檔案.lean [輸出.olean]
+```
+
+parser、elaborator、tactic 等 Lean 寫的部分都由 ruolean JIT（啟動時編譯約 19 萬個函式，約 70 秒），
+kernel 與 olean 讀寫呼叫 libleanshared；訊息與寫出的 olean 與原生 `lean` 逐位元組相同。
+
 ### CLI (English)
 
 ```bash
@@ -91,6 +101,13 @@ cargo build && ./target/debug/ruolean ir-check "$LEAN_LIB/Init" 2>&1 | tail -3
 - 逐一隔離函式編譯時，用 `catch_unwind`，可以列出所有失敗的函式，而不是在第一個 panic 停止。
 - `RUOLEAN_EACH=1 ruolean check ...` 會逐一獨立編譯，用來重現「同一程序中多次編譯」的問題。
 - `RUOLEAN_TRACE=1 cargo test ... -- --nocapture` 會印出測試中每個被編譯的函式名稱。
+- **JIT 程式碼當機**：`RUOLEAN_PERFMAP=1` 寫出 `/tmp/perf-<pid>.map`；macOS 的當機報告
+  （`~/Library/Logs/DiagnosticReports/ruolean-*.ips`）中的位址可以對照它查出 JIT 函式。
+- **堆積損壞**（在配置器裡當機）：原因通常在別處、更早。v1.15 以 `RUOLEAN_EXT_FIRST=名稱,…`
+  二分搜尋 ruolean 自己的 extern 實作，找到 `Array.get!Internal` 錯誤地釋放了借用的參數。
+  查借用標記時以 `lean.h` 的 `b_lean_obj_arg` 與 IR 的 `@&` 為準。
+- **olean 與原生不同**：`cargo run --example olstat -- a.olean b.olean` 比較物件數量並找出第一個不同的節點
+  （v1.15 由此找到建構子填充位元組未歸零）。
 
 ## 版本紀錄
 

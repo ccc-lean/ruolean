@@ -1,6 +1,6 @@
 # ruolean 版本計劃（Roadmap）
 
-> 更新日期：2026-12-09。基於 v1.14（Lean 4.37.0-rc2 與 4.36.0，macOS arm64 與 Linux 全綠，Cranelift 0.138，
+> 更新日期：2026-12-10。基於 v1.15（Lean 4.37.0-rc2 與 4.36.0，macOS arm64 與 Linux 全綠，Cranelift 0.138，
 > 已能以 JIT 執行 leangui 的 GUI 應用）。細節與背景見 `README.md` 的「版本紀錄」與「未完成的項目」。
 
 ## 現況摘要
@@ -15,22 +15,50 @@
 
 ## 里程碑
 
+### v1.17 — `ruolean lean` 與前端的啟動時間（規劃）
+
+- [ ] `ruolean lean <檔案.lean> [-o 輸出.olean]`：內建 v1.15 的前端驅動程式（目前要先建置 `samples/LeanDriver.lean`）。
+- [ ] 啟動時間：JIT 工具鏈要編譯約 19 萬個函式（約 70 秒）。快取編譯結果，或只編譯實際呼叫到的函式（惰性編譯）。
+- [ ] 稽核其餘 ruolean 自己的 extern 實作的借用標記（v1.15 在 `Array.get!Internal` 找到一個），
+  以與 IR 宣告比對的工具自動檢查。
+
 ### v1.16 — Linux GUI（規劃）
 
 - [ ] 在 Linux 建置 leangui 的 Tauri 原生層（WebKitGTK），以 Xvfb 在容器中跑 `scripts/gui-smoke*.sh`
   （nativert 與 leanffi；leanffi 的 Linux 匯出已在 v1.11 修好）。
 - [ ] `leangui.sh` 的 Linux 路徑（`.so`）。
 
-### v1.15 — 以 JIT 執行 Lean 編譯器前端（規劃）
+### v1.15 — 以 JIT 執行 Lean 編譯器前端 ✅（2026-12-10 完成）
 
-`lake` 已可在 ruolean 下執行（`LAKE_HOME`、`LEAN_SYSROOT` 指向工具鏈；Lake 自己的程式碼 JIT，讀 lakefile
-時用到的 Lean 編譯器部分走 libleanshared）。`lean` 本身的前端（`Lean.Elab.runFrontend`）目前會整個連到
-libleanshared 的原生版本。
+`RUOLEAN_JIT_TOOLCHAIN=1`：Lean 執行期模式下，工具鏈中以 Lean 寫的部分（parser、elaborator、tactic、
+程式碼產生）也由 ruolean JIT，只有 C/C++ 實作的部分（kernel、olean 讀寫、執行期）呼叫 libleanshared。
 
-- [ ] 新模式：只有 C/C++ 實作的部分（kernel、olean 載入、CompactedRegion）呼叫 libleanshared，
-  Lean 寫的部分（parser、elaborator、tactic）全部 JIT。
-- [ ] 啟動時依 import 順序執行工具鏈全部的 `builtin_initialize`（parser、attribute、環境擴充都在那裡登記）。
-- [ ] `ruolean lean <檔案.lean>`：以 JIT 的前端編譯一個檔案，與原生 `lean` 比對訊息與產生的 olean。
+- [x] `samples/LeanDriver.lean`：呼叫 `Lean.Elab.runFrontend` 的驅動程式（同 `lean` 執行檔）。
+  原生建置（`lake build leandriver`）是比對基準。
+- [x] 以 JIT 的前端編譯檔案，**訊息與寫出的 olean 都與原生 lean 逐位元組相同**：
+  `samples/Samples.lean`（690,936 位元組）與 `samples/Batteries.lean`（2,951,872 位元組，含 18 行警告）；
+  def／遞迴／`decide`／`structure … deriving`／`#eval`／`omega`／`simp` 失敗訊息等。
+- [x] 啟動時依 import 順序執行工具鏈全部 5,191 個模組的初始化（`builtin_initialize` 的項目只在 `.olean`）；
+  JIT 這一份的環境擴充登記與 libleanshared 的完全相同（217 個持久擴充，順序一致）。
+- [x] `@[extern "sym"]` 的前向宣告（例如 `runInitAttrs`）連到同名 `@[export sym]` 的 Lean 定義的 JIT 版本
+  （原生版本讀寫的是另一份全域狀態）；參數的型別與借用標記不同時不連（`examples/aliases.rs` 檢查）。
+- [x] **閉包的參數陣列慣例**：目標函式參數超過 16 個時，Lean 的 `lean_apply_*` 以 `f(args*)` 呼叫。
+  ruolean 為這種函式產生的閉包改存「參數陣列」轉接函式，自己的 apply 也照這個慣例（前端的
+  `BaseIO.asTask` 閉包有 20、29 個參數）。差分案例 `bigClosureBattery`（`Task.spawn`、`IO.asTask`）。
+- [x] **`Array.get!Internal` 的借用錯誤**：預設值是借用的（`lean_array_get` 的 `b_lean_obj_arg`），
+  ruolean 的實作卻在索引有效時釋放它；預設值是執行期建立的物件時會提早釋放，造成堆積損壞
+  （以二分搜尋 extern 實作找到）。獨立模式也受影響。`tests/alloc.rs` 單元測試。
+- [x] Lean 執行期模式下，`lean.h` 的 inline 函式（C 轉接層）優先於 ruolean 自己的 Rust 實作
+  （物件由 Lean 的執行期擁有，容量、原地更新等細節完全相同）。
+- [x] **建構子的填充位元組歸零**（同 `lean_alloc_ctor_memory`）：未初始化的填充讓 Lean 的共享最大化與
+  olean compactor 把相同的物件當成不同，olean 變大且內容不確定。`tests/alloc.rs`。
+- [x] Lean 執行期模式的 `lean_thunk_get_core`、`lean_mark_mt`、`lean_mark_persistent`、`lean_inc_heartbeat`
+  交給 libleanshared（C 轉接層的 inline 函式呼叫它們時原本連到 ruolean 的版本）；
+  JIT 常數的持久標記也用 Lean 的版本（不標記多執行緒物件）。
+- [x] 除錯工具：`RUOLEAN_PERFMAP=1`（寫出 `/tmp/perf-<pid>.map`，從當機位址查 JIT 函式）、
+  `RUOLEAN_EXTERN_LOG=1`（extern 的實作來源）、`RUOLEAN_EXT_FIRST=all|名稱,…`（改回 ruolean 自己的實作，二分搜尋用）、
+  `examples/olstat.rs`（比較兩個 olean 的物件圖，找出第一個不同的節點）。
+- [x] `tests/frontend.rs`（`RUOLEAN_FRONTEND_TEST=1` 時執行，要幾分鐘）。
 
 ### v1.14 — Mathlib ✅（2026-12-09 完成）
 
