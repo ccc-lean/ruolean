@@ -1,6 +1,6 @@
 # ruolean 版本計劃（Roadmap）
 
-> 更新日期：2026-12-10。基於 v1.15（Lean 4.37.0-rc2 與 4.36.0，macOS arm64 與 Linux 全綠，Cranelift 0.138，
+> 更新日期：2026-12-10。基於 v1.17（Lean 4.37.0-rc2 與 4.36.0，macOS arm64 與 Linux 全綠，Cranelift 0.138，
 > 已能以 JIT 執行 leangui 的 GUI 應用）。細節與背景見 `README.md` 的「版本紀錄」與「未完成的項目」。
 
 ## 現況摘要
@@ -15,12 +15,33 @@
 
 ## 里程碑
 
-### v1.17 — `ruolean lean` 與前端的啟動時間（規劃）
+### v1.18 — 惰性編譯（規劃）
 
-- [ ] `ruolean lean <檔案.lean> [-o 輸出.olean]`：內建 v1.15 的前端驅動程式（目前要先建置 `samples/LeanDriver.lean`）。
-- [ ] 啟動時間：JIT 工具鏈要編譯約 19 萬個函式（約 70 秒）。快取編譯結果，或只編譯實際呼叫到的函式（惰性編譯）。
-- [ ] 稽核其餘 ruolean 自己的 extern 實作的借用標記（v1.15 在 `Array.get!Internal` 找到一個），
-  以與 IR 宣告比對的工具自動檢查。
+- [ ] 只編譯實際呼叫到的函式：函式第一次被呼叫時才降階與產生機器碼（目前啟動時編譯全部約 19 萬個，
+  多數從未執行）。需要可以從 JIT 程式碼回呼編譯器的跳板，以及多執行緒下的編譯同步。
+- [ ] 或把機器碼快取到磁碟（以工具鏈版本與 ruolean 版本為鍵），第二次起直接載入。
+
+### v1.17 — `ruolean lean` 與平行編譯 ✅（2026-12-10 完成）
+
+- [x] `ruolean lean <檔案.lean> [-o 輸出.olean]`：內建驅動程式原始碼，第一次使用時以工具鏈的 `lean`
+  編譯一次，快取在 `~/.cache/ruolean/leandriver/<版本>/`（`RUOLEAN_LEAN_DRIVER` 可指定）；
+  自動設定 `RUOLEAN_JIT_TOOLCHAIN=1`、`LEAN_SYSROOT`。
+- [x] **平行編譯**：函式本體的降階（Lean IR → Cranelift IR）與機器碼產生分到所有核心（每批 8192 個，
+  依原順序放入 JIT 記憶體）；降階只讀模組的宣告表（`import_func` 取代 `declare_func_in_func`）。
+  模組掃描與 IR 解碼（可達性逐層預先解碼）也平行。
+- [x] 前端啟動時間（8 GB 的 M 系列 Mac）：
+
+  | 階段 | v1.15 | v1.17 |
+  |---|---|---|
+  | 載入／解碼 IR | 17 s | 7.7 s |
+  | 編譯 19.4 萬個函式（含執行初始化） | 78 s | 25 s |
+  | 整個 `ruolean lean T1.lean` | 約 100 s | 44 s |
+
+  `RUOLEAN_TIMING=1` 印出各階段的時間。
+- [x] `tests/borrow_audit.rs`：解析 `src/*.rs` 的 extern 登記表與實作，對照工具鏈 IR 的宣告
+  （4.37 與 4.36）：參數個數要相同，借用（`@&`）的物件參數不可以 `rt_dec`。稽核 195 個實作，
+  沒有其他錯誤；把 v1.15 的 `Array.get!Internal` 錯誤放回去時會失敗。
+- [x] `tests/frontend.rs` 改用 `ruolean lean`（不需要先建置 samples）。
 
 ### v1.16 — Linux GUI（規劃）
 

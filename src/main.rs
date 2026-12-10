@@ -12,6 +12,7 @@ fn usage() -> ExitCode {
     eprintln!("  ruolean ir-check <目錄>");
     eprintln!("  ruolean jit-demo");
     eprintln!("  ruolean run [--native <dylib>] <olean檔或目錄>... <函式名稱> [自然數參數...]");
+    eprintln!("  ruolean lean <檔案.lean> [-o 輸出.olean]   以 JIT 的 Lean 前端編譯（工具鏈：LEAN_SYSROOT）");
     eprintln!("  ruolean check <olean檔或目錄>... <函式名稱>...");
     ExitCode::from(2)
 }
@@ -33,7 +34,7 @@ fn main() -> ExitCode {
 
 fn run(args: &[String]) -> ExitCode {
     // 依目標 olean 的 Lean 版本選工具鏈（例如 4.36 編譯的專案用 v4.36.0 的 Init/Std/Lean）
-    let target = args.iter().skip(2).map(Path::new).find(|p| p.extension().is_some_and(|x| x == "olean") || p.is_dir());
+    let target = args.iter().skip(2).filter(|_| args.get(1).is_none_or(|c| c != "lean")).map(Path::new).find(|p| p.extension().is_some_and(|x| x == "olean") || p.is_dir());
     if let Some(t) = target {
         let _ = ruolean::select_toolchain_for(t);
     }
@@ -44,6 +45,7 @@ fn run(args: &[String]) -> ExitCode {
         [_, cmd, dir] if cmd == "ir-check" => ir_check(Path::new(dir)),
         [_, cmd] if cmd == "jit-demo" => jit_demo(),
         [_, cmd, rest @ ..] if cmd == "run" && rest.len() >= 2 => run_entry(rest),
+        [_, cmd, rest @ ..] if cmd == "lean" && !rest.is_empty() => lean_frontend(rest),
         [_, cmd, rest @ ..] if cmd == "check" && rest.len() >= 2 => check_roots(rest),
         [_, cmd, dir] if cmd == "coverage" => coverage(Path::new(dir)),
         [_, cmd, dir] if cmd == "full-check" => full_check(Path::new(dir)),
@@ -59,6 +61,82 @@ fn run(args: &[String]) -> ExitCode {
 }
 
 type AnyResult = Result<(), Box<dyn std::error::Error>>;
+
+/// `samples/LeanDriver.lean`：呼叫 `Lean.Elab.runFrontend` 的驅動程式（同 `lean` 執行檔）。
+const LEAN_DRIVER_SRC: &str = include_str!("../samples/LeanDriver.lean");
+
+/// `ruolean lean <檔案.lean> [-o 輸出.olean]`：以 JIT 的 Lean 編譯器前端編譯一個檔案（v1.15–v1.17）。
+/// 工具鏈：`LEAN_SYSROOT`，否則 `LEAN_LIB` 的上兩層（預設為 elan 的 [`ruolean::LEAN_VERSION`]）。
+/// 驅動程式第一次使用時以工具鏈的 `lean` 編譯一次，快取在 `~/.cache/ruolean/leandriver/<工具鏈版本>/`
+/// （`RUOLEAN_LEAN_DRIVER` 可指定已建置的 `LeanDriver.olean`）。
+fn lean_frontend(args: &[String]) -> AnyResult {
+    let mut file = None;
+    let mut out = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-o" => out = Some(it.next().ok_or("-o 後面要接輸出檔名")?.clone()),
+            _ if a.starts_with("-o=") => out = Some(a[3..].to_string()),
+            _ if file.is_none() => file = Some(a.clone()),
+            _ => return Err(format!("多餘的參數: {a}").into()),
+        }
+    }
+    let file = file.ok_or("缺少 .lean 檔案")?;
+    let sysroot = match std::env::var_os("LEAN_SYSROOT") {
+        Some(s) => std::path::PathBuf::from(s),
+        None => ruolean::default_lean_lib().parent().and_then(Path::parent).ok_or("找不到工具鏈")?.to_path_buf(),
+    };
+    let lib = sysroot.join("lib/lean");
+    if !lib.join("Init/Prelude.olean").exists() {
+        return Err(format!("{} 不是 Lean 工具鏈（設定 LEAN_SYSROOT）", sysroot.display()).into());
+    }
+    std::env::set_var("LEAN_SYSROOT", &sysroot);
+    std::env::set_var("LEAN_LIB", &lib);
+    if std::env::var_os("RUOLEAN_JIT_TOOLCHAIN").is_none() {
+        std::env::set_var("RUOLEAN_JIT_TOOLCHAIN", "1");
+    }
+    let driver = match std::env::var_os("RUOLEAN_LEAN_DRIVER") {
+        Some(d) => std::path::PathBuf::from(d),
+        None => build_lean_driver(&sysroot)?,
+    };
+    let mut run_args = vec![driver.to_string_lossy().into_owned(), "main".into(), file];
+    run_args.extend(out);
+    run_entry(&run_args)
+}
+
+/// 以工具鏈的 `lean` 編譯內建的驅動程式（每個工具鏈一次），回傳 `LeanDriver.olean`。
+fn build_lean_driver(sysroot: &Path) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    let olean = Olean::open(sysroot.join("lib/lean/Init/Prelude.olean"))?;
+    let tag: String = format!("{}-{}", olean.header.lean_version, olean.header.githash)
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+        .collect();
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache"));
+    let dir = cache.join("ruolean/leandriver").join(tag);
+    let out = dir.join("LeanDriver.olean");
+    let src = dir.join("LeanDriver.lean");
+    if out.exists() && std::fs::read_to_string(&src).is_ok_and(|s| s == LEAN_DRIVER_SRC) {
+        return Ok(out);
+    }
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(&src, LEAN_DRIVER_SRC)?;
+    eprintln!("[ruolean] 建置 Lean 前端驅動程式：{}", out.display());
+    let st = std::process::Command::new(sysroot.join("bin/lean"))
+        .current_dir(&dir)
+        .arg("LeanDriver.lean")
+        .arg("-o")
+        .arg(&out)
+        .env("LEAN_PATH", sysroot.join("lib/lean"))
+        .status()
+        .map_err(|e| format!("執行 {}: {e}", sysroot.join("bin/lean").display()))?;
+    if !st.success() {
+        let _ = std::fs::remove_file(&out);
+        return Err("無法建置 Lean 前端驅動程式".into());
+    }
+    Ok(out)
+}
 
 fn inspect(path: &str) -> AnyResult {
     let olean = Olean::open(path)?;
@@ -240,13 +318,16 @@ fn run_entry(args: &[String]) -> AnyResult {
     let inits: Vec<(ruolean::name::Name, ruolean::name::Name)> = prog.project_inits().to_vec();
     let mut roots = vec![entry.clone()];
     roots.extend(inits.iter().map(|(d, _)| d.clone()));
+    let mut tph = std::time::Instant::now();
     let still = libs.resolve_missing(&prog, &roots);
+    ruolean::lower::phase("解析缺少的 extern", &mut tph);
     // 初始化期間 IO.initializing 為 true（環境擴充、屬性只能在這時登記）
     ruolean::leanmode::defer_end_initialization();
     // ruolean 沒有實作的 extern 若 libleanshared 都有：啟用 Lean 執行期模式（必須在配置任何物件前）
     if ruolean::leanmode::enable_if_needed(&prog, &still)? && timing {
         eprintln!("[timing] 啟用 Lean 執行期模式（libleanshared）");
     }
+    ruolean::lower::phase("啟用執行期", &mut tph);
     // IO 入口（最後一個參數是世界）；注意 args 還含 --native 等旗標，不能用它的長度判斷
     let is_io = arity == nat_args.len() + 1;
     let mut call_args: Vec<u64> = if main_with_args {

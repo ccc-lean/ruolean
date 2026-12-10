@@ -33,17 +33,19 @@ ruolean ir-check <目錄>                # 解碼目錄下所有 olean 的 IR，
 ruolean check <目錄或olean>... <函式>  # 只編譯指定函式（寬鬆模式）
 ruolean coverage <目錄>                # 統計核心前綴函式的外部函式缺口
 ruolean run <目錄或olean>... <函式> [自然數參數...]   # JIT 執行
+ruolean lean <檔案.lean> [-o 輸出.olean]         # 以 JIT 的 Lean 前端編譯
 ```
 
-以 JIT 執行 Lean 編譯器前端（v1.15）：先建置驅動程式 `cd samples && lake build leandriver`，再
+以 JIT 執行 Lean 編譯器前端（v1.15、v1.17）：
 
 ```bash
-RUOLEAN_JIT_TOOLCHAIN=1 LEAN_SYSROOT=$(lean --print-prefix) \
-  ruolean run samples/.lake/build/lib/lean/LeanDriver.olean main 檔案.lean [輸出.olean]
+ruolean lean 檔案.lean [-o 輸出.olean]
 ```
 
-parser、elaborator、tactic 等 Lean 寫的部分都由 ruolean JIT（啟動時編譯約 19 萬個函式，約 70 秒），
+parser、elaborator、tactic 等 Lean 寫的部分都由 ruolean JIT（啟動時平行編譯約 19 萬個函式，約半分鐘），
 kernel 與 olean 讀寫呼叫 libleanshared；訊息與寫出的 olean 與原生 `lean` 逐位元組相同。
+工具鏈取 `LEAN_SYSROOT`（預設 elan 的 4.37.0-rc2）。驅動程式（`samples/LeanDriver.lean`）
+第一次使用時以工具鏈的 `lean` 編譯一次，快取在 `~/.cache/ruolean/leandriver/`。
 
 ### CLI (English)
 
@@ -54,6 +56,7 @@ ruolean ir-check <dir>                  # decode all oleans under a directory, r
 ruolean check <dir or olean>... <fn>    # compile a single function (lenient mode)
 ruolean coverage <dir>                  # extern coverage gaps of core-prefix functions
 ruolean run <dir or olean>... <fn> [nat args...]     # JIT-execute a function
+ruolean lean <file.lean> [-o out.olean]         # compile with the JIT'd Lean frontend
 ```
 
 `LEAN_LIB` points at the Lean library directory (`lean --print-libdir`; defaults to elan's

@@ -64,6 +64,44 @@ struct Entry {
     decl: std::sync::OnceLock<Result<Decl, String>>,
 }
 
+/// 一個模組檔案的宣告與 `initialize` 項目（`scan_module` 只讀檔案，可以平行執行）。
+struct Scan {
+    /// (名稱, 物件位址, 是否改用內建原生實作)
+    decls: Vec<(Name, u64, bool)>,
+    inits: Vec<(Name, Name)>,
+}
+
+fn scan_module(olean: &Olean, src: &Path) -> Result<Option<Scan>, String> {
+    let err = |e: crate::olean::OleanError| format!("{}: {e}", src.display());
+    let (_, entries) = crate::module::imports_and_ir_entries(olean).map_err(err)?;
+    let Some(entries) = entries else {
+        return Ok(None);
+    };
+    let addrs = olean.array(entries).map_err(err)?;
+    let from_ir = src.extension().is_some_and(|x| x == "ir");
+    let mut decls = Vec::with_capacity(addrs.len());
+    for &a in &addrs {
+        let (name, is_extern) = crate::ir::decl_name(olean, a).map_err(err)?;
+        // `.olean` 的 extern 多半只是 `.ir` 本體的簽名；有原生實作時一律優先
+        let native = !is_extern && from_ir && ext::lookup(&name.to_string()).is_some();
+        decls.push((name, a, native));
+    }
+    // `initialize` 項目（非模組系統的專案 olean 直接帶有；工具鏈的在 .olean，需要時才讀）
+    // （模組系統的檔案：項目可能在 .olean、.olean.private 或 .ir，視可見性而定）
+    let mut inits = crate::module::init_entries(olean).unwrap_or_default();
+    // `builtin_initialize` 的項目只在 `.olean`（不在 `.ir`）。工具鏈中不在 libleanshared 的模組
+    // （Lake）由 ruolean 自己執行，所以要讀它們的 `.olean.private`（含前面的 `.olean` 部分）
+    // （`RUOLEAN_JIT_TOOLCHAIN=1` 時 Init/Std/Lean 也一樣）。公開的 `.olean` 就有全部項目。
+    let jit_tc = crate::leanmode::jit_toolchain();
+    let in_lib = (jit_tc || !is_toolchain_path(src)) && src.parent().is_some_and(is_toolchain_dir);
+    if from_ir && inits.is_empty() && in_lib {
+        if let Ok(o) = Olean::open(src.with_extension("olean")) {
+            inits = crate::module::init_entries(&o).unwrap_or_default();
+        }
+    }
+    Ok(Some(Scan { decls, inits }))
+}
+
 impl Program {
     pub fn new() -> Program {
         Program::default()
@@ -115,59 +153,43 @@ impl Program {
 
     /// 把一個已開啟的模組檔案加入索引。
     fn index(&mut self, olean: Olean, src: &Path) -> Result<usize, String> {
-        let err = |e: crate::olean::OleanError| format!("{}: {e}", src.display());
+        let scan = scan_module(&olean, src)?;
+        Ok(self.merge(olean, src, scan))
+    }
+
+    /// 把 `scan_module` 的結果加入索引（依載入順序，在單一執行緒）。
+    fn merge(&mut self, olean: Olean, src: &Path, scan: Option<Scan>) -> usize {
         // 每個程式都會載入 Init.Prelude：以它的版本決定版本相依的行為（例如 Expr 的雜湊公式）
         if src.ends_with("Init/Prelude.ir") || src.ends_with("Init/Prelude.olean") {
             crate::expr::note_lean_version(&olean.header.lean_version);
         }
-        let (_, entries) = crate::module::imports_and_ir_entries(&olean).map_err(err)?;
-        let Some(entries) = entries else {
-            return Ok(0);
-        };
-        let addrs = olean.array(entries).map_err(err)?;
+        let Some(scan) = scan else { return 0 };
         let file = self.files.len();
         self.toolchain_files.push(is_toolchain_path(src));
-        let from_ir = src.extension().is_some_and(|x| x == "ir");
-        for &a in &addrs {
-            let (name, is_extern) = crate::ir::decl_name(&olean, a).map_err(err)?;
-            // `.olean` 的 extern 多半只是 `.ir` 本體的簽名；有原生實作時一律優先
-            let native = !is_extern && from_ir && ext::lookup(&name.to_string()).is_some();
+        let n = scan.decls.len();
+        for (name, addr, native) in scan.decls {
             if self.decls.get(&name).is_some_and(|e| e.file != file) {
                 self.duplicates.insert(name.clone());
             }
-            self.decls.insert(name, Entry { file, addr: a, native, decl: std::sync::OnceLock::new() });
+            self.decls.insert(name, Entry { file, addr, native, decl: std::sync::OnceLock::new() });
         }
-        // `initialize` 項目（非模組系統的專案 olean 直接帶有；工具鏈的在 .olean，需要時才讀）
-        // （模組系統的檔案：項目可能在 .olean、.olean.private 或 .ir，視可見性而定）
-        let mut es = crate::module::init_entries(&olean).unwrap_or_default();
-        // `builtin_initialize` 的項目只在 `.olean`（不在 `.ir`）。工具鏈中不在 libleanshared 的模組
-        // （Lake）由 ruolean 自己執行，所以要讀它們的 `.olean.private`（含前面的 `.olean` 部分）
-        // （`RUOLEAN_JIT_TOOLCHAIN=1` 時 Init/Std/Lean 也一樣）。公開的 `.olean` 就有全部項目。
-        let jit_tc = crate::leanmode::jit_toolchain();
-        let in_lib = (jit_tc || !is_toolchain_path(src)) && src.parent().is_some_and(is_toolchain_dir);
-        if from_ir && es.is_empty() && in_lib {
-            if let Ok(o) = Olean::open(src.with_extension("olean")) {
-                es = crate::module::init_entries(&o).unwrap_or_default();
-            }
-        }
-        {
-            // 模組系統的專案（例如 Mathlib）從 `.ir` 載入，項目也在那裡；
-            // 這些初始化由 ruolean 在啟動時執行（JIT 工具鏈時也包括 Init/Std/Lean）
-            let project = jit_tc || !is_toolchain_path(src);
-            for (d, f) in es {
-                self.init_fns.insert(d.clone(), f.clone());
-                if project {
-                    self.project_inits.push((d, f));
-                }
+        // 模組系統的專案（例如 Mathlib）從 `.ir` 載入，項目也在那裡；
+        // 這些初始化由 ruolean 在啟動時執行（JIT 工具鏈時也包括 Init/Std/Lean）
+        let project = crate::leanmode::jit_toolchain() || !is_toolchain_path(src);
+        for (d, f) in scan.inits {
+            self.init_fns.insert(d.clone(), f.clone());
+            if project {
+                self.project_inits.push((d, f));
             }
         }
         self.files.push(olean);
-        Ok(addrs.len())
+        n
     }
 
     /// 載入一個 olean 及其所有（遞迴的）`import`，在 `search` 的各個根目錄中找
     /// `A/B/C.olean`。依賴先於被依賴者載入。回傳載入的模組數。
     pub fn add_olean_with_deps(&mut self, path: &Path, search: &[std::path::PathBuf]) -> Result<usize, String> {
+        let mut tph = std::time::Instant::now();
         // 後序 DFS：先收集順序，再依序加入索引（已開啟的檔案直接沿用）
         let mut order: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
         let mut opened: HashMap<std::path::PathBuf, Olean> = HashMap::new();
@@ -198,13 +220,36 @@ impl Program {
             }
         }
         let count = order.len();
-        for (key, p) in order {
-            if self.loaded.insert(key.clone()) {
-                let olean = opened.remove(&key).expect("已開啟");
-                self.olean_paths.push(p.clone());
-                self.index(olean, &ir_source(&p))?;
-            }
+        phase("開啟模組與 import", &mut tph);
+        let order: Vec<_> = order.into_iter().filter(|(key, _)| self.loaded.insert(key.clone())).collect();
+        let files: Vec<(Olean, std::path::PathBuf)> =
+            order.iter().map(|(key, p)| (opened.remove(key).expect("已開啟"), ir_source(p))).collect();
+        // 各檔案的掃描互相獨立：平行執行，再依載入順序合併
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut scans: Vec<(usize, Result<Option<Scan>, String>)> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..threads)
+                .map(|_| {
+                    let (files, next) = (&files, &next);
+                    sc.spawn(move || {
+                        let mut out = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((o, src)) = files.get(i) else { break };
+                            out.push((i, scan_module(o, src)));
+                        }
+                        out
+                    })
+                })
+                .collect();
+            hs.into_iter().flat_map(|h| h.join().expect("掃描執行緒")).collect()
+        });
+        scans.sort_unstable_by_key(|(i, _)| *i);
+        for (((_, p), (olean, src)), (_, scan)) in order.into_iter().zip(files).zip(scans) {
+            self.olean_paths.push(p);
+            self.merge(olean, &src, scan?);
         }
+        phase("索引宣告", &mut tph);
         Ok(count)
     }
 
@@ -285,6 +330,26 @@ impl Program {
 
     pub fn len(&self) -> usize {
         self.decls.len()
+    }
+
+    /// 以多執行緒預先解碼這些宣告（結果快取在各自的 `OnceLock`，之後的 `get` 不再解碼）。
+    pub fn prefetch(&self, names: &[Name]) {
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        if names.len() < 256 || threads < 2 {
+            return;
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|sc| {
+            for _ in 0..threads {
+                sc.spawn(|| loop {
+                    let i = next.fetch_add(64, std::sync::atomic::Ordering::Relaxed);
+                    let Some(part) = names.get(i..(i + 64).min(names.len())) else { break };
+                    for n in part {
+                        let _ = self.try_get(n);
+                    }
+                });
+            }
+        });
     }
 
     pub fn is_empty(&self) -> bool {
@@ -671,7 +736,11 @@ fn zero_of(fb: &mut FunctionBuilder, t: Type) -> Value {
 }
 
 fn signature(module: &JITModule, params: &[Param], result: &IrType) -> Result<Signature, String> {
-    let mut sig = module.make_signature();
+    signature_cc(module.isa().default_call_conv(), params, result)
+}
+
+fn signature_cc(cc: cranelift_codegen::isa::CallConv, params: &[Param], result: &IrType) -> Result<Signature, String> {
+    let mut sig = Signature::new(cc);
     // Apple arm64 的 ABI 要求小於 32 位元的整數參數與回傳值做擴充；
     // 我們的純量型別都是無號數，一律用 uext。
     let abi = |t: &IrType| -> Result<AbiParam, String> {
@@ -841,9 +910,102 @@ struct Shared<'a> {
     arrs: &'a HashMap<Name, FuncId>,
 }
 
+/// 每批平行處理的函式數：夠大才值得分給多條執行緒，又不會同時保留太多機器碼。
+const BATCH: usize = 8192;
+
+/// 一個要 JIT 的 Lean 函式本體（`compile_with` 收集後交給 `compile_parallel`）。
+struct Job<'p> {
+    name: &'p Name,
+    decl: &'p Decl,
+    body: &'p FnBody,
+    id: FuncId,
+    is_const: bool,
+}
+
+/// 平行地降階並產生機器碼，再依序放進 JIT 模組（`define_function_bytes`）。降階只讀模組的宣告
+/// （`import_func`），程式碼產生只需要目標 ISA，所以每條執行緒各用自己的 `Context`。
+fn compile_parallel(module: &mut JITModule, sh: &Shared, jobs: &[Job]) -> Result<(), String> {
+    type Out = (FuncId, u64, Vec<u8>, Vec<cranelift_module::ModuleReloc>);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    for batch in jobs.chunks(BATCH) {
+        let t = std::time::Instant::now();
+        let m = Env::of(module);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let outs: Vec<Result<Vec<(usize, Out)>, String>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..threads)
+                .map(|_| {
+                    let next = &next;
+                    sc.spawn(move || -> Result<Vec<(usize, Out)>, String> {
+                        let mut ctx = Context::new();
+                        let mut fbctx = FunctionBuilderContext::new();
+                        let mut cp = cranelift_codegen::control::ControlPlane::default();
+                        let mut out = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(j) = batch.get(i) else { break };
+                            ctx.clear();
+                            build_body(m, &mut ctx, &mut fbctx, sh, j.name, &j.decl.params, &j.decl.result, j.body, j.is_const)?;
+                            let res = ctx.compile(m.isa, &mut cp).map_err(|e| format!("{}: 編譯失敗: {:?}", j.name, e.inner))?;
+                            let align = res.buffer.min_alignment as u64;
+                            let cc = ctx.compiled_code().expect("剛編譯");
+                            let code = cc.code_buffer().to_vec();
+                            let relocs = cc
+                                .buffer
+                                .relocs()
+                                .iter()
+                                .map(|r| cranelift_module::ModuleReloc::from_mach_reloc(r, &ctx.func, j.id))
+                                .collect();
+                            out.push((i, (j.id, align, code, relocs)));
+                        }
+                        Ok(out)
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("降階執行緒 panic".into()))).collect()
+        });
+        let mut all = Vec::with_capacity(batch.len());
+        for o in outs {
+            all.extend(o?);
+        }
+        // 依原本的順序放入（JIT 記憶體的佈局與單執行緒時相同）
+        all.sort_unstable_by_key(|(i, _)| *i);
+        for (_, (id, align, bytes, relocs)) in all {
+            module.define_function_bytes(id, align, &bytes, &relocs).map_err(|e| format!("{e:?}"))?;
+        }
+        CODEGEN_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// 降階需要的模組部分（`JITModule` 不能跨執行緒共用，它的宣告表與 ISA 可以）。
+#[derive(Clone, Copy)]
+struct Env<'m> {
+    decls: &'m cranelift_module::ModuleDeclarations,
+    isa: &'m dyn cranelift_codegen::isa::TargetIsa,
+}
+
+impl<'m> Env<'m> {
+    fn of(module: &'m JITModule) -> Self {
+        Env { decls: module.declarations(), isa: module.isa() }
+    }
+}
+
+/// `Module::declare_func_in_func`，但只讀宣告表（可以在多條執行緒同時降階）。
+fn import_func(env: Env, id: FuncId, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+    let decl = env.decls.get_function_decl(id);
+    let signature = func.import_signature(decl.signature.clone());
+    let user = func.declare_imported_user_function(cranelift_codegen::ir::UserExternalName { namespace: 0, index: id.as_u32() });
+    func.import_function(cranelift_codegen::ir::ExtFuncData {
+        name: cranelift_codegen::ir::ExternalName::user(user),
+        signature,
+        colocated: decl.linkage.is_final(),
+        patchable: false,
+    })
+}
+
 struct Lower<'a, 'b> {
     fb: FunctionBuilder<'b>,
-    module: &'a mut JITModule,
+    module: Env<'a>,
     sh: &'a Shared<'a>,
     self_name: Name,
     is_const: bool,
@@ -862,7 +1024,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         if let Some(r) = self.refs.get(&id) {
             return *r;
         }
-        let r = self.module.declare_func_in_func(id, self.fb.func);
+        let r = import_func(self.module, id, self.fb.func);
         self.refs.insert(id, r);
         r
     }
@@ -1498,7 +1660,6 @@ impl<'a, 'b> Lower<'a, 'b> {
 /// 定義一個函式本體（一般函式，或常數的取值本體）。
 #[allow(clippy::too_many_arguments)]
 fn define_body(
-#[allow(clippy::too_many_arguments)]
     module: &mut JITModule,
     ctx: &mut Context,
     fbctx: &mut FunctionBuilderContext,
@@ -1510,30 +1671,45 @@ fn define_body(
     id: FuncId,
     is_const: bool,
 ) -> Result<(), String> {
-    ctx.func.signature = signature(module, params, result)?;
-    {
-        let fb = FunctionBuilder::new(&mut ctx.func, fbctx);
-        let mut l = Lower {
-            fb,
-            module: &mut *module,
-            sh,
-            self_name: name.clone(),
-            is_const,
-            ret: result.clone(),
-            params: params.to_vec(),
-            header: Block::from_u32(0),
-            refs: HashMap::new(),
-            jps: HashMap::new(),
-            case_blocks: HashMap::new(),
-            vmap: HashMap::new(),
-        };
-        l.run(body).map_err(|e| format!("{name}: {e}"))?;
-        l.fb.finalize(module.target_config());
-    }
+    build_body(Env::of(module), ctx, fbctx, sh, name, params, result, body, is_const)?;
     module
         .define_function(id, ctx)
         .map_err(|e| format!("{name}: 編譯失敗: {e:?}"))?;
     module.clear_context(ctx);
+    Ok(())
+}
+
+/// 把一個函式本體降階成 `ctx.func` 中的 Cranelift IR。
+#[allow(clippy::too_many_arguments)]
+fn build_body(
+    module: Env,
+    ctx: &mut Context,
+    fbctx: &mut FunctionBuilderContext,
+    sh: &Shared,
+    name: &Name,
+    params: &[Param],
+    result: &IrType,
+    body: &FnBody,
+    is_const: bool,
+) -> Result<(), String> {
+    ctx.func.signature = signature_cc(module.isa.default_call_conv(), params, result)?;
+    let fb = FunctionBuilder::new(&mut ctx.func, fbctx);
+    let mut l = Lower {
+        fb,
+        module,
+        sh,
+        self_name: name.clone(),
+        is_const,
+        ret: result.clone(),
+        params: params.to_vec(),
+        header: Block::from_u32(0),
+        refs: HashMap::new(),
+        jps: HashMap::new(),
+        case_blocks: HashMap::new(),
+        vmap: HashMap::new(),
+    };
+    l.run(body).map_err(|e| format!("{name}: {e}"))?;
+    l.fb.finalize(module.isa.frontend_config());
     Ok(())
 }
 
@@ -1680,12 +1856,23 @@ pub fn compile_lenient(prog: &Program, roots: &[Name]) -> Result<Compiled, Strin
     compile_with(prog, roots, true, &HashMap::new())
 }
 
+/// `RUOLEAN_TIMING`：函式本體在 Cranelift 程式碼產生（`define_function`）花的時間。
+static CODEGEN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn phase(name: &str, t: &mut std::time::Instant) {
+    if std::env::var_os("RUOLEAN_TIMING").is_some() {
+        eprintln!("[timing]   {name} {:?}", t.elapsed());
+    }
+    *t = std::time::Instant::now();
+}
+
 fn compile_with(
     prog: &Program,
     roots: &[Name],
     lenient: bool,
     native: &HashMap<String, usize>,
 ) -> Result<Compiled, String> {
+    let mut tph = std::time::Instant::now();
     // 1. 收集可達宣告
     let mut order: Vec<Name> = Vec::new();
     let mut seen: HashSet<Name> = HashSet::new();
@@ -1812,6 +1999,7 @@ fn compile_with(
     }
     let mut module = JITModule::new(jb);
 
+    phase("可達性與外部函式", &mut tph);
     // 3. 宣告所有函式（前向參照需要先宣告）
     let mut rts: HashMap<&'static str, FuncId> = HashMap::new();
     for h in &helpers {
@@ -1908,6 +2096,7 @@ fn compile_with(
         arrs.insert(n.clone(), id);
     }
 
+    phase("宣告", &mut tph);
     // 4. 定義函式本體
     let shared = Shared {
         prog,
@@ -1917,6 +2106,7 @@ fn compile_with(
     };
     let mut ctx = module.make_context();
     let mut fbctx = FunctionBuilderContext::new();
+    let mut jobs: Vec<Job> = Vec::new();
     for (n, &id) in &arrs {
         define_array_adapter(&mut module, &mut ctx, &mut fbctx, prog.get(n).expect("已檢查").params.len(), id, fns[n])?;
     }
@@ -1946,25 +2136,21 @@ fn compile_with(
         }
         if decl.params.is_empty() {
             let bid = bodies[n];
-            define_body(&mut module, &mut ctx, &mut fbctx, &shared, n, &decl.params, &decl.result, body, bid, true)?;
+            jobs.push(Job { name: n, decl, body, id: bid, is_const: true });
             define_getter(&mut module, &mut ctx, &mut fbctx, &shared, &decl.result, fns[n], bid)?;
         } else {
-            define_body(
-                &mut module,
-                &mut ctx,
-                &mut fbctx,
-                &shared,
-                n,
-                &decl.params,
-                &decl.result,
-                body,
-                fns[n],
-                false,
-            )?;
+            jobs.push(Job { name: n, decl, body, id: fns[n], is_const: false });
         }
     }
 
+    compile_parallel(&mut module, &shared, &jobs)?;
+    if std::env::var_os("RUOLEAN_TIMING").is_some() {
+        let cg = std::time::Duration::from_nanos(CODEGEN_NS.load(std::sync::atomic::Ordering::Relaxed));
+        eprintln!("[timing]   定義本體 {:?}（其中 Cranelift 程式碼產生 {cg:?}）", tph.elapsed());
+    }
+    tph = std::time::Instant::now();
     module.finalize_definitions().map_err(|e| e.to_string())?;
+    phase("finalize", &mut tph);
     if std::env::var_os("RUOLEAN_PERFMAP").is_some() {
         write_perf_map(&module, fns.iter().chain(bodies.iter()));
     }
@@ -2117,7 +2303,18 @@ pub fn unimplemented_externs(prog: &Program, roots: &[Name]) -> Vec<String> {
     let mut seen: HashSet<Name> = HashSet::new();
     let mut queue: VecDeque<Name> = roots.iter().cloned().collect();
     let mut missing: Vec<String> = Vec::new();
-    while let Some(n) = queue.pop_front() {
+    // 逐層走訪：每一層的宣告先平行解碼（第一次走訪工具鏈時，解碼是主要的時間）
+    let mut next: VecDeque<Name> = VecDeque::new();
+    loop {
+        let Some(n) = queue.pop_front() else {
+            if next.is_empty() {
+                break;
+            }
+            next.retain(|n| !seen.contains(n));
+            prog.prefetch(next.make_contiguous());
+            std::mem::swap(&mut queue, &mut next);
+            continue;
+        };
         if !seen.insert(n.clone()) {
             continue;
         }
@@ -2129,7 +2326,7 @@ pub fn unimplemented_externs(prog: &Program, roots: &[Name]) -> Vec<String> {
             DeclKind::Extern => {
                 if extern_impl(prog, &n).is_none() {
                     match prog.export_target(&prog.extern_symbol(&n)) {
-                        Some(t) => queue.push_back(t.clone()),
+                        Some(t) => next.push_back(t.clone()),
                         None => missing.push(n.to_string()),
                     }
                 }
@@ -2137,7 +2334,7 @@ pub fn unimplemented_externs(prog: &Program, roots: &[Name]) -> Vec<String> {
             DeclKind::Fn(body) => {
                 let mut cs = Vec::new();
                 callees(body, &mut cs);
-                queue.extend(cs);
+                next.extend(cs);
             }
         }
     }

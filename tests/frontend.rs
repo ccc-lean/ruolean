@@ -1,9 +1,8 @@
-//! v1.15：以 JIT 執行 Lean 編譯器前端（`RUOLEAN_JIT_TOOLCHAIN=1`）。
-//! `samples/LeanDriver.lean` 呼叫 `Lean.Elab.runFrontend`（同 `lean` 執行檔），訊息要與原生的
-//! `leandriver` 完全相同（`tests/frontend/*.expected` 以原生版本產生）；若原生的 `leandriver` 已建置
-//!（`lake build leandriver`），另外編譯 `samples/Samples.lean`，寫出的 olean 要與原生的逐位元組相同。
-//! JIT 編譯約 19 萬個函式要幾分鐘，所以只在 `RUOLEAN_FRONTEND_TEST=1` 時執行；
-//! 也需要 `samples` 已建置（`cd samples && lake build`）與 Lean 4.37 工具鏈。
+//! v1.15／v1.17：以 JIT 執行 Lean 編譯器前端（`ruolean lean`，內建 `samples/LeanDriver.lean`）。
+//! 訊息要與原生的 `leandriver` 完全相同（`tests/frontend/*.expected` 以原生版本產生）；若原生的
+//! `leandriver` 已建置（`cd samples && lake build leandriver`），另外編譯 `samples/Samples.lean`，
+//! 寫出的 olean 要與原生的逐位元組相同。
+//! 每次要 JIT 編譯約 19 萬個函式（約半分鐘），所以只在 `RUOLEAN_FRONTEND_TEST=1` 時執行；需要 Lean 4.37 工具鏈。
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -17,16 +16,13 @@ fn frontend_matches_native_lean() {
         return;
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let driver = root.join("samples/.lake/build/lib/lean/LeanDriver.olean");
-    assert!(driver.exists(), "先建置 samples（lake build leandriver）");
     let lib = ruolean::default_lean_lib();
     let sysroot = lib.parent().and_then(|p| p.parent()).expect("工具鏈根目錄");
     for name in CASES {
         let src = root.join(format!("tests/frontend/{name}.lean"));
         let expected = std::fs::read_to_string(root.join(format!("tests/frontend/{name}.expected"))).unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_ruolean"))
-            .args(["run".as_ref(), driver.as_os_str(), "main".as_ref(), src.as_os_str()])
-            .env("RUOLEAN_JIT_TOOLCHAIN", "1")
+            .args(["lean".as_ref(), src.as_os_str()])
             .env("LEAN_SYSROOT", sysroot)
             .output()
             .expect("執行 ruolean");
@@ -49,8 +45,7 @@ fn frontend_matches_native_lean() {
     let st = Command::new(&native).arg(&src).arg(&a).env("LEAN_SYSROOT", sysroot).status().expect("原生 leandriver");
     assert!(st.success());
     let out = Command::new(env!("CARGO_BIN_EXE_ruolean"))
-        .args(["run".as_ref(), driver.as_os_str(), "main".as_ref(), src.as_os_str(), b.as_os_str()])
-        .env("RUOLEAN_JIT_TOOLCHAIN", "1")
+        .args(["lean".as_ref(), src.as_os_str(), "-o".as_ref(), b.as_os_str()])
         .env("LEAN_SYSROOT", sysroot)
         .output()
         .expect("執行 ruolean");
