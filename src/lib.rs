@@ -20,6 +20,7 @@ pub mod name;
 pub mod native;
 pub mod olean;
 pub mod prim;
+pub mod progcache;
 pub mod reachcache;
 pub mod rt;
 pub mod task;

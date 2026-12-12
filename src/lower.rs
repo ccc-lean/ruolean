@@ -34,8 +34,8 @@ use std::path::Path;
 ///（一個程式通常只用到所載入宣告中的極少數，例如 bench 的 38,597 條中只編譯 46 個）。
 #[derive(Default)]
 pub struct Program {
-    /// 已開啟的模組檔案（索引指向這裡）
-    files: Vec<Olean>,
+    /// 已開啟的模組檔案（索引指向這裡）；暖啟動時延遲開啟，只在真正解碼本體或查詢屬性時才讀檔。
+    files: Vec<FileSlot>,
     decls: HashMap<Name, Entry>,
     /// 已載入的 olean（正規化路徑），避免重複載入
     loaded: HashSet<std::path::PathBuf>,
@@ -43,6 +43,8 @@ pub struct Program {
     olean_paths: Vec<std::path::PathBuf>,
     /// 索引的檔案（與 `files` 對應）是否屬於 Lean 工具鏈中編進 libleanshared 的模組（Init/Std/Lean）
     toolchain_files: Vec<bool>,
+    /// extern 宣告的 `@[extern "sym"]` 符號（暖啟動從快取填入，避免開檔解碼屬性）
+    extern_syms: HashMap<Name, String>,
     /// C 符號 → 帶 `@[export 符號]` 的宣告（第一次需要時才讀取）
     exports: std::sync::OnceLock<HashMap<String, Name>>,
     /// 專案模組（非工具鏈）的 `initialize` 項目：(宣告, 初始化函式)，依載入（import）順序
@@ -55,23 +57,51 @@ pub struct Program {
     duplicates: HashSet<Name>,
 }
 
+/// 一個模組檔案：暖啟動時只記路徑，第一次需要內容才開啟。
+struct FileSlot {
+    src: std::path::PathBuf,
+    olean: std::sync::OnceLock<Result<Olean, String>>,
+}
+
+impl FileSlot {
+    fn lazy(src: std::path::PathBuf) -> FileSlot {
+        FileSlot { src, olean: std::sync::OnceLock::new() }
+    }
+
+    fn ready(src: std::path::PathBuf, olean: Olean) -> FileSlot {
+        let slot = FileSlot::lazy(src);
+        let _ = slot.olean.set(Ok(olean));
+        slot
+    }
+
+    fn get(&self) -> Result<&Olean, String> {
+        self.olean
+            .get_or_init(|| Olean::open(&self.src).map_err(|e| format!("{}: {e}", self.src.display())))
+            .as_ref()
+            .map_err(|e| e.clone())
+    }
+}
+
 struct Entry {
     file: usize,
     addr: u64,
     /// 已有內建原生實作：即使 `.ir` 有本體也當作 extern（原生版本經過差分測試，
     /// 且本體常用到更底層、尚未實作的執行期原語）
     native: bool,
+    /// 宣告是 extern（沒有本體）；用來避免為了查 `@[extern]` 而開啟檔案
+    external: bool,
     decl: std::sync::OnceLock<Result<Decl, String>>,
 }
 
 /// 一個模組檔案的宣告與 `initialize` 項目（`scan_module` 只讀檔案，可以平行執行）。
 struct Scan {
-    /// (名稱, 物件位址, 是否改用內建原生實作)
-    decls: Vec<(Name, u64, bool)>,
+    /// (名稱, 物件位址, 是否改用內建原生實作, 是否為 extern, `@[extern]` 符號名)
+    decls: Vec<(Name, u64, bool, bool, Option<String>)>,
     inits: Vec<(Name, Name)>,
+    exports: Vec<(Name, String)>,
 }
 
-fn scan_module(olean: &Olean, src: &Path) -> Result<Option<Scan>, String> {
+fn scan_module(olean: &Olean, src: &Path, want_exports: bool) -> Result<Option<Scan>, String> {
     let err = |e: crate::olean::OleanError| format!("{}: {e}", src.display());
     let (_, entries) = crate::module::imports_and_ir_entries(olean).map_err(err)?;
     let Some(entries) = entries else {
@@ -84,7 +114,8 @@ fn scan_module(olean: &Olean, src: &Path) -> Result<Option<Scan>, String> {
         let (name, is_extern) = crate::ir::decl_name(olean, a).map_err(err)?;
         // `.olean` 的 extern 多半只是 `.ir` 本體的簽名；有原生實作時一律優先
         let native = !is_extern && from_ir && ext::lookup(&name.to_string()).is_some();
-        decls.push((name, a, native));
+        let sym = if is_extern { crate::ir::extern_symbol(olean, a).ok().flatten() } else { None };
+        decls.push((name, a, native, is_extern, sym));
     }
     // `initialize` 項目（非模組系統的專案 olean 直接帶有；工具鏈的在 .olean，需要時才讀）
     // （模組系統的檔案：項目可能在 .olean、.olean.private 或 .ir，視可見性而定）
@@ -99,7 +130,19 @@ fn scan_module(olean: &Olean, src: &Path) -> Result<Option<Scan>, String> {
             inits = crate::module::init_entries(&o).unwrap_or_default();
         }
     }
-    Ok(Some(Scan { decls, inits }))
+    // `@[export]` 屬性只在 `.olean`（`.ir` 沒有），所以從 `.ir` 掃描時另外開同名的 `.olean`；
+    // 平行執行，暖啟動直接從快取取得。
+    let exports = if !want_exports {
+        Vec::new()
+    } else if from_ir {
+        match Olean::open(src.with_extension("olean")) {
+            Ok(o) => crate::module::export_entries(&o).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    } else {
+        crate::module::export_entries(olean).unwrap_or_default()
+    };
+    Ok(Some(Scan { decls, inits, exports }))
 }
 
 impl Program {
@@ -153,25 +196,29 @@ impl Program {
 
     /// 把一個已開啟的模組檔案加入索引。
     fn index(&mut self, olean: Olean, src: &Path) -> Result<usize, String> {
-        let scan = scan_module(&olean, src)?;
-        Ok(self.merge(olean, src, scan))
+        let scan = scan_module(&olean, src, false)?;
+        let ver = olean.header.lean_version.clone();
+        Ok(self.merge(FileSlot::ready(src.to_path_buf(), olean), src, scan, &ver))
     }
 
     /// 把 `scan_module` 的結果加入索引（依載入順序，在單一執行緒）。
-    fn merge(&mut self, olean: Olean, src: &Path, scan: Option<Scan>) -> usize {
+    fn merge(&mut self, slot: FileSlot, src: &Path, scan: Option<Scan>, lean_version: &str) -> usize {
         // 每個程式都會載入 Init.Prelude：以它的版本決定版本相依的行為（例如 Expr 的雜湊公式）
-        if src.ends_with("Init/Prelude.ir") || src.ends_with("Init/Prelude.olean") {
-            crate::expr::note_lean_version(&olean.header.lean_version);
+        if src.ends_with("Init/Prelude.ir") || src.ends_with("Init.Prelude.olean") {
+            crate::expr::note_lean_version(lean_version);
         }
         let Some(scan) = scan else { return 0 };
         let file = self.files.len();
         self.toolchain_files.push(is_toolchain_path(src));
         let n = scan.decls.len();
-        for (name, addr, native) in scan.decls {
+        for (name, addr, native, extern_, sym) in scan.decls {
             if self.decls.get(&name).is_some_and(|e| e.file != file) {
                 self.duplicates.insert(name.clone());
             }
-            self.decls.insert(name, Entry { file, addr, native, decl: std::sync::OnceLock::new() });
+            if let Some(s) = sym {
+                self.extern_syms.insert(name.clone(), s);
+            }
+            self.decls.insert(name, Entry { file, addr, native, external: extern_, decl: std::sync::OnceLock::new() });
         }
         // 模組系統的專案（例如 Mathlib）從 `.ir` 載入，項目也在那裡；
         // 這些初始化由 ruolean 在啟動時執行（JIT 工具鏈時也包括 Init/Std/Lean）
@@ -182,14 +229,53 @@ impl Program {
                 self.project_inits.push((d, f));
             }
         }
-        self.files.push(olean);
+        self.files.push(slot);
         n
+    }
+
+    /// 把快取或掃描好的模組清單加入索引（`opened` 是冷啟動已開啟的檔案，避免重開）。
+    fn merge_owned(
+        &mut self,
+        files: Vec<crate::progcache::FileScan>,
+        opened: &mut HashMap<std::path::PathBuf, Olean>,
+    ) -> usize {
+        let count = files.len();
+        let mut exports: Vec<(Name, String)> = Vec::new();
+        for f in files {
+            let crate::progcache::FileScan { path, src, lean_version, has_ir, decls, inits, exports: ex, .. } = f;
+            let key = path.canonicalize().unwrap_or_else(|_| path.clone());
+            self.loaded.insert(key);
+            self.olean_paths.push(path);
+            let slot = match opened.remove(&src) {
+                Some(o) => FileSlot::ready(src.clone(), o),
+                None => FileSlot::lazy(src.clone()),
+            };
+            exports.extend(ex);
+            if has_ir {
+                self.merge(slot, &src, Some(Scan { decls, inits, exports: Vec::new() }), &lean_version);
+            }
+        }
+        let map = exports.into_iter().filter(|(d, _)| self.decls.contains_key(d)).map(|(d, s)| (s, d)).collect();
+        let _ = self.exports.set(map);
+        count
     }
 
     /// 載入一個 olean 及其所有（遞迴的）`import`，在 `search` 的各個根目錄中找
     /// `A/B/C.olean`。依賴先於被依賴者載入。回傳載入的模組數。
     pub fn add_olean_with_deps(&mut self, path: &Path, search: &[std::path::PathBuf]) -> Result<usize, String> {
         let mut tph = std::time::Instant::now();
+        let tag = if crate::leanmode::jit_toolchain() { "jit" } else { "rt" };
+        let cache_key = crate::progcache::key(path, search, tag);
+        // 暖啟動：模組索引直接從快取重放，不開啟任何檔案（本體與屬性在需要時才讀）
+        if self.files.is_empty() {
+            if let Some(files) = crate::progcache::load(cache_key) {
+                let mut opened = HashMap::new();
+                let n = self.merge_owned(files, &mut opened);
+                phase("開啟模組與 import", &mut tph);
+                phase("索引宣告（快取）", &mut tph);
+                return Ok(n);
+            }
+        }
         // 後序 DFS：先收集順序，再依序加入索引（已開啟的檔案直接沿用）
         let mut order: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
         let mut opened: HashMap<std::path::PathBuf, Olean> = HashMap::new();
@@ -219,7 +305,6 @@ impl Program {
                 }
             }
         }
-        let count = order.len();
         phase("開啟模組與 import", &mut tph);
         let order: Vec<_> = order.into_iter().filter(|(key, _)| self.loaded.insert(key.clone())).collect();
         let files: Vec<(Olean, std::path::PathBuf)> =
@@ -236,7 +321,7 @@ impl Program {
                         loop {
                             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let Some((o, src)) = files.get(i) else { break };
-                            out.push((i, scan_module(o, src)));
+                            out.push((i, scan_module(o, src, true)));
                         }
                         out
                     })
@@ -245,10 +330,34 @@ impl Program {
             hs.into_iter().flat_map(|h| h.join().expect("掃描執行緒")).collect()
         });
         scans.sort_unstable_by_key(|(i, _)| *i);
+        let mut file_scans = Vec::with_capacity(order.len());
+        let mut ready: HashMap<std::path::PathBuf, Olean> = HashMap::new();
         for (((_, p), (olean, src)), (_, scan)) in order.into_iter().zip(files).zip(scans) {
-            self.olean_paths.push(p);
-            self.merge(olean, &src, scan?);
+            let scan = scan?;
+            let lean_version = olean.header.lean_version.clone();
+            let fingerprints = crate::progcache::make_fingerprints(&p, &src);
+            let has_ir = scan.is_some();
+            let (decls, inits, exports) = match scan {
+                Some(s) => (s.decls, s.inits, s.exports),
+                None => (Vec::new(), Vec::new(), Vec::new()),
+            };
+            if has_ir {
+                ready.insert(src.clone(), olean);
+            }
+            file_scans.push(crate::progcache::FileScan {
+                path: p,
+                src,
+                lean_version,
+                has_ir,
+                decls,
+                inits,
+                exports,
+                fingerprints,
+            });
         }
+        // 寫入快取（下次只核對 fingerprint），再把宣告加入索引
+        crate::progcache::store(cache_key, &file_scans);
+        let count = self.merge_owned(file_scans, &mut ready);
         phase("索引宣告", &mut tph);
         Ok(count)
     }
@@ -318,7 +427,7 @@ impl Program {
     pub fn try_get(&self, n: &Name) -> Result<Option<&Decl>, String> {
         let Some(e) = self.decls.get(n) else { return Ok(None) };
         let r = e.decl.get_or_init(|| {
-            let o = &self.files[e.file];
+            let o = self.files[e.file].get().map_err(|err| format!("解碼 {n} 失敗: {err}"))?;
             let mut d = decode_decl(o, e.addr).map_err(|err| format!("解碼 {n} 失敗: {err}"))?;
             if e.native {
                 d.kind = DeclKind::Extern;
@@ -370,9 +479,17 @@ impl Program {
 
     /// extern 宣告的 C 符號名（`@[extern "…"]`）；沒有記錄時回傳宣告名本身。
     pub fn extern_symbol(&self, n: &Name) -> String {
-        self.decls
-            .get(n)
-            .and_then(|e| crate::ir::extern_symbol(&self.files[e.file], e.addr).ok().flatten())
+        let Some(e) = self.decls.get(n) else { return n.to_string() };
+        if !e.external {
+            return n.to_string();
+        }
+        if let Some(s) = self.extern_syms.get(n) {
+            return s.clone();
+        }
+        self.files[e.file]
+            .get()
+            .ok()
+            .and_then(|o| crate::ir::extern_symbol(o, e.addr).ok().flatten())
             .unwrap_or_else(|| n.to_string())
     }
 }
