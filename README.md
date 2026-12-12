@@ -47,7 +47,7 @@ parser、elaborator、tactic 等 Lean 寫的部分都由 ruolean JIT（v1.18 起
 kernel 與 olean 讀寫呼叫 libleanshared；訊息與寫出的 olean 與原生 `lean` 逐位元組相同。
 第一次執行後機器碼存在 `~/.cache/ruolean/code/`（v1.20 起每個函式獨立 zstd 壓縮，前端約 149 MB），
 模組索引（v1.21，約 67 MB）與可達性結果也存在同一個目錄；之後同樣的工具鏈直接載入、不再編譯，也不必重新開啟任何
-模組檔（`RUOLEAN_CODE_CACHE=0` 關閉；`RUOLEAN_CODE_CACHE_DAYS` 控制清除過期快取，預設 7 天；刪除該目錄即清除）。
+模組檔（v1.22 起解壓縮重用同一緩衝）（`RUOLEAN_CODE_CACHE=0` 關閉；`RUOLEAN_CODE_CACHE_DAYS` 控制清除過期快取，預設 7 天；刪除該目錄即清除）。
 工具鏈取 `LEAN_SYSROOT`（預設 elan 的 4.37.0-rc2）。驅動程式（`samples/LeanDriver.lean`）
 第一次使用時以工具鏈的 `lean` 編譯一次，快取在 `~/.cache/ruolean/leandriver/`。
 

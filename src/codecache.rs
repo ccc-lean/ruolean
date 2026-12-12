@@ -390,6 +390,9 @@ struct State {
     targets: Vec<Option<ModuleRelocTarget>>,
     /// 這次新編譯的
     fresh: HashMap<u32, Stored>,
+    /// 解壓縮用的常駐解壓器與緩衝（避免每個函式配置）
+    decompressor: zstd::bulk::Decompressor<'static>,
+    scratch: Vec<u8>,
     hits: usize,
     same: usize,
     differ: Vec<String>,
@@ -500,6 +503,8 @@ pub fn begin(module: &JITModule, key: u64, lazy_jobs: usize) {
         loaded,
         targets,
         fresh: HashMap::new(),
+        decompressor: zstd::bulk::Decompressor::new().expect("zstd 解壓器"),
+        scratch: Vec::new(),
         hits: 0,
         same: 0,
         differ: Vec::new(),
@@ -516,14 +521,17 @@ pub fn define_cached(module: &mut JITModule, id: FuncId) -> Result<bool, String>
     let Some(name) = module.declarations().get_function_decl(id).name.as_deref() else { return Ok(false) };
     let Some(&k) = st.names.index.get(name) else { return Ok(false) };
     // 分開借用各欄位，才能一邊讀 mmap、一邊更新 hits
-    let State { data, names, loaded, targets, hits, .. } = st;
+    let State { data, names, loaded, targets, hits, decompressor, scratch, .. } = st;
     let Some(info) = loaded.get(&k) else { return Ok(false) };
     let Some(data) = data.as_ref() else { return Ok(false) };
     let raw = &data[info.bytes.clone()];
-    let bytes = if info.compressed {
-        zstd::bulk::decompress(raw, info.orig_len as usize).map_err(|e| format!("{}: 解壓失敗：{e}", names.list[k as usize]))?
+    let bytes: &[u8] = if info.compressed {
+        scratch.clear();
+        scratch.reserve(info.orig_len as usize);
+        let n = decompressor.decompress_to_buffer(raw, &mut *scratch).map_err(|e| format!("{}: 解壓失敗：{e}", names.list[k as usize]))?;
+        &scratch[..n]
     } else {
-        raw.to_vec()
+        raw
     };
     let Some(stored) = parse_relocs(data, info, names) else { return Ok(false) };
     let mut relocs = Vec::with_capacity(stored.len());
@@ -531,7 +539,7 @@ pub fn define_cached(module: &mut JITModule, id: FuncId) -> Result<bool, String>
         let Some(Some(t)) = targets.get((r.target & !LIBCALL) as usize) else { return Ok(false) };
         relocs.push(ModuleReloc { offset: r.offset, kind: RELOCS[r.kind as usize], name: t.clone(), addend: r.addend });
     }
-    module.define_function_bytes(id, info.align, &bytes, &relocs).map_err(|e| format!("{}: {e:?}", names.list[k as usize]))?;
+    module.define_function_bytes(id, info.align, bytes, &relocs).map_err(|e| format!("{}: {e:?}", names.list[k as usize]))?;
     *hits += 1;
     Ok(true)
 }
