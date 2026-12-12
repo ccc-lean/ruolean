@@ -1,6 +1,6 @@
 [package]
 name = "ruolean"
-version = "1.19.0"
+version = "1.20.0"
 edition = "2021"
 description = "讀取（之後執行）Lean 4 的 .olean 檔案"
 
@@ -13,9 +13,11 @@ cranelift-module = "0.138"
 cranelift-native = "0.138"
 hashbrown = "0.17"
 indexmap = "2"
+memmap2 = "0.9"
 num-bigint = "0.4"
 num-traits = "0.2"
 num-integer = "0.1"
+zstd = "0.13"
 
 [profile.release]
 debug = false

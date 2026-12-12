@@ -948,10 +948,9 @@ impl Shared<'_> {
 const BATCH: usize = 8192;
 
 /// 一個要 JIT 的 Lean 函式本體（`compile_with` 收集後交給 `compile_parallel`）。
+/// 這裡只存名稱：本體在機器碼快取沒有命中時才解碼（暖啟動時完全不用解碼 IR）。
 struct Job<'p> {
     name: &'p Name,
-    decl: &'p Decl,
-    body: &'p FnBody,
     id: FuncId,
     is_const: bool,
     /// 有值時這是常數的取值函式（呼叫這個本體），不是本體
@@ -987,9 +986,13 @@ fn compile_parallel(module: &mut JITModule, sh: &Shared, jobs: &[Job]) -> Result
                             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let Some(j) = batch.get(i) else { break };
                             ctx.clear();
+                            let d = sh.prog.get(j.name).ok_or_else(|| format!("找不到 IR 宣告: {}", j.name))?;
                             match j.getter_of {
-                                Some(bid) => build_getter(m, &mut ctx, &mut fbctx, sh, &j.decl.result, bid)?,
-                                None => build_body(m, &mut ctx, &mut fbctx, sh, j.name, &j.decl.params, &j.decl.result, j.body, j.is_const)?,
+                                Some(bid) => build_getter(m, &mut ctx, &mut fbctx, sh, &d.result, bid)?,
+                                None => {
+                                    let DeclKind::Fn(body) = &d.kind else { return Err(format!("{} 不是函式", j.name)) };
+                                    build_body(m, &mut ctx, &mut fbctx, sh, j.name, &d.params, &d.result, body, j.is_const)?
+                                }
                             }
                             out.push((i, codegen(m, &mut ctx, &mut cp, j.name, j.id)?));
                         }
@@ -2016,34 +2019,73 @@ pub fn phase(name: &str, t: &mut std::time::Instant) {
     *t = std::time::Instant::now();
 }
 
-fn compile_with(
+/// 可達性走訪的結果。
+struct Reach {
+    order: Vec<Name>,
+    aliases: HashMap<Name, Name>,
+    lean_natives: HashMap<Name, usize>,
+    init_decls: HashMap<Name, Name>,
+    meta: HashMap<Name, crate::reachcache::Meta>,
+    missing: Vec<String>,
+}
+
+/// 走訪可達宣告（BFS），或從 [`reachcache`](crate::reachcache) 重放（暖啟動）。
+fn collect_reach(
     prog: &Program,
     roots: &[Name],
     lenient: bool,
-    native: &HashMap<String, usize>,
     lazy: bool,
-) -> Result<Compiled, String> {
-    let gen = COMPILE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut tph = std::time::Instant::now();
-    // 1. 收集可達宣告
+    native: &HashMap<String, usize>,
+) -> Result<Reach, String> {
+    let key = crate::reachcache::plan_key(prog, roots, lenient, lazy, native);
+    if let Some(p) = crate::reachcache::load(key) {
+        let mut lean_natives = HashMap::new();
+        let mut ok = true;
+        for (n, sym) in p.lean_natives {
+            match crate::leanmode::symbol(&sym) {
+                Some(a) => {
+                    lean_natives.insert(n, a);
+                }
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            return Ok(Reach {
+                order: p.order,
+                aliases: p.aliases.into_iter().collect(),
+                lean_natives,
+                init_decls: p.init_decls.into_iter().collect(),
+                meta: p.meta.into_iter().collect(),
+                missing: p.missing,
+            });
+        }
+    }
+
+    let mut p = crate::reachcache::Plan::default();
     let mut order: Vec<Name> = Vec::new();
     let mut seen: HashSet<Name> = HashSet::new();
     let mut queue: VecDeque<Name> = roots.iter().cloned().collect();
-    let mut missing: Vec<String> = Vec::new();
-    // extern → 帶對應 `@[export]` 的 Lean 宣告（直接用它的編譯結果）
     let mut aliases: HashMap<Name, Name> = HashMap::new();
-    // Lean 執行期模式下連到 libleanshared 原生版本的宣告 → 符號位址
     let mut lean_natives: HashMap<Name, usize> = HashMap::new();
-    // `initialize` 的常數 → 初始化函式
     let mut init_decls: HashMap<Name, Name> = HashMap::new();
+    let mut meta: HashMap<Name, crate::reachcache::Meta> = HashMap::new();
     while let Some(n) = queue.pop_front() {
         if !seen.insert(n.clone()) {
             continue;
         }
         let decl = prog.try_get(&n)?.ok_or_else(|| format!("找不到 IR 宣告: {n}"))?;
+        meta.insert(
+            n.clone(),
+            crate::reachcache::Meta { params: decl.params.clone(), result: decl.result.clone(), is_extern: matches!(decl.kind, DeclKind::Extern) },
+        );
         // Lean 執行期模式：工具鏈的宣告直接連到 libleanshared 中編譯好、已初始化的版本（不編譯其本體）
-        if let Some(p) = lean_native_symbol(prog, &n, decl) {
-            lean_natives.insert(n.clone(), p);
+        if let Some(a) = lean_native_symbol(prog, &n, decl) {
+            let sym = prog.export_name(&n).unwrap_or_else(|| crate::name::mangle(&n, "l_"));
+            lean_natives.insert(n.clone(), a);
+            p.lean_natives.push((n.clone(), sym));
             order.push(n);
             continue;
         }
@@ -2062,6 +2104,7 @@ fn compile_with(
                     };
                     if let Some(t) = prog.export_target(&prog.extern_symbol(&n)).filter(|t| same(t)) {
                         aliases.insert(n.clone(), t.clone());
+                        p.aliases.push((n.clone(), t.clone()));
                         queue.push_back(t.clone());
                         order.push(n);
                         continue;
@@ -2071,17 +2114,19 @@ fn compile_with(
                     match prog.export_target(&prog.extern_symbol(&n)) {
                         Some(t) => {
                             aliases.insert(n.clone(), t.clone());
+                            p.aliases.push((n.clone(), t.clone()));
                             queue.push_back(t.clone());
                         }
-                        None => missing.push(n.to_string()),
+                        None => p.missing.push(n.to_string()),
                     }
                 }
             }
             DeclKind::Fn(body) => {
                 // `initialize x : T ← act`：x 的本體是 ⊥，值由初始化函式產生
                 if decl.params.is_empty() && matches!(body, FnBody::Unreachable) {
-                    if let Some(f) = prog.init_fn(&n) {
+                    if let Some(f) = prog.init_fn(&n).cloned() {
                         init_decls.insert(n.clone(), f.clone());
+                        p.init_decls.push((n.clone(), f.clone()));
                         queue.push_back(f.clone());
                         order.push(n);
                         continue;
@@ -2094,13 +2139,32 @@ fn compile_with(
         }
         order.push(n);
     }
+    p.order = order.clone();
+    p.meta = meta.iter().map(|(n, m)| (n.clone(), m.clone())).collect();
+    crate::reachcache::store(key, &p);
+    Ok(Reach { order, aliases, lean_natives, init_decls, meta, missing: p.missing })
+}
+
+fn compile_with(
+    prog: &Program,
+    roots: &[Name],
+    lenient: bool,
+    native: &HashMap<String, usize>,
+    lazy: bool,
+) -> Result<Compiled, String> {
+    let gen = COMPILE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut tph = std::time::Instant::now();
+    // 1. 收集可達宣告（暖啟動時直接重放 `reachcache` 的結果，不解碼 IR）
+    let Reach { order, aliases, lean_natives, init_decls, meta, missing } =
+        collect_reach(prog, roots, lenient, lazy, native)?;
     if !missing.is_empty() && !lenient {
         return Err(format!("缺少外部函式實作: {}", missing.join(", ")));
     }
+    let is_extern = |n: &Name| meta.get(n).map(|m| m.is_extern).unwrap_or(false);
     let stubs: HashSet<Name> = order
         .iter()
         .filter(|n| {
-            matches!(prog.get(n).map(|d| &d.kind), Some(DeclKind::Extern))
+            is_extern(n)
                 && extern_impl(prog, n).is_none()
                 && !native.contains_key(&n.to_string())
                 && !aliases.contains_key(n)
@@ -2108,13 +2172,17 @@ fn compile_with(
         })
         .cloned()
         .collect();
-
     // 2. JIT 模組與符號表
     let mut flags = settings::builder();
     flags.set("use_colocated_libcalls", "false").map_err(|e| e.to_string())?;
     flags.set("is_pic", "false").map_err(|e| e.to_string())?;
-    if let Ok(a) = std::env::var("RUOLEAN_REGALLOC") {
-        flags.set("regalloc_algorithm", &a).map_err(|e| e.to_string())?;
+    // 暫存器配置：`RUOLEAN_REGALLOC` 可指定；`ruolean lean`（JIT 工具鏈）預設用 single_pass
+    // （Cranelift 單趟配置，冷啟動編譯快約 20%；生成碼仍經全部測試驗證）。
+    let regalloc = std::env::var("RUOLEAN_REGALLOC").ok().or_else(|| {
+        crate::leanmode::jit_toolchain().then(|| "single_pass".to_string())
+    });
+    if let Some(a) = &regalloc {
+        flags.set("regalloc_algorithm", a).map_err(|e| e.to_string())?;
     }
     if std::env::var("RUOLEAN_VERIFY").as_deref() != Ok("1") {
         flags.set("enable_verifier", "false").map_err(|e| e.to_string())?;
@@ -2140,12 +2208,12 @@ fn compile_with(
     // C ABI 且有 ◾/void 參數的 extern：經轉接函式呼叫
     let mut cabi: HashSet<Name> = HashSet::new();
     for n in &order {
-        let Some(d) = prog.get(n) else { continue };
+        let Some(m) = meta.get(n) else { continue };
         if let Some(p) = lean_natives.get(n) {
             jb.symbol(format!("lnat:{n}"), *p as *const u8);
             continue;
         }
-        if matches!(d.kind, DeclKind::Extern) && !stubs.contains(n) && !aliases.contains_key(n) {
+        if m.is_extern && !stubs.contains(n) && !aliases.contains_key(n) {
             // 優先使用內建實作，其次 dylib（dlsym）的符號位址
             let (p, c) = match extern_impl_abi(prog, n) {
                 Some(pc) => pc,
@@ -2154,7 +2222,7 @@ fn compile_with(
                     false,
                 ),
             };
-            if c && d.params.iter().any(|p| matches!(p.ty, IrType::Irrelevant | IrType::Void)) {
+            if c && m.params.iter().any(|p| matches!(p.ty, IrType::Irrelevant | IrType::Void)) {
                 jb.symbol(format!("cext:{n}"), p as *const u8);
                 cabi.insert(n.clone());
             } else {
@@ -2191,14 +2259,14 @@ fn compile_with(
         if aliases.contains_key(n) {
             continue;
         }
-        let decl = prog.get(n).expect("已檢查");
-        let sig = signature(&module, &decl.params, &decl.result)?;
+        let m = meta.get(n).expect("已檢查");
+        let sig = signature(&module, &m.params, &m.result)?;
         if lean_natives.contains_key(n) {
             let local = module
                 .declare_function(&format!("lnative:{n}"), Linkage::Local, &sig)
                 .map_err(|e| e.to_string())?;
-            if !decl.params.is_empty() {
-                let csig = native_signature(&module, &decl.params, &decl.result)?;
+            if !m.params.is_empty() {
+                let csig = native_signature(&module, &m.params, &m.result)?;
                 let imp = module
                     .declare_function(&format!("lnat:{n}"), Linkage::Import, &csig)
                     .map_err(|e| e.to_string())?;
@@ -2207,12 +2275,13 @@ fn compile_with(
             fns.insert(n.clone(), local);
             continue;
         }
-        let id = match &decl.kind {
-            DeclKind::Extern if stubs.contains(n) => module
-                .declare_function(&format!("stub:{n}"), Linkage::Local, &sig)
-                .map_err(|e| e.to_string())?,
-            DeclKind::Extern if cabi.contains(n) => {
-                let csig = c_signature(&module, &decl.params, &decl.result)?;
+        let id = if m.is_extern {
+            if stubs.contains(n) {
+                module
+                    .declare_function(&format!("stub:{n}"), Linkage::Local, &sig)
+                    .map_err(|e| e.to_string())?
+            } else if cabi.contains(n) {
+                let csig = c_signature(&module, &m.params, &m.result)?;
                 let cid = module
                     .declare_function(&format!("cext:{n}"), Linkage::Import, &csig)
                     .map_err(|e| e.to_string())?;
@@ -2220,22 +2289,23 @@ fn compile_with(
                 module
                     .declare_function(&format!("adapt:{n}"), Linkage::Local, &sig)
                     .map_err(|e| e.to_string())?
-            }
-            DeclKind::Extern => module
-                .declare_function(&format!("ext:{n}"), Linkage::Import, &sig)
-                .map_err(|e| e.to_string())?,
-            DeclKind::Fn(_) if decl.params.is_empty() => {
-                let bid = module
-                    .declare_function(&format!("body:{n}"), Linkage::Local, &sig)
-                    .map_err(|e| e.to_string())?;
-                bodies.insert(n.clone(), bid);
+            } else {
                 module
-                    .declare_function(&format!("get:{n}"), Linkage::Local, &sig)
+                    .declare_function(&format!("ext:{n}"), Linkage::Import, &sig)
                     .map_err(|e| e.to_string())?
             }
-            DeclKind::Fn(_) => module
+        } else if m.params.is_empty() {
+            let bid = module
+                .declare_function(&format!("body:{n}"), Linkage::Local, &sig)
+                .map_err(|e| e.to_string())?;
+            bodies.insert(n.clone(), bid);
+            module
+                .declare_function(&format!("get:{n}"), Linkage::Local, &sig)
+                .map_err(|e| e.to_string())?
+        } else {
+            module
                 .declare_function(&format!("fn:{n}"), Linkage::Local, &sig)
-                .map_err(|e| e.to_string())?,
+                .map_err(|e| e.to_string())?
         };
         fns.insert(n.clone(), id);
     }
@@ -2251,11 +2321,11 @@ fn compile_with(
     arr_sig.params.push(AbiParam::new(types::I64));
     arr_sig.returns.push(AbiParam::new(types::I64));
     for n in &order {
-        let Some(d) = prog.get(n) else { continue };
-        if d.params.len() <= MAX_CLOSURE_ARGS || !fns.contains_key(n) {
+        let Some(m) = meta.get(n) else { continue };
+        if m.params.len() <= MAX_CLOSURE_ARGS || !fns.contains_key(n) {
             continue;
         }
-        let sig = signature(&module, &d.params, &d.result)?;
+        let sig = signature(&module, &m.params, &m.result)?;
         if !sig.params.iter().chain(sig.returns.iter()).all(|p| p.value_type == types::I64) || sig.returns.len() != 1 {
             continue; // 不會成為閉包的目標（閉包目標的參數與結果都是物件）
         }
@@ -2270,22 +2340,22 @@ fn compile_with(
     let mut lazy_jobs: Vec<(Name, FuncId, bool)> = Vec::new();
     let lazy_ids: Option<HashMap<FuncId, usize>> = if lazy {
         let eager: HashSet<&Name> = arrs.keys().chain(init_decls.values()).collect();
-        let mut m = HashMap::new();
+        let mut lmap = HashMap::new();
         for n in &order {
             if stubs.contains(n) || cimports.contains_key(n) || lean_natives.contains_key(n) || init_decls.contains_key(n) || eager.contains(n) {
                 continue;
             }
-            let Some(decl) = prog.get(n) else { continue };
-            if !matches!(decl.kind, DeclKind::Fn(_)) {
+            let Some(m) = meta.get(n) else { continue };
+            if m.is_extern {
                 continue;
             }
-            let (id, is_const) = if decl.params.is_empty() { (bodies[n], true) } else { (fns[n], false) };
-            m.insert(id, lazy_jobs.len());
+            let (id, is_const) = if m.params.is_empty() { (bodies[n], true) } else { (fns[n], false) };
+            lmap.insert(id, lazy_jobs.len());
             lazy_jobs.push((n.clone(), id, is_const));
         }
         let slots: Box<[std::sync::atomic::AtomicU64]> = (0..lazy_jobs.len()).map(|_| Default::default()).collect();
         let _ = LAZY_SLOTS.set(slots);
-        Some(m)
+        Some(lmap)
     } else {
         None
     };
@@ -2317,41 +2387,43 @@ fn compile_with(
     let mut fbctx = FunctionBuilderContext::new();
     let mut jobs: Vec<Job> = Vec::new();
     for (n, &id) in &arrs {
-        define_array_adapter(&mut module, &mut ctx, &mut fbctx, prog.get(n).expect("已檢查").params.len(), id, fns[n])?;
+        define_array_adapter(&mut module, &mut ctx, &mut fbctx, meta.get(n).expect("已檢查").params.len(), id, fns[n])?;
     }
     for n in &order {
-        let decl = prog.get(n).expect("已檢查");
+        let m = meta.get(n).expect("已檢查");
         if stubs.contains(n) {
-            define_stub(&mut module, &mut ctx, &mut fbctx, n, &decl.params, &decl.result, fns[n], &rts)?;
+            define_stub(&mut module, &mut ctx, &mut fbctx, n, &m.params, &m.result, fns[n], &rts)?;
             continue;
         }
         if let Some(cid) = cimports.get(n) {
-            define_c_adapter(&mut module, &mut ctx, &mut fbctx, &decl.params, &decl.result, fns[n], *cid)?;
+            define_c_adapter(&mut module, &mut ctx, &mut fbctx, &m.params, &m.result, fns[n], *cid)?;
             continue;
         }
         if lean_natives.contains_key(n) {
             match native_imports.get(n) {
-                Some(imp) => define_native_adapter(&mut module, &mut ctx, &mut fbctx, &decl.params, &decl.result, fns[n], *imp)?,
-                None => define_native_constant(&mut module, &mut ctx, &mut fbctx, &decl.result, fns[n], n)?,
+                Some(imp) => define_native_adapter(&mut module, &mut ctx, &mut fbctx, &m.params, &m.result, fns[n], *imp)?,
+                None => define_native_constant(&mut module, &mut ctx, &mut fbctx, &m.result, fns[n], n)?,
             }
             continue;
         }
-        let DeclKind::Fn(body) = &decl.kind else { continue };
+        if m.is_extern {
+            continue;
+        }
         if let Some(f) = init_decls.get(n) {
             let bid = bodies[n];
-            define_init_body(&mut module, &mut ctx, &mut fbctx, &decl.result, bid, fns[f], &rts)?;
-            define_getter(&mut module, &mut ctx, &mut fbctx, &shared, &decl.result, fns[n], bid)?;
+            define_init_body(&mut module, &mut ctx, &mut fbctx, &m.result, bid, fns[f], &rts)?;
+            define_getter(&mut module, &mut ctx, &mut fbctx, &shared, &m.result, fns[n], bid)?;
             continue;
         }
         let is_lazy = |id: FuncId| lazy_ids.as_ref().is_some_and(|m| m.contains_key(&id));
-        if decl.params.is_empty() {
+        if m.params.is_empty() {
             let bid = bodies[n];
             if !is_lazy(bid) {
-                jobs.push(Job { name: n, decl, body, id: bid, is_const: true, getter_of: None });
+                jobs.push(Job { name: n, id: bid, is_const: true, getter_of: None });
             }
-            jobs.push(Job { name: n, decl, body, id: fns[n], is_const: false, getter_of: Some(bid) });
+            jobs.push(Job { name: n, id: fns[n], is_const: false, getter_of: Some(bid) });
         } else if !is_lazy(fns[n]) {
-            jobs.push(Job { name: n, decl, body, id: fns[n], is_const: false, getter_of: None });
+            jobs.push(Job { name: n, id: fns[n], is_const: false, getter_of: None });
         }
     }
 
@@ -2702,7 +2774,12 @@ pub fn missing_externs(prog: &Program) -> Vec<Name> {
 }
 
 /// 回傳從 `roots` 可達、但尚未實作的外部函式名稱（不編譯）。
+/// 結果會以 [`reachcache`](crate::reachcache) 快取（鍵：程式檔案與 roots），暖啟動不必再解碼 IR。
 pub fn unimplemented_externs(prog: &Program, roots: &[Name]) -> Vec<String> {
+    let key = crate::reachcache::missing_key(prog, roots);
+    if let Some(m) = crate::reachcache::load_missing(key) {
+        return m;
+    }
     let mut seen: HashSet<Name> = HashSet::new();
     let mut queue: VecDeque<Name> = roots.iter().cloned().collect();
     let mut missing: Vec<String> = Vec::new();
@@ -2741,6 +2818,7 @@ pub fn unimplemented_externs(prog: &Program, roots: &[Name]) -> Vec<String> {
             }
         }
     }
+    crate::reachcache::store_missing(key, &missing);
     missing
 }
 

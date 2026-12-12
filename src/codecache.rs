@@ -18,8 +18,8 @@ use cranelift_codegen::binemit::Reloc;
 use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, FuncOrDataId, Module, ModuleDeclarations, ModuleReloc, ModuleRelocTarget};
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -172,7 +172,7 @@ fn to_stored(names: &mut Names, decls: &ModuleDeclarations, code: &Code) -> Opti
 
 // ───────────────────── 檔案格式 ─────────────────────
 
-const MAGIC: &[u8; 8] = b"RUOLCC02";
+const MAGIC: &[u8; 8] = b"RUOLCC03";
 
 struct W(Vec<u8>);
 impl W {
@@ -191,15 +191,29 @@ impl W {
     }
 }
 
-struct R<'a>(&'a [u8]);
-impl R<'_> {
-    fn take(&mut self, n: usize) -> Option<&[u8]> {
-        if self.0.len() < n {
+/// 每個函式獨立壓縮（各自一個 zstd frame，可隨機解壓）。
+fn compress(bytes: &[u8]) -> Option<Vec<u8>> {
+    zstd::bulk::compress(bytes, 3).ok().filter(|c| c.len() < bytes.len())
+}
+
+struct R<'a> {
+    d: &'a [u8],
+    pos: usize,
+}
+impl<'a> R<'a> {
+    fn new(d: &'a [u8]) -> Self {
+        R { d, pos: 0 }
+    }
+    fn pos(&self) -> usize {
+        self.pos
+    }
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.d.len() - self.pos < n {
             return None;
         }
-        let (a, b) = self.0.split_at(n);
-        self.0 = b;
-        Some(a)
+        let s = &self.d[self.pos..self.pos + n];
+        self.pos += n;
+        Some(s)
     }
     fn u8(&mut self) -> Option<u8> {
         self.take(1).map(|b| b[0])
@@ -246,7 +260,18 @@ fn encode(lazy_jobs: u64, names: &Names, pool: &[PoolEntry], funcs: &HashMap<u32
         let s = &funcs[k];
         w.u32(*k);
         w.u64(s.align);
-        w.bytes(&s.bytes);
+        match compress(&s.bytes) {
+            Some(c) => {
+                w.u8(1);
+                w.u32(s.bytes.len() as u32);
+                w.bytes(&c);
+            }
+            None => {
+                w.u8(0);
+                w.u32(s.bytes.len() as u32);
+                w.bytes(&s.bytes);
+            }
+        }
         w.u32(s.relocs.len() as u32);
         for r in &s.relocs {
             w.u32(r.offset);
@@ -258,15 +283,25 @@ fn encode(lazy_jobs: u64, names: &Names, pool: &[PoolEntry], funcs: &HashMap<u32
     w.0
 }
 
+/// 一個函式在檔案中的位置（延遲解碼：用到時才從 mmap 取位元組、解析重定位）。
+struct EntryInfo {
+    align: u64,
+    orig_len: u32,
+    compressed: bool,
+    bytes: std::ops::Range<usize>,
+    relocs: std::ops::Range<usize>,
+    nrelocs: u32,
+}
+
 struct File {
     lazy_jobs: u64,
     names: Names,
     pool: Vec<PoolEntry>,
-    funcs: HashMap<u32, Stored>,
+    funcs: HashMap<u32, EntryInfo>,
 }
 
 fn decode(data: &[u8]) -> Option<File> {
-    let mut r = R(data);
+    let mut r = R::new(data);
     if r.take(8)? != MAGIC {
         return None;
     }
@@ -290,21 +325,55 @@ fn decode(data: &[u8]) -> Option<File> {
     for _ in 0..n {
         let name = r.u32()?;
         let align = r.u64()?;
-        let bytes = r.bytes()?;
+        let compressed = r.u8()? != 0;
+        let orig_len = r.u32()?;
+        let clen = r.u32()? as usize;
+        let bstart = r.pos();
+        r.take(clen)?;
+        let b = r.pos();
         let k = r.u32()? as usize;
-        let mut relocs = Vec::with_capacity(k);
+        let rstart = r.pos();
         for _ in 0..k {
-            let offset = r.u32()?;
+            let _offset = r.u32()?;
             let kind = r.u8()?;
             RELOCS.get(kind as usize)?;
             let target = r.u32()?;
             names.list.get((target & !LIBCALL) as usize)?;
-            relocs.push(StoredReloc { offset, kind, target, addend: r.u64()? as i64 });
+            let _addend = r.u64()?;
         }
-        funcs.insert(name, Stored { align, bytes, relocs });
+        funcs.insert(name, EntryInfo { align, orig_len, compressed, bytes: bstart..b, relocs: rstart..r.pos(), nrelocs: k as u32 });
     }
     Some(File { lazy_jobs, names, pool, funcs })
 }
+
+/// 從 mmap 的一塊位元組解析重定位（`define_cached` 用）。
+fn parse_relocs(data: &[u8], info: &EntryInfo, names: &Names) -> Option<Vec<StoredReloc>> {
+    let mut r = R::new(&data[info.relocs.clone()]);
+    let mut relocs = Vec::with_capacity(info.nrelocs as usize);
+    for _ in 0..info.nrelocs {
+        let offset = r.u32()?;
+        let kind = r.u8()?;
+        RELOCS.get(kind as usize)?;
+        let target = r.u32()?;
+        names.list.get((target & !LIBCALL) as usize)?;
+        let addend = r.u64()? as i64;
+        relocs.push(StoredReloc { offset, kind, target, addend });
+    }
+    Some(relocs)
+}
+
+/// 把一個快取項目還原成完整的 `Stored`（寫回或驗證比對用）。
+fn entry_stored(data: &[u8], info: &EntryInfo, names: &Names) -> Option<Stored> {
+    let raw = &data[info.bytes.clone()];
+    let bytes = if info.compressed {
+        zstd::bulk::decompress(raw, info.orig_len as usize).ok()?
+    } else {
+        raw.to_vec()
+    };
+    let relocs = parse_relocs(data, info, names)?;
+    Some(Stored { align: info.align, bytes, relocs })
+}
+
 
 // ───────────────────── 一次執行的快取狀態 ─────────────────────
 
@@ -313,8 +382,10 @@ struct State {
     verify: bool,
     lazy_jobs: u64,
     names: Names,
+    /// 快取檔（mmap）：函式的位元組直接從這裡切片，不另外配置。
+    data: Option<memmap2::Mmap>,
     /// 從檔案載入的（用到的也留著，寫回時一起寫）
-    loaded: HashMap<u32, Stored>,
+    loaded: HashMap<u32, EntryInfo>,
     /// 名稱索引 → 這個模組中的重定位目標（載入時解析一次）
     targets: Vec<Option<ModuleRelocTarget>>,
     /// 這次新編譯的
@@ -327,7 +398,7 @@ struct State {
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 /// 快取的目錄；`None` 表示關閉。
-fn cache_dir() -> Option<PathBuf> {
+pub(crate) fn cache_dir() -> Option<PathBuf> {
     match std::env::var("RUOLEAN_CODE_CACHE").ok()?.as_str() {
         "" | "0" => None,
         "1" => {
@@ -366,6 +437,27 @@ fn resolve(module: &JITModule, names: &Names) -> Vec<Option<ModuleRelocTarget>> 
 
 /// 開始一次編譯（函式都已宣告）：載入快取檔（若有）並放回常數池。`key` 已含程式與設定。
 /// 常數池已有內容（同一行程中之前的編譯）時不使用快取。
+/// 清掉超過 `RUOLEAN_CODE_CACHE_DAYS`（預設 7）天沒用的快取檔與殘留的暫存檔。
+fn clean_stale(dir: &Path) {
+    let days: u64 = std::env::var("RUOLEAN_CODE_CACHE_DAYS").ok().and_then(|s| s.parse().ok()).unwrap_or(7);
+    if days == 0 {
+        return;
+    }
+    let max = std::time::Duration::from_secs(days.saturating_mul(86400));
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !(name.ends_with(".bin") || name.contains(".tmp")) {
+            continue;
+        }
+        let stale = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).map(|d| d > max).unwrap_or(false);
+        if stale {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
 pub fn begin(module: &JITModule, key: u64, lazy_jobs: usize) {
     let Some(dir) = cache_dir() else { return };
     if !pool_is_empty() {
@@ -379,26 +471,21 @@ pub fn begin(module: &JITModule, key: u64, lazy_jobs: usize) {
     }
     env!("CARGO_PKG_VERSION").hash(&mut h);
     let path = dir.join(format!("{:016x}.bin", h.finish()));
+    clean_stale(&dir);
     let verify = std::env::var("RUOLEAN_CODE_CACHE_VERIFY").as_deref() == Ok("1");
     let t = std::time::Instant::now();
-    let file = std::fs::File::open(&path)
-        .ok()
-        .and_then(|mut fh| {
-            let mut v = Vec::new();
-            fh.read_to_end(&mut v).ok()?;
-            decode(&v)
-        })
-        .filter(|f| f.lazy_jobs == lazy_jobs as u64);
-    let (names, loaded) = match file {
-        Some(f) => {
+    let mapped = std::fs::File::open(&path).ok().and_then(|fh| unsafe { memmap2::Mmap::map(&fh) }.ok());
+    let file = mapped.and_then(|m| decode(&m).map(|f| (m, f))).filter(|(_, f)| f.lazy_jobs == lazy_jobs as u64);
+    let (data, names, loaded) = match file {
+        Some((m, f)) => {
             let mut g = POOL_STATE.lock().unwrap();
             let st = g.get_or_insert_with(Default::default);
             for e in f.pool {
                 pool_add(st, e);
             }
-            (f.names, f.funcs)
+            (Some(m), f.names, f.funcs)
         }
-        None => Default::default(),
+        None => (None, Names::default(), HashMap::new()),
     };
     let targets = resolve(module, &names);
     if std::env::var_os("RUOLEAN_TIMING").is_some() {
@@ -409,6 +496,7 @@ pub fn begin(module: &JITModule, key: u64, lazy_jobs: usize) {
         verify,
         lazy_jobs: lazy_jobs as u64,
         names,
+        data,
         loaded,
         targets,
         fresh: HashMap::new(),
@@ -427,14 +515,24 @@ pub fn define_cached(module: &mut JITModule, id: FuncId) -> Result<bool, String>
     }
     let Some(name) = module.declarations().get_function_decl(id).name.as_deref() else { return Ok(false) };
     let Some(&k) = st.names.index.get(name) else { return Ok(false) };
-    let Some(s) = st.loaded.get(&k) else { return Ok(false) };
-    let mut relocs = Vec::with_capacity(s.relocs.len());
-    for r in &s.relocs {
-        let Some(Some(t)) = st.targets.get((r.target & !LIBCALL) as usize) else { return Ok(false) };
+    // 分開借用各欄位，才能一邊讀 mmap、一邊更新 hits
+    let State { data, names, loaded, targets, hits, .. } = st;
+    let Some(info) = loaded.get(&k) else { return Ok(false) };
+    let Some(data) = data.as_ref() else { return Ok(false) };
+    let raw = &data[info.bytes.clone()];
+    let bytes = if info.compressed {
+        zstd::bulk::decompress(raw, info.orig_len as usize).map_err(|e| format!("{}: 解壓失敗：{e}", names.list[k as usize]))?
+    } else {
+        raw.to_vec()
+    };
+    let Some(stored) = parse_relocs(data, info, names) else { return Ok(false) };
+    let mut relocs = Vec::with_capacity(stored.len());
+    for r in &stored {
+        let Some(Some(t)) = targets.get((r.target & !LIBCALL) as usize) else { return Ok(false) };
         relocs.push(ModuleReloc { offset: r.offset, kind: RELOCS[r.kind as usize], name: t.clone(), addend: r.addend });
     }
-    module.define_function_bytes(id, s.align, &s.bytes, &relocs).map_err(|e| format!("{}: {e:?}", st.names.list[k as usize]))?;
-    st.hits += 1;
+    module.define_function_bytes(id, info.align, &bytes, &relocs).map_err(|e| format!("{}: {e:?}", names.list[k as usize]))?;
+    *hits += 1;
     Ok(true)
 }
 
@@ -445,8 +543,9 @@ pub fn record(decls: &ModuleDeclarations, codes: &[Code]) {
     for c in codes {
         let Some((name, s)) = to_stored(&mut st.names, decls, c) else { continue };
         if st.verify {
-            if let Some(old) = st.loaded.get(&name) {
-                if *old == s {
+            let old = st.loaded.get(&name).and_then(|info| entry_stored(st.data.as_ref()?, info, &st.names));
+            if let Some(old) = old {
+                if old == s {
                     st.same += 1;
                 } else {
                     st.differ.push(st.names.list[name as usize].clone());
@@ -473,7 +572,14 @@ pub fn finish() -> Option<(usize, usize)> {
     if st.fresh.is_empty() {
         return Some(r);
     }
-    let mut funcs = std::mem::take(&mut st.loaded);
+    let mut funcs: HashMap<u32, Stored> = HashMap::with_capacity(st.loaded.len() + st.fresh.len());
+    if let Some(data) = st.data.as_ref() {
+        for (&k, info) in &st.loaded {
+            if let Some(s) = entry_stored(data, info, &st.names) {
+                funcs.insert(k, s);
+            }
+        }
+    }
     funcs.extend(st.fresh.drain());
     let pool = POOL_STATE.lock().unwrap().as_ref().map(|p| p.entries.clone()).unwrap_or_default();
     let data = encode(st.lazy_jobs, &st.names, &pool, &funcs);
