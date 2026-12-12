@@ -80,6 +80,18 @@ v4.36.0 toolchain). Tests skip silently when the toolchain or `samples/.lake/bui
 | `examples/` | 除錯工具：`probe`（物件圖）、`shape`（IR 條目形狀）、`finddecl`（查宣告） |
 | `samples/` | 測試用的 Lean 函式與其 lakefile（toolchain: v4.36.0） |
 
+## 效能比較
+
+與原生 Lean 的實測對照見 [`doc/performance.md`](doc/performance.md)。摘要（v1.22，macOS arm64，
+Lean 4.37.0-rc2）：
+
+- **執行已編譯的程式**（`bench/run.sh`）：ruolean JIT 的計算約慢原生 `leanc -O3` 1.6–1.9 倍，
+  另有約 0.3 s 的載入＋JIT 固定成本。
+- **執行 Lean 前端**（`ruolean lean`，217 行的 `Samples.lean`）：原生 `lean` 約 0.2–0.3 s；
+  ruolean 暖啟動（機器碼快取）約 4.4–4.9 s、冷啟動約 25 s，差距主要是每個行程都要載入並
+  JIT 約 17.7 萬個函式。
+- ruolean 的目標不是比原生 `lean` 快，而是**不依賴原生 Lean 編譯器／執行期**。
+
 ## Lean 4.36 的 IR 佈局（與 4.22 的差異）
 
 `src/ir.rs` 依 Lean 4.36 的 `Lean.Compiler.IR.Basic` 查證：
