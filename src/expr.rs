@@ -81,7 +81,7 @@ pub fn name_hash(n: Obj) -> u64 {
 /// 載入的 Lean 的次版本號（4.x 的 x）；Expr 的雜湊公式在 4.37 改變。預設 37。
 static LEAN_MINOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(37);
 
-/// 記錄載入的 Lean 版本（`Init.Prelude` 的 olean 檔頭，例如 "4.36.0"、"4.37.0-rc2"）。
+/// 記錄載入的 Lean 版本（`Init.Prelude` 的 olean 檔頭，例如 "4.36.0"、"4.37.0"）。
 pub fn note_lean_version(v: &str) {
     if let Some(m) = v.split('.').nth(1).and_then(|s| s.parse().ok()) {
         LEAN_MINOR.store(m, std::sync::atomic::Ordering::Relaxed);

@@ -1,6 +1,6 @@
 # ruolean 版本計劃（Roadmap）
 
-> 更新日期：2026-12-12。基於 v1.22（Lean 4.37.0-rc2 與 4.36.0，macOS arm64 與 Linux 全綠，Cranelift 0.138，
+> 更新日期：2026-12-16。基於 v1.23（Lean 4.37.0 與 4.36.0，macOS arm64 與 Linux 全綠，Cranelift 0.138，
 > 已能以 JIT 執行 leangui 的 GUI 應用）。細節與背景見 `README.md` 的「版本紀錄」與「未完成的項目」。
 
 ## 現況摘要
@@ -37,6 +37,19 @@
 - [x] 「開啟模組與 import」1.6 s → 約 0.7 s（讀 67 MB 快取、建 41 萬個名稱索引）、
   「索引宣告」1.4–1.7 s → 約 0；暖啟動再省約 2.3 s（同條件下約 9.1 s → 6.8–7 s）。
   冷啟動的 `@[export]` 掃描改成平行，略快或持平。
+
+### v1.23 — 預設工具鏈改為 Lean 4.37.0 ✅（2026-12-16 完成）
+
+- [x] 預設工具鏈從 4.37.0-rc2 改為正式版 4.37.0：`LEAN_VERSION`、`build.rs` 與 `leanffi/build.rs`
+  找 `lean.h` 的預設路徑、測試的預設 `LEAN_LIB`、`samples/lean-toolchain`、`bench/run.sh`、
+  `scripts/linux-test.sh`、CI。之前只裝 4.37.0 的機器上 `build.rs` 找不到 `lean.h`，只印警告就產生
+  空的 leanrt 表，差分測試因 `lean_nat_pred` 等外部函式「缺少實作」而失敗。
+- [x] 不設任何 `LEAN_*` 環境變數：`cargo test` 全部通過（差分 510/510，一般與惰性、兩種執行期模式），
+  前端測試通過，clippy 乾淨；以 4.37.0 重新產生的 golden 與 rc2 的逐位元組相同。
+  `samples/Samples.olean` 以 4.37.0 重新建置。4.36 的測試這次沒有跑（這台機器沒有 4.36 工具鏈）。
+- [x] 速度（4.37.0，記憶體充足）：`bench/run.sh` 計算約慢原生 1.7–2 倍；前端 `Samples.lean`
+  混合模式（`RUOLEAN_JIT_TOOLCHAIN=0`）0.84–0.99 s，原生 `leandriver` 0.62–0.69 s、原生 `lean` 0.21 s；
+  全部 JIT 暖啟動 4.4–6.0 s、冷啟動約 21 s。
 
 ### v1.22 — 定義本體的小幅優化 ✅（2026-12-12 完成）
 

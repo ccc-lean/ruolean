@@ -4,21 +4,21 @@
 
 ## 目前狀態
 
-- **macOS arm64 與 Linux**：`cargo test` 全部通過（510 個差分案例，Lean 4.37.0-rc2；4.36.0 的 508 個也通過）。
-- 支援 Lean 4.37.0-rc2（預設）與 4.36.0 的 olean；較舊版本會在解碼時報錯。沒有設定 `LEAN_LIB` 時，
+- **macOS arm64 與 Linux**：`cargo test` 全部通過（510 個差分案例，Lean 4.37.0；4.36.0 的 508 個在 v1.22 以前驗證通過）。
+- 支援 Lean 4.37.0（預設；v1.23 起，之前是 4.37.0-rc2）與 4.36.0 的 olean；較舊版本會在解碼時報錯。沒有設定 `LEAN_LIB` 時，
   依要執行的 olean 記錄的版本選 elan 的工具鏈。版本紀錄與計劃見 `doc/roadmap.md`。
 
 ## 需求
 
 - Rust ≥ 1.97（Cranelift 0.138）
-- Lean 工具鏈（elan 安裝即可，4.37.0-rc2 或 4.36.0），`LEAN_LIB` 指向 `lean --print-libdir`
+- Lean 工具鏈（elan 安裝即可，4.37.0 或 4.36.0），`LEAN_LIB` 指向 `lean --print-libdir`
 
 ## 建置與測試
 
 ```bash
 (cd samples && lake build)                  # 產生 samples/.lake/build/lib/lean/Samples.olean
 (cd samples && ./gen-golden.sh)             # 重新產生差分測試的期望值（Lean 版本變更時）
-export LEAN_LIB="$(lean --print-libdir)"    # 未設定時依 olean 的版本選 elan 的工具鏈（預設 v4.37.0-rc2）
+export LEAN_LIB="$(lean --print-libdir)"    # 未設定時依 olean 的版本選 elan 的工具鏈（預設 v4.37.0）
 cargo test
 ```
 
@@ -48,7 +48,7 @@ kernel 與 olean 讀寫呼叫 libleanshared；訊息與寫出的 olean 與原生
 第一次執行後機器碼存在 `~/.cache/ruolean/code/`（v1.20 起每個函式獨立 zstd 壓縮，前端約 149 MB），
 模組索引（v1.21，約 67 MB）與可達性結果也存在同一個目錄；之後同樣的工具鏈直接載入、不再編譯，也不必重新開啟任何
 模組檔（v1.22 起解壓縮重用同一緩衝）（`RUOLEAN_CODE_CACHE=0` 關閉；`RUOLEAN_CODE_CACHE_DAYS` 控制清除過期快取，預設 7 天；刪除該目錄即清除）。
-工具鏈取 `LEAN_SYSROOT`（預設 elan 的 4.37.0-rc2）。驅動程式（`samples/LeanDriver.lean`）
+工具鏈取 `LEAN_SYSROOT`（預設 elan 的 4.37.0）。驅動程式（`samples/LeanDriver.lean`）
 第一次使用時以工具鏈的 `lean` 編譯一次，快取在 `~/.cache/ruolean/leandriver/`。
 
 ### CLI (English)

@@ -27,7 +27,7 @@ pub mod task;
 pub mod uv;
 
 /// ruolean 支援的 Lean 版本（elan 的工具鏈名稱）。
-pub const LEAN_VERSION: &str = "v4.37.0-rc2";
+pub const LEAN_VERSION: &str = "v4.37.0";
 
 /// 工具鏈的 `lib/lean`：環境變數 `LEAN_LIB`，否則為 elan 安裝的 [`LEAN_VERSION`]。
 pub fn default_lean_lib() -> std::path::PathBuf {

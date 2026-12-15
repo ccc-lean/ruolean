@@ -66,7 +66,7 @@
 sh bench/run.sh
 
 # 前端：原生 lean vs ruolean lean（冷／暖）
-TC=$HOME/.elan/toolchains/leanprover--lean4---v4.37.0-rc2
+TC=$HOME/.elan/toolchains/leanprover--lean4---v4.37.0
 time "$TC/bin/lean" samples/Samples.lean -o /tmp/native.olean
 
 export LEAN_SYSROOT="$TC" RUOLEAN_CODE_CACHE=/tmp/ruolean-bench

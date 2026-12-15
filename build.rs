@@ -9,7 +9,7 @@
 //! ruolean 以 Rust 提供已實作的部分（`src/leanrt.rs`，強符號）；其餘由這裡產生弱符號的 stub，
 //! 被呼叫時回報「未實作」的執行期錯誤。
 //!
-//! 找不到 lean.h（`LEAN_INCLUDE` 或 elan 的 v4.37.0-rc2 工具鏈）時不產生，leanrt 表為空。
+//! 找不到 lean.h（`LEAN_INCLUDE` 或 elan 的 v4.37.0 工具鏈）時不產生，leanrt 表為空。
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::path::PathBuf;
@@ -63,7 +63,7 @@ fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let home = env::var("HOME").unwrap_or_default();
     let include = env::var("LEAN_INCLUDE")
-        .unwrap_or_else(|_| format!("{home}/.elan/toolchains/leanprover--lean4---v4.37.0-rc2/include"));
+        .unwrap_or_else(|_| format!("{home}/.elan/toolchains/leanprover--lean4---v4.37.0/include"));
     let header = PathBuf::from(&include).join("lean/lean.h");
     let Ok(text) = std::fs::read_to_string(&header) else {
         println!("cargo:warning=找不到 {}，leanrt（lean.h inline 函式）停用", header.display());
