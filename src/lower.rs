@@ -37,7 +37,7 @@ pub struct Program {
     /// 宣告索引。暖啟動（v1.24）時先不建立：模組索引快取的內容放在 `pending`，第一次查詢宣告時才建立
     ///（41 萬個名稱的雜湊表約 0.4 s；可達性與機器碼快取都命中時根本用不到）。
     ix: std::sync::OnceLock<Index>,
-    pending: std::sync::Mutex<Option<Vec<crate::progcache::FileScan>>>,
+    pending: std::sync::Mutex<Option<crate::progcache::Mapped>>,
     /// 各模組的 `.olean`（`@[export]` 屬性在這裡，`.ir` 沒有）
     olean_paths: Vec<std::path::PathBuf>,
     /// C 符號 → 帶 `@[export 符號]` 的宣告（第一次需要時才讀取）
@@ -55,7 +55,7 @@ pub struct Program {
 const EARLY_LOOKUPS: usize = 64;
 
 /// 快取的模組清單中一個宣告的位置：(IR 檔, 位址, 改用原生實作, extern, `@[extern]` 符號)。
-type EarlyHit = (std::path::PathBuf, u64, bool, bool, Option<String>);
+type EarlyHit = crate::progcache::Hit;
 
 /// 宣告索引（見 [`Program`]）。
 #[derive(Default)]
@@ -284,7 +284,8 @@ impl Program {
         self.ix.get_or_init(|| {
             let t = std::time::Instant::now();
             let mut ix = Index::default();
-            if let Some(files) = self.pending.lock().unwrap().take() {
+            if let Some(mapped) = self.pending.lock().unwrap().take() {
+                let files = mapped.into_scans();
                 if std::env::var_os("RUOLEAN_DEBUG_INDEX").is_some() {
                     eprintln!("[ruolean] 建立宣告索引：{}", std::backtrace::Backtrace::force_capture());
                 }
@@ -302,14 +303,12 @@ impl Program {
         self.ix.get_mut().expect("剛建立")
     }
 
-    /// 記錄模組清單中啟動時就需要的部分（路徑、專案的初始化項目、Lean 版本），不建立宣告索引。
-    fn note_scans(&mut self, files: &[crate::progcache::FileScan]) {
-        for f in files {
-            self.olean_paths.push(f.path.clone());
-            note_version(&f.src, &f.lean_version);
-            if f.has_ir && runs_inits(&f.src) {
-                self.project_inits.extend(f.inits.iter().cloned());
-            }
+    /// 記錄一個模組中啟動時就需要的部分（路徑、專案的初始化項目、Lean 版本），不建立宣告索引。
+    fn note_module(&mut self, path: &Path, src: &Path, lean_version: &str, has_ir: bool, inits: &[(Name, Name)]) {
+        self.olean_paths.push(path.to_path_buf());
+        note_version(src, lean_version);
+        if has_ir && runs_inits(src) {
+            self.project_inits.extend(inits.iter().cloned());
         }
     }
 
@@ -332,10 +331,12 @@ impl Program {
         let cache_key = crate::progcache::key(path, search, tag);
         // 暖啟動：模組清單直接從快取取得，不開啟任何檔案；宣告索引第一次查詢時才建立（v1.24）
         if self.olean_paths.is_empty() && self.ix.get().is_none() {
-            if let Some(files) = crate::progcache::load(cache_key) {
-                let n = files.len();
-                self.note_scans(&files);
-                *self.pending.lock().unwrap() = Some(files);
+            if let Some(mapped) = crate::progcache::load(cache_key) {
+                let n = mapped.heads.len();
+                for h in &mapped.heads {
+                    self.note_module(&h.path, &h.src, &h.lean_version, h.has_ir, &h.inits);
+                }
+                *self.pending.lock().unwrap() = Some(mapped);
                 phase("開啟模組與 import", &mut tph);
                 phase("索引宣告（快取）", &mut tph);
                 return Ok(n);
@@ -424,7 +425,9 @@ impl Program {
         // 寫入快取（下次只核對 fingerprint），再把宣告加入索引
         crate::progcache::store(cache_key, &file_scans);
         let count = file_scans.len();
-        self.note_scans(&file_scans);
+        for f in &file_scans {
+            self.note_module(&f.path, &f.src, &f.lean_version, f.has_ir, &f.inits);
+        }
         self.ix_mut().merge_owned(file_scans, &mut ready);
         phase("索引宣告", &mut tph);
         Ok(count)
@@ -544,10 +547,7 @@ impl Program {
         if self.early_lookups.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= EARLY_LOOKUPS {
             return None;
         }
-        // 後面的模組覆蓋前面的（與索引的插入順序相同）
-        Some(files.iter().rev().filter(|f| f.has_ir).find_map(|f| {
-            f.decls.iter().find(|d| &d.0 == n).map(|d| (f.src.clone(), d.1, d.2, d.3, d.4.clone()))
-        }))
+        Some(files.find(n))
     }
 
     pub fn len(&self) -> usize {
@@ -557,8 +557,8 @@ impl Program {
     /// 宣告數（計時訊息用）：索引還沒建立時以模組清單估計（重複定義的名稱會多算），不為此建立索引。
     pub fn len_hint(&self) -> usize {
         if self.ix.get().is_none() {
-            if let Some(files) = self.pending.lock().unwrap().as_ref() {
-                return files.iter().filter(|f| f.has_ir).map(|f| f.decls.len()).sum();
+            if let Some(m) = self.pending.lock().unwrap().as_ref() {
+                return m.decl_count();
             }
         }
         self.len()
