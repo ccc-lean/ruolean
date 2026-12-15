@@ -427,15 +427,15 @@ pub fn hash_file(h: &mut impl std::hash::Hasher, p: &std::path::Path) {
 }
 
 fn resolve(module: &JITModule, names: &Names) -> Vec<Option<ModuleRelocTarget>> {
-    names
-        .list
-        .iter()
-        .map(|n| match module.get_name(n) {
-            Some(FuncOrDataId::Func(f)) => Some(ModuleRelocTarget::user(0, f.as_u32())),
-            Some(FuncOrDataId::Data(d)) => Some(ModuleRelocTarget::user(1, d.as_u32())),
-            None => n.parse().ok().map(ModuleRelocTarget::LibCall),
-        })
-        .collect()
+    names.list.iter().map(|n| resolve_one(module, n)).collect()
+}
+
+fn resolve_one(module: &JITModule, n: &str) -> Option<ModuleRelocTarget> {
+    match module.get_name(n) {
+        Some(FuncOrDataId::Func(f)) => Some(ModuleRelocTarget::user(0, f.as_u32())),
+        Some(FuncOrDataId::Data(d)) => Some(ModuleRelocTarget::user(1, d.as_u32())),
+        None => n.parse().ok().map(ModuleRelocTarget::LibCall),
+    }
 }
 
 /// 開始一次編譯（函式都已宣告）：載入快取檔（若有）並放回常數池。`key` 已含程式與設定。
@@ -536,7 +536,12 @@ pub fn define_cached(module: &mut JITModule, id: FuncId) -> Result<bool, String>
     let Some(stored) = parse_relocs(data, info, names) else { return Ok(false) };
     let mut relocs = Vec::with_capacity(stored.len());
     for r in &stored {
-        let Some(Some(t)) = targets.get((r.target & !LIBCALL) as usize) else { return Ok(false) };
+        let i = (r.target & !LIBCALL) as usize;
+        // `begin` 之後才宣告的符號（例如原生常數的資料符號 `lnat:…`）在這時才解析（v1.24）
+        if let Some(slot @ None) = targets.get_mut(i) {
+            *slot = resolve_one(module, &names.list[i]);
+        }
+        let Some(Some(t)) = targets.get(i) else { return Ok(false) };
         relocs.push(ModuleReloc { offset: r.offset, kind: RELOCS[r.kind as usize], name: t.clone(), addend: r.addend });
     }
     module.define_function_bytes(id, info.align, bytes, &relocs).map_err(|e| format!("{}: {e:?}", names.list[k as usize]))?;

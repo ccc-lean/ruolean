@@ -11,7 +11,10 @@
   執行 Lean IR。
 - **當執行 Lean 程式用**：ruolean 產生的機器碼計算約慢 **1.6–1.9 倍**，另外有約 0.3 s 的
   載入＋JIT 固定成本。
-- **暖啟動（有機器碼快取）**約 **4–5 s** 跑完 Lean 前端；冷啟動約 **24–26 s**（要先 JIT
+- **混合模式**（`RUOLEAN_JIT_TOOLCHAIN=0`：工具鏈直接用 libleanshared 的原生機器碼，ruolean 只 JIT
+  驅動程式本身）：v1.24 暖啟動 **0.4–0.5 s**，比同一個驅動程式的原生執行檔 `leandriver`（0.65–0.87 s）快，
+  原生 `lean` 執行檔仍是最快的（0.13–0.21 s）。見下面的第 1 節。
+- **全部 JIT 的暖啟動（有機器碼快取）**約 **4–5 s** 跑完 Lean 前端；冷啟動約 **24–26 s**（要先 JIT
   編譯約 19 萬個函式）。原生 `lean` 用預先編譯好的 `libleanshared`，所以只要 0.1–0.3 s。
 
 ## 1. 編譯／elaborate 一個 Lean 檔（Lean 前端）
@@ -23,6 +26,23 @@
 |---|---|---|---|
 | `tests/frontend/Basic.lean`（17 行） | 0.12 s | 23.5 s | 4.0–4.2 s |
 | `samples/Samples.lean`（217 行） | 0.20–0.30 s | 25.6 s | 4.4–4.9 s |
+
+### 混合模式（v1.24，2026-12-16，Lean 4.37.0）
+
+`RUOLEAN_JIT_TOOLCHAIN=0 ruolean lean <file>`：Init/Std/Lean 直接呼叫 libleanshared 的原生機器碼，
+ruolean 只 JIT 驅動程式（22 個函式）。寫出的 `.olean` 與原生 `leandriver` 逐位元組相同。
+原生 `leandriver` 是用 `lake build leandriver` 編成的同一個驅動程式（公平的對照組）。
+
+| 輸入 | 原生 `lean` | 原生 `leandriver` | ruolean 混合模式（暖） |
+|---|---|---|---|
+| `tests/frontend/Basic.lean` | 0.13 s | 0.64–0.67 s | 0.39–0.43 s |
+| `samples/Samples.lean` | 0.21 s | 0.75–0.87 s | 0.50–0.54 s |
+
+混合模式暖啟動的時間（Samples）：讀模組清單快取約 0.2 s、解析 extern 0.02 s、啟用執行期 0.03 s、
+可達性與定義本體（都從快取）0.03 s、`main` 約 0.25–0.38 s。v1.24 之前是 0.86 s，其中 0.4 s
+花在建立 41 萬個名稱的宣告索引；現在全部命中快取時不再建立。
+
+### 全部 JIT（`ruolean lean` 預設）
 
 暖啟動仍比原生慢約 20–35 倍，成本幾乎都花在固定開銷，而不是這個檔案本身：
 

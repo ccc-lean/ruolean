@@ -72,6 +72,8 @@ fn code_cache_round_trip() {
         assert!(!verify.contains("驗證：0 個"), "lazy={lazy}: 沒有比較到任何函式: {verify}");
         let cached = run(false);
         assert!(cached.contains("新編譯 0 個") && !cached.contains("從快取載入 0 個"), "lazy={lazy}: {cached}");
+        // v1.24：全部命中快取時不建立 41 萬個名稱的宣告索引
+        assert!(!cached.contains("建立宣告索引"), "lazy={lazy}: 暖啟動不該建立宣告索引: {cached}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -382,7 +382,7 @@ fn run_entry(args: &[String]) -> AnyResult {
         // RUOLEAN_TIMING=1：啟動時間分解（載入 IR / JIT 編譯）
         eprintln!(
             "[timing] 載入 {} 條宣告 {:?}；編譯 {} 個函式 {:?}（其中惰性編譯了 {} 個）",
-            prog.len(),
+            prog.len_hint(),
             t1 - t0,
             compiled.len(),
             t1.elapsed(),

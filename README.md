@@ -89,7 +89,8 @@ Lean 4.37.0-rc2）：
   另有約 0.3 s 的載入＋JIT 固定成本。
 - **執行 Lean 前端**（`ruolean lean`，217 行的 `Samples.lean`）：原生 `lean` 約 0.2–0.3 s；
   ruolean 暖啟動（機器碼快取）約 4.4–4.9 s、冷啟動約 25 s，差距主要是每個行程都要載入並
-  JIT 約 17.7 萬個函式。
+  JIT 約 17.7 萬個函式。混合模式（`RUOLEAN_JIT_TOOLCHAIN=0`，工具鏈用 libleanshared 的原生機器碼）
+  暖啟動約 0.5 s（v1.24），比同一個驅動程式的原生執行檔 `leandriver`（0.75–0.87 s）快。
 - ruolean 的目標不是比原生 `lean` 快，而是**不依賴原生 Lean 編譯器／執行期**。
 
 ## Lean 4.36 的 IR 佈局（與 4.22 的差異）
