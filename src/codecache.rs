@@ -233,7 +233,9 @@ impl<'a> R<'a> {
     }
 }
 
-fn encode(lazy_jobs: u64, names: &Names, pool: &[PoolEntry], funcs: &HashMap<u32, Stored>) -> Vec<u8> {
+/// 寫出快取檔：檔頭、名稱表、常數池先組好（不大），各函式的項目直接串流寫入（v1.33，
+/// 原本整個檔案約 160 MB 先在記憶體裡組好，正好在行程記憶體最高的時候）。
+fn encode(out: &mut impl Write, lazy_jobs: u64, names: &Names, pool: &[PoolEntry], funcs: &HashMap<u32, &[u8]>) -> std::io::Result<u64> {
     let mut w = W(MAGIC.to_vec());
     w.u64(lazy_jobs);
     w.u32(names.list.len() as u32);
@@ -256,29 +258,39 @@ fn encode(lazy_jobs: u64, names: &Names, pool: &[PoolEntry], funcs: &HashMap<u32
     let mut ks: Vec<&u32> = funcs.keys().collect();
     ks.sort();
     w.u32(ks.len() as u32);
+    out.write_all(&w.0)?;
+    let mut total = w.0.len() as u64;
     for k in ks {
-        let s = &funcs[k];
-        w.u32(*k);
-        w.u64(s.align);
-        match compress(&s.bytes) {
-            Some(c) => {
-                w.u8(1);
-                w.u32(s.bytes.len() as u32);
-                w.bytes(&c);
-            }
-            None => {
-                w.u8(0);
-                w.u32(s.bytes.len() as u32);
-                w.bytes(&s.bytes);
-            }
+        out.write_all(&k.to_le_bytes())?;
+        out.write_all(funcs[k])?;
+        total += 4 + funcs[k].len() as u64;
+    }
+    Ok(total)
+}
+
+/// 一個函式在檔案中的內容（名稱索引之後：對齊、壓縮後的機器碼、重定位）。
+/// v1.33 起新編譯的函式在記錄時就編碼並壓縮，不把未壓縮的機器碼留到行程結束。
+fn encode_entry(s: &Stored) -> Vec<u8> {
+    let mut w = W(Vec::new());
+    w.u64(s.align);
+    match compress(&s.bytes) {
+        Some(c) => {
+            w.u8(1);
+            w.u32(s.bytes.len() as u32);
+            w.bytes(&c);
         }
-        w.u32(s.relocs.len() as u32);
-        for r in &s.relocs {
-            w.u32(r.offset);
-            w.u8(r.kind);
-            w.u32(r.target);
-            w.u64(r.addend as u64);
+        None => {
+            w.u8(0);
+            w.u32(s.bytes.len() as u32);
+            w.bytes(&s.bytes);
         }
+    }
+    w.u32(s.relocs.len() as u32);
+    for r in &s.relocs {
+        w.u32(r.offset);
+        w.u8(r.kind);
+        w.u32(r.target);
+        w.u64(r.addend as u64);
     }
     w.0
 }
@@ -291,6 +303,8 @@ struct EntryInfo {
     bytes: std::ops::Range<usize>,
     relocs: std::ops::Range<usize>,
     nrelocs: u32,
+    /// 整個項目（名稱索引之後）在檔案中的範圍：寫回時原樣複製
+    whole: std::ops::Range<usize>,
 }
 
 struct File {
@@ -324,6 +338,7 @@ fn decode(data: &[u8]) -> Option<File> {
     let mut funcs = HashMap::with_capacity(n);
     for _ in 0..n {
         let name = r.u32()?;
+        let wstart = r.pos();
         let align = r.u64()?;
         let compressed = r.u8()? != 0;
         let orig_len = r.u32()?;
@@ -341,7 +356,7 @@ fn decode(data: &[u8]) -> Option<File> {
             names.list.get((target & !LIBCALL) as usize)?;
             let _addend = r.u64()?;
         }
-        funcs.insert(name, EntryInfo { align, orig_len, compressed, bytes: bstart..b, relocs: rstart..r.pos(), nrelocs: k as u32 });
+        funcs.insert(name, EntryInfo { align, orig_len, compressed, bytes: bstart..b, relocs: rstart..r.pos(), nrelocs: k as u32, whole: wstart..r.pos() });
     }
     Some(File { lazy_jobs, names, pool, funcs })
 }
@@ -388,8 +403,8 @@ struct State {
     loaded: HashMap<u32, EntryInfo>,
     /// 名稱索引 → 這個模組中的重定位目標（載入時解析一次）
     targets: Vec<Option<ModuleRelocTarget>>,
-    /// 這次新編譯的
-    fresh: HashMap<u32, Stored>,
+    /// 這次新編譯的（已編碼、壓縮，見 `encode_entry`）
+    fresh: HashMap<u32, Vec<u8>>,
     /// 解壓縮用的常駐解壓器與緩衝（避免每個函式配置）
     decompressor: zstd::bulk::Decompressor<'static>,
     scratch: Vec<u8>,
@@ -568,7 +583,7 @@ pub fn record(decls: &ModuleDeclarations, codes: &[Code]) {
                 }
             }
         }
-        st.fresh.insert(name, s);
+        st.fresh.insert(name, encode_entry(&s));
     }
 }
 
@@ -588,28 +603,38 @@ pub fn finish() -> Option<(usize, usize)> {
     if st.fresh.is_empty() {
         return Some(r);
     }
-    let mut funcs: HashMap<u32, Stored> = HashMap::with_capacity(st.loaded.len() + st.fresh.len());
+    // 載入的項目原樣複製檔案中的位元組（不解壓縮再壓縮），新編譯的覆蓋同名的
+    let mut funcs: HashMap<u32, &[u8]> = HashMap::with_capacity(st.loaded.len() + st.fresh.len());
     if let Some(data) = st.data.as_ref() {
         for (&k, info) in &st.loaded {
-            if let Some(s) = entry_stored(data, info, &st.names) {
-                funcs.insert(k, s);
+            funcs.insert(k, &data[info.whole.clone()]);
+        }
+    }
+    for (k, v) in &st.fresh {
+        funcs.insert(*k, v);
+    }
+    let pool = POOL_STATE.lock().unwrap().as_ref().map(|p| p.entries.clone()).unwrap_or_default();
+    let write = || -> std::io::Result<u64> {
+        std::fs::create_dir_all(st.path.parent().expect("快取目錄"))?;
+        let tmp = st.path.with_extension(format!("tmp{}", std::process::id()));
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+        let n = encode(&mut f, st.lazy_jobs, &st.names, &pool, &funcs)?;
+        f.flush()?;
+        drop(f);
+        std::fs::rename(&tmp, &st.path)?;
+        Ok(n)
+    };
+    match write() {
+        Err(e) => eprintln!("[codecache] 無法寫入 {}: {e}", st.path.display()),
+        Ok(n) => {
+            if std::env::var_os("RUOLEAN_TIMING").is_some() {
+                eprintln!("[codecache] 寫入 {}（{n} 位元組）", st.path.display());
             }
         }
     }
-    funcs.extend(st.fresh.drain());
-    let pool = POOL_STATE.lock().unwrap().as_ref().map(|p| p.entries.clone()).unwrap_or_default();
-    let data = encode(st.lazy_jobs, &st.names, &pool, &funcs);
-    let write = || -> std::io::Result<()> {
-        std::fs::create_dir_all(st.path.parent().expect("快取目錄"))?;
-        let tmp = st.path.with_extension(format!("tmp{}", std::process::id()));
-        std::fs::File::create(&tmp)?.write_all(&data)?;
-        std::fs::rename(&tmp, &st.path)
-    };
-    if let Err(e) = write() {
-        eprintln!("[codecache] 無法寫入 {}: {e}", st.path.display());
-    } else if std::env::var_os("RUOLEAN_TIMING").is_some() {
-        eprintln!("[codecache] 寫入 {}（{} 位元組）", st.path.display(), data.len());
-    }
+    drop(funcs);
+    // 已寫出：清掉，同一個行程再呼叫一次（例如 atexit）時不重寫
+    st.fresh = HashMap::new();
     Some(r)
 }
 

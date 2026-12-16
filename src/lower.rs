@@ -51,6 +51,8 @@ pub struct Program {
     early_lookups: std::sync::atomic::AtomicUsize,
     /// 可達性走訪用的宣告摘要（見 [`Program::infos`]），兩趟走訪之間共用，走訪完清掉
     info_memo: std::sync::Mutex<HashMap<Name, std::sync::Arc<DeclInfo>>>,
+    /// 宣告的參數數目（見 [`Program::arity`]；只為了這個不保留解碼後的整個宣告）
+    arity_memo: std::sync::Mutex<HashMap<Name, usize>>,
 }
 
 /// 可達性走訪需要的宣告資訊（v1.30）：冷啟動時走訪約 20 萬個宣告，若把解碼後的 IR 都留在
@@ -552,6 +554,35 @@ impl Program {
             d.kind = DeclKind::Extern;
         }
         Ok(Some(DeclInfo::of(&d)))
+    }
+
+    /// 取得宣告來降階：已解碼（或索引還沒建立）時借用快取的版本，否則解碼一份用完即丟的（v1.33）。
+    /// 每個函式只降階一次，把解碼後的 IR 留在宣告快取裡只會佔記憶體（冷啟動時數萬個函式、數百 MB）。
+    pub fn decl_for_lowering(&self, n: &Name) -> Result<Option<std::borrow::Cow<'_, Decl>>, String> {
+        if self.ix.get().is_none() {
+            return Ok(self.try_get(n)?.map(std::borrow::Cow::Borrowed));
+        }
+        let ix = self.ix();
+        let Some(e) = ix.decls.get(n) else { return Ok(None) };
+        if let Some(r) = e.decl.get() {
+            return r.as_ref().as_ref().map(|d| Some(std::borrow::Cow::Borrowed(d))).map_err(|e| e.clone());
+        }
+        let o = ix.files[e.file].get().map_err(|err| format!("解碼 {n} 失敗: {err}"))?;
+        let mut d = decode_decl(o, e.addr).map_err(|err| format!("解碼 {n} 失敗: {err}"))?;
+        if e.native {
+            d.kind = DeclKind::Extern;
+        }
+        Ok(Some(std::borrow::Cow::Owned(d)))
+    }
+
+    /// 宣告的參數數目（不保留解碼後的宣告）。
+    pub fn arity(&self, n: &Name) -> Option<usize> {
+        if let Some(k) = self.arity_memo.lock().unwrap().get(n) {
+            return Some(*k);
+        }
+        let k = self.decl_for_lowering(n).ok().flatten()?.params.len();
+        self.arity_memo.lock().unwrap().insert(n.clone(), k);
+        Some(k)
     }
 
     /// 一批宣告的摘要（平行解碼，結果記在 `info_memo`）。`None` 表示沒有這個宣告。
@@ -1377,7 +1408,7 @@ fn compile_parallel(module: &mut JITModule, sh: &Shared, jobs: &[Job]) -> Result
                             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let Some(j) = batch.get(i) else { break };
                             ctx.clear();
-                            let d = sh.prog.get(j.name).ok_or_else(|| format!("找不到 IR 宣告: {}", j.name))?;
+                            let d = sh.prog.decl_for_lowering(j.name)?.ok_or_else(|| format!("找不到 IR 宣告: {}", j.name))?;
                             match j.getter_of {
                                 Some(bid) => build_getter(m, &mut ctx, &mut fbctx, sh, &d.result, bid)?,
                                 None => {
@@ -1786,10 +1817,6 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
         let s = c.to_string();
         let (prefix, op) = s.split_once('.')?;
-        let d = self.sh.prog.get(c)?;
-        if !matches!(d.kind, DeclKind::Extern) {
-            return None;
-        }
         let want = match prefix {
             "UInt8" => IrType::UInt8,
             "UInt16" => IrType::UInt16,
@@ -1799,6 +1826,11 @@ impl<'a, 'b> Lower<'a, 'b> {
             "Float" => IrType::Float,
             _ => return None,
         };
+        // 名稱前綴符合才查宣告（查宣告會解碼並保留它，不能對每個呼叫都查）
+        let d = self.sh.prog.get(c)?;
+        if !matches!(d.kind, DeclKind::Extern) {
+            return None;
+        }
         let unary = op == "neg";
         let n = if unary { 1 } else { 2 };
         if vals.len() != n || d.params.len() != n || d.params.iter().any(|p| p.ty != want) {
@@ -2258,8 +2290,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let arity = self
                     .sh
                     .prog
-                    .get(c)
-                    .map(|d| d.params.len())
+                    .arity(c)
                     .ok_or_else(|| format!("找不到宣告: {c}"))?;
                 let target = if arity > MAX_CLOSURE_ARGS { self.sh.arrs.get(c).copied().unwrap_or(id) } else { id };
                 let addr = match self.sh.lazy_slot(target) {
@@ -3179,7 +3210,7 @@ impl Lazy {
     /// 降階並產生 `k` 的機器碼（不持模組的鎖）。
     fn build(&self, ctx: &mut Context, fbctx: &mut FunctionBuilderContext, cp: &mut cranelift_codegen::control::ControlPlane, k: usize) -> Code {
         let (n, id, is_const) = &self.st.jobs[k];
-        let d = self.st.prog.get(n).expect("已檢查");
+        let d = self.st.prog.decl_for_lowering(n).ok().flatten().expect("已檢查");
         let DeclKind::Fn(body) = &d.kind else { unreachable!() };
         ctx.clear();
         let t = std::time::Instant::now();
