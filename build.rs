@@ -61,6 +61,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=LEAN_INCLUDE");
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    terminate_handler(&out);
     let home = env::var("HOME").unwrap_or_default();
     let include = env::var("LEAN_INCLUDE")
         .unwrap_or_else(|_| format!("{home}/.elan/toolchains/leanprover--lean4---v4.37.0/include"));
@@ -196,6 +197,25 @@ fn main() {
         ),
     )
     .unwrap();
+}
+
+/// `src/terminate.cpp`：沒被接住的 C++ 例外（libleanshared 丟出的）印出訊息後以結束碼 1 結束。
+fn terminate_handler(out: &std::path::Path) {
+    println!("cargo:rerun-if-changed=src/terminate.cpp");
+    let obj = out.join("terminate.o");
+    let mut cmd = Command::new("c++");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        cmd.arg("-mmacosx-version-min=11.0");
+    }
+    let st = cmd.args(["-O2", "-fPIC", "-std=c++17", "-c", "src/terminate.cpp", "-o"]).arg(&obj).status().expect("執行 c++");
+    assert!(st.success(), "編譯 src/terminate.cpp 失敗");
+    let lib = out.join("libruolean_terminate.a");
+    let _ = std::fs::remove_file(&lib);
+    assert!(Command::new("ar").arg("crs").arg(&lib).arg(&obj).status().expect("執行 ar").success());
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=ruolean_terminate");
+    let cxx = if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") { "c++" } else { "stdc++" };
+    println!("cargo:rustc-link-lib={cxx}");
 }
 
 fn cc(include: &str, src: &PathBuf, obj: &PathBuf) {

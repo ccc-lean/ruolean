@@ -20,6 +20,7 @@ fn usage() -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    ruolean::install_terminate_handler();
     let args: Vec<String> = std::env::args().collect();
     let argv = args.clone();
     if argv.iter().any(|a| a == "--native") {
@@ -60,13 +61,26 @@ fn run(args: &[String]) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("錯誤: {e}");
+            match e.downcast_ref::<UncaughtMain>() {
+                Some(UncaughtMain(msg)) => eprintln!("uncaught exception: {msg}"),
+                None => eprintln!("錯誤: {e}"),
+            }
             ExitCode::from(1)
         }
     }
 }
 
 type AnyResult = Result<(), Box<dyn std::error::Error>>;
+
+/// `main : IO _` 以 IO 錯誤結束：與 Lean 編譯出的執行檔相同，印「uncaught exception: <訊息>」、結束碼 1。
+#[derive(Debug)]
+struct UncaughtMain(String);
+impl std::fmt::Display for UncaughtMain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "uncaught exception: {}", self.0)
+    }
+}
+impl std::error::Error for UncaughtMain {}
 
 /// `samples/LeanDriver.lean`：呼叫 `Lean.Elab.runFrontend` 的驅動程式（同 `lean` 執行檔）。
 const LEAN_DRIVER_SRC: &str = include_str!("../samples/LeanDriver.lean");
@@ -524,6 +538,9 @@ fn run_entry(args: &[String]) -> AnyResult {
         let r = ruolean::rt::finish_io(result, rt::box_nat(0));
         if unsafe { rt::tag_of(r) } == 1 {
             let msg = ruolean::rt::io_error_message(r);
+            if entry_name.as_str() == "main" {
+                return Err(Box::new(UncaughtMain(msg)));
+            }
             return Err(format!("執行失敗: {entry_name}: {msg}").into());
         }
         // 印出 IO 的值（ok 的欄位）；Unit（裝箱的 0）不印

@@ -50,34 +50,81 @@ pub fn int_obj(v: BigInt) -> u64 {
     }
 }
 
+// 兩邊都是裝箱純量（i32）時直接以 i64 計算，同 lean.h 的快速路徑；i32 的加減乘不會超出 i64。
+// v1.40 之前一律經過 BigInt（每次配置），IRNN 的 im2col 索引（每個元素幾次 Int 運算）因此慢 10 倍。
+
+/// 裝箱純量的 Int 值。
+#[inline]
+fn small_int(o: u64) -> Option<i64> {
+    is_scalar(o).then(|| (unbox(o) as u32) as i32 as i64)
+}
+
+/// i64 結果轉成 Int 物件：在 i32 範圍內裝箱，否則建立大數。
+#[inline]
+fn int_of_i64(v: i64) -> u64 {
+    if v >= i32::MIN as i64 && v <= i32::MAX as i64 {
+        box_nat(v as u64)
+    } else {
+        int_obj(BigInt::from(v))
+    }
+}
+
 extern "C" fn int_of_nat(n: u64) -> u64 {
+    if is_scalar(n) {
+        // 裝箱的 Nat 小於 2^63，轉成 i64 不會溢位
+        return int_of_i64(unbox(n) as i64);
+    }
     let v = nat_big(n);
     rt_dec(n);
     int_obj(BigInt::from(v))
 }
 extern "C" fn int_neg(a: u64) -> u64 {
-    int_obj(-int_of(a))
+    match small_int(a) {
+        Some(x) => int_of_i64(-x),
+        None => int_obj(-int_of(a)),
+    }
 }
 extern "C" fn int_add(a: u64, b: u64) -> u64 {
-    int_obj(int_of(a) + int_of(b))
+    match (small_int(a), small_int(b)) {
+        (Some(x), Some(y)) => int_of_i64(x + y),
+        _ => int_obj(int_of(a) + int_of(b)),
+    }
 }
 extern "C" fn int_sub(a: u64, b: u64) -> u64 {
-    int_obj(int_of(a) - int_of(b))
+    match (small_int(a), small_int(b)) {
+        (Some(x), Some(y)) => int_of_i64(x - y),
+        _ => int_obj(int_of(a) - int_of(b)),
+    }
 }
 extern "C" fn int_mul(a: u64, b: u64) -> u64 {
-    int_obj(int_of(a) * int_of(b))
+    match (small_int(a), small_int(b)) {
+        (Some(x), Some(y)) => int_of_i64(x * y),
+        _ => int_obj(int_of(a) * int_of(b)),
+    }
 }
 extern "C" fn int_nat_abs(a: u64) -> u64 {
-    nat_obj(int_of(a).magnitude().clone())
+    match small_int(a) {
+        Some(x) => box_nat(x.unsigned_abs()),
+        None => nat_obj(int_of(a).magnitude().clone()),
+    }
 }
 extern "C" fn int_dec_eq(a: u64, b: u64) -> u8 {
-    (int_of(a) == int_of(b)) as u8
+    match (small_int(a), small_int(b)) {
+        (Some(x), Some(y)) => (x == y) as u8,
+        _ => (int_of(a) == int_of(b)) as u8,
+    }
 }
 extern "C" fn int_dec_lt(a: u64, b: u64) -> u8 {
-    (int_of(a) < int_of(b)) as u8
+    match (small_int(a), small_int(b)) {
+        (Some(x), Some(y)) => (x < y) as u8,
+        _ => (int_of(a) < int_of(b)) as u8,
+    }
 }
 extern "C" fn int_dec_le(a: u64, b: u64) -> u8 {
-    (int_of(a) <= int_of(b)) as u8
+    match (small_int(a), small_int(b)) {
+        (Some(x), Some(y)) => (x <= y) as u8,
+        _ => (int_of(a) <= int_of(b)) as u8,
+    }
 }
 
 // ───────────────────── String ─────────────────────

@@ -27,6 +27,15 @@ pub mod rt;
 pub mod task;
 pub mod uv;
 
+/// 沒被接住的 C++ 例外（libleanshared 丟出的 `lean::exception`）印出訊息後以結束碼 1 結束，
+/// 與原生 `lean` 相同（`src/terminate.cpp`），而不是 abort。
+pub fn install_terminate_handler() {
+    extern "C" {
+        fn ruolean_install_terminate();
+    }
+    unsafe { ruolean_install_terminate() }
+}
+
 /// ruolean 支援的 Lean 版本（elan 的工具鏈名稱）。
 pub const LEAN_VERSION: &str = "v4.37.0";
 

@@ -1,6 +1,6 @@
 # ruolean 版本計劃（Roadmap）
 
-> 更新日期：2026-12-17。基於 v1.39（Lean 4.37.0 與 4.36.0，macOS arm64 與 Linux 全綠，Cranelift 0.138，
+> 更新日期：2026-12-17。基於 v1.40（Lean 4.37.0 與 4.36.0，macOS arm64 與 Linux 全綠，Cranelift 0.138，
 > 已能以 JIT 執行 leangui 的 GUI 應用）。細節與背景見 `README.md` 的「版本紀錄」與「未完成的項目」。
 
 ## 現況摘要
@@ -28,9 +28,9 @@
 | v1.37 ✅ | 閉包呼叫的快速路徑 | JIT 對 `ap f a₁…aₙ`（n ≤ 4）直接產生檢查：是閉包、固定參數 + n 剛好等於 arity，就從閉包讀出固定參數並間接呼叫函式指標（唯一引用時移交、否則 inc），不進 `rt_apply`／`apply_vec`／`call_fn`；其他情況才走原本的路 | gpt 取樣中 `apply_vec`＋`rt_apply`＋`call_fn`（v1.35 合計約 17%）降到 5% 以下 |
 | v1.38 ✅（gpt 約 2.7 倍，未達 2.5 倍） | 函式內嵌 | 用 Cranelift 0.138 的 `Context::inline`（`cranelift_codegen::inline::Inline`）把小函式內嵌到呼叫端：`_boxed` 轉接函式、`_redArg`、`_lam_n`，以及 IR 指令數少於門檻的函式。小函式的 CLIF 在降階時保留一份；機器碼快取的鍵加上被內嵌函式的雜湊；惰性編譯時被呼叫端還沒降階就先降階 | gpt 訓練 ≤ 2.5 倍原生（v1.35 的目標）；冷啟動峰值不超過 v1.35 的 2.25 GB 加 10% |
 | v1.39 ✅（共用實體記憶體做不到） | 多個 ruolean 行程同時執行 | Lake 平行建置或 `lake exe --jit` 會同時啟動多個 ruolean：機器碼快取與 FFI 快取的寫入加上檔案鎖（現在只靠原子 rename，兩個行程會重複編譯、後寫的覆蓋先寫的）；暖啟動的機器碼快取改成唯讀 mmap，讓多個行程共用同一份實體記憶體。lake-plus 排入 `lake exe --jit` 後，再做端對端驗收 | 4 個行程同時冷啟動不會損壞快取、只編譯一次；兩個行程同時暖啟動時，合計 RSS 比兩倍單一行程少 30% 以上 |
-| v1.40 | 物件不帶大小前綴 | 每個物件前面 8 位元組的大小前綴拿掉，改成和 lean.h 一樣從標頭算出大小：建構子、閉包等小物件用 `m_cs_sz`，陣列、字串、`ByteArray`／`FloatArray`、大數用容量欄位。配置與釋放（`alloc_obj`、`free_obj_in`、JIT 內嵌的配置）一起改；裝箱的 Float 從 24 變回 16 位元組。先做一個只改裝箱純量的實驗，確認省下的記憶體流量真的反映在釋放的時間上，再全面改 | gpt 取樣中釋放加配置（v1.39 約 27%）降到 20% 以下、gpt 至少再快 8%；milpdemo 的 RSS 下降；`leanai-check.sh` 與全部測試通過 |
-| v1.41 | 熱迴圈的程式碼品質 | 對照 gpt 熱點函式（`Tensor.NDArray.broadcastIndex`、`strides`、`Array.zip`、`Array.ofFn`）的 CLIF 與 clang 的機器碼，找出 JIT 多做的事：重複的純量標記檢查、已知是小 Nat 的運算仍走溢位檢查、陣列讀取的邊界檢查與 inc、裝箱後馬上拆箱。在降階時依變數的型別與已做過的檢查去掉多餘的部分。Rust 實作的 extern 呼叫閉包（`apply_vec`，約 3.5%）改走與 v1.37 相同的快速路徑 | gpt 訓練 ≤ 2.5 倍原生（v1.35 起的目標）；bench 的結果不變差 |
-| v1.42 | 冷啟動的記憶體回到 2.5 GB 以下 | 全部 JIT 的前端在所有快取都是空的時峰值約 2.6 GB（v1.39 量測）。以 `RUOLEAN_TIMING` 的記憶體欄位拆出各階段（模組索引、可達性走訪、編譯、機器碼快取寫入）的貢獻，削減最大的一項 | 所有快取都空時峰值 < 2.5 GB；只有機器碼快取空時 < 2.3 GB；暖啟動不超過 1.1 GB |
+| v1.41 | 物件不帶大小前綴 | 每個物件前面 8 位元組的大小前綴拿掉，改成和 lean.h 一樣從標頭算出大小：建構子、閉包等小物件用 `m_cs_sz`，陣列、字串、`ByteArray`／`FloatArray`、大數用容量欄位。配置與釋放（`alloc_obj`、`free_obj_in`、JIT 內嵌的配置）一起改；裝箱的 Float 從 24 變回 16 位元組。先做一個只改裝箱純量的實驗，確認省下的記憶體流量真的反映在釋放的時間上，再全面改 | gpt 取樣中釋放加配置（v1.39 約 27%）降到 20% 以下、gpt 至少再快 8%；milpdemo 的 RSS 下降；`leanai-check.sh` 與全部測試通過 |
+| v1.42 | 熱迴圈的程式碼品質 | 對照 gpt 與 irnnconnect4 的熱點函式（`Tensor.NDArray.broadcastIndex`、`strides`、`Array.zip`、`Array.ofFn`）的 CLIF 與 clang 的機器碼，找出 JIT 多做的事：重複的純量標記檢查、已知是小 Nat 的運算仍走溢位檢查、陣列讀取的邊界檢查與 inc、裝箱後馬上拆箱。在降階時依變數的型別與已做過的檢查去掉多餘的部分。Rust 實作的 extern 呼叫閉包（`apply_vec`，約 3.5%）改走與 v1.37 相同的快速路徑。irnnconnect4 訓練（v1.40 量測約 5.2 倍原生 cycles，指令數只多 2.1 倍）先查出每個指令慢的原因：熱點是 `toF32leBytes`／`ofF32leBytes`（逐位元組 push 的 ByteArray）、`transposeT`、`gatherOp` | gpt 訓練 ≤ 2.5 倍原生（v1.35 起的目標）；irnnconnect4 訓練 ≤ 3 倍；bench 的結果不變差 |
+| v1.43 | 冷啟動的記憶體回到 2.5 GB 以下 | 全部 JIT 的前端在所有快取都是空的時峰值約 2.6 GB（v1.39 量測）。以 `RUOLEAN_TIMING` 的記憶體欄位拆出各階段（模組索引、可達性走訪、編譯、機器碼快取寫入）的貢獻，削減最大的一項 | 所有快取都空時峰值 < 2.5 GB；只有機器碼快取空時 < 2.3 GB；暖啟動不超過 1.1 GB |
 | 等 lake-plus | `lake exe --jit` 端對端 | lake-plus 排入 ruolean 整合後：`lake exe --jit <名稱>` 呼叫 `ruolean exe`，ruolean 這邊補上需要的命令列選項與文件 | leanai 的執行檔都能以 `lake exe --jit` 執行，輸出與原生相同 |
 | 隨時插隊 | 跟進新版 Lean | 新的 Lean 版本（4.38…）一發佈就升級預設工具鏈，舊版只保留到 4.36；`leanai-check.sh` 與全部測試在新版通過 | 新版發佈後一週內完成 |
 | 之後 | Mathlib、Linux | Mathlib 的建置與比對（v1.14 已能解碼）；Linux 由其他工作階段處理 | — |
@@ -56,7 +56,7 @@
 結論：JIT 和原生的熱點分佈差不多，差在每一項都比較慢。原生 Lean 對只有一條執行緒碰得到的物件，引用計數不用原子操作；
 ruolean 一律使用原子操作，這是影響最廣的一項，所以先做（v1.36）。
 
-### v1.40 之後的依據：gpt 的取樣（v1.39，2026-12-17）
+### v1.41 之後的依據：gpt 的取樣（v1.39，2026-12-17）
 
 同樣的方法（`RUOLEAN_PERFMAP=1`＋`sample` 15 秒）。gpt 訓練約原生的 2.7 倍（cycles 1716 億對 640 億）。
 
@@ -70,6 +70,26 @@ ruolean 一律使用原子操作，這是影響最廣的一項，所以先做（
 v1.36 的經驗：先用小實驗確認假設（例如「原子操作很貴」其實不成立），再全面改。
 
 ## 里程碑
+
+### v1.40 — leanai 全部執行檔與測試的比對 ✅（2026-12-17 完成）
+
+- [x] `leanai-check.sh` 新增 `apps`：其餘的執行檔以 `ruolean exe --lake` 執行並與原生比較。批次型 12 個（leanrepl、colabkernel、
+  gymenv、videomlp、guiprotocoltest、irtest、irnnconnect4、world_ppo、irnngpt、imgtool、graphdrawdemo、gomoku）
+  比較輸出與結束碼；網頁伺服器 10 個（snakedemo、phaserdemo、threedemo、snakeonline、rubixdemo、tetrisdemo、notebookdemo、
+  colabapp、frameworkdemo、astardemo）比較各路徑的回應。不測的：guihello、guiprogress（需要另外建置的 GUI shim）；
+  mnist、irnnmnist、llm（需要另外下載的資料）。
+- [x] `leanai-check.sh` 新增 `tests`：leanai 所有 `tests/` 下有 `main` 的 29 個檔案，原生 `lean --run` 與 `ruolean lean --run`
+  比較（原本只有 4 個）。沒有 `main` 的 5 個在編譯時檢查（`build` 步驟）。
+- [x] 修正：Int 的加減乘、取負、`ofNat`、`natAbs`、比較一律經過 BigInt（每次配置記憶體）。改成兩邊都是裝箱純量時直接以 i64 計算，
+  同 lean.h 的快速路徑。IRNN 的 im2col 索引每個元素做幾次 Int 運算：irnnconnect4 訓練 329 s → 167 s（指令數 4759G → 1316G；
+  原生 30.8 s、615G），imgtool sobel 3.5 s → 0.63 s。
+- [x] 修正：libleanshared 丟出、沒被接住的 C++ 例外（例如 `lean --run` 遇到「cannot evaluate `[init]` declaration … in the same
+  module」）原本 abort（結束碼 134）。改成與原生 `lean` 相同：印出訊息、結束碼 1（`src/terminate.cpp`，`std::set_terminate`）。
+- [x] 修正：`main` 以 IO 錯誤結束時印「uncaught exception: <訊息>」（同 Lean 編譯出的執行檔），原本是「錯誤: 執行失敗: main: …」。
+- [x] leanai 本身的修正（leanai `c6dc71b`）：`gomoku` 的 `srcDir` 少一層；移除已退役的 `gomokudemo`、`pongdemo`（只剩 lakefile 設定）。
+- 速度（暖啟動的 `ruolean exe`，user 時間）：irnnconnect4 訓練 5.4 倍原生、irnnconnect4 selftest 2.9 倍、irnngpt 2.2 倍、
+  gomoku 4 倍、milpdemo 1.6 倍；只跑一下就結束的程式（gymenv、graphdrawdemo、world_ppo --selftest）與原生差距在 0.1 s 內。
+  irnnconnect4 訓練的模型檔原生自己兩次也不同（GPU 計算的不確定性），只比較輸出文字。
 
 ### v1.39 — 多個 ruolean 行程同時執行 ✅（2026-12-17 完成；多行程共用機器碼的實體記憶體做不到）
 
