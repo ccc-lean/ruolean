@@ -1040,7 +1040,7 @@ fn module_rel_path(m: &Name) -> std::path::PathBuf {
     let mut p = std::path::PathBuf::new();
     for c in &m.0 {
         match c {
-            crate::name::Component::Str(s) => p.push(s),
+            crate::name::Component::Str(s) => p.push(&**s),
             crate::name::Component::Num(n) => p.push(n.to_string()),
         }
     }

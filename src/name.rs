@@ -10,8 +10,38 @@ use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Component {
-    Str(String),
+    /// 字串片段，經 [`intern`] 全域共用（v1.32）：工具鏈有 41 萬個名稱，`Lean`、`Elab`、`Meta` 這類片段
+    /// 原本每次出現都是一個獨立的 `String`
+    Str(std::sync::Arc<str>),
     Num(u64),
+}
+
+impl Component {
+    /// 字串片段（經 [`intern`]）。
+    pub fn str(s: &str) -> Component {
+        Component::Str(intern(s))
+    }
+}
+
+const INTERN_SHARDS: usize = 64;
+type InternShard = std::sync::Mutex<std::collections::HashSet<std::sync::Arc<str>>>;
+static INTERN: std::sync::OnceLock<Vec<InternShard>> = std::sync::OnceLock::new();
+
+/// 全域共用的字串：同樣內容只存一份，行程結束前不釋放。分成多個分片以免平行解碼時搶同一把鎖。
+pub fn intern(s: &str) -> std::sync::Arc<str> {
+    let shards = INTERN.get_or_init(|| (0..INTERN_SHARDS).map(|_| Default::default()).collect());
+    // 分片只需要穩定（同一個字串落在同一個分片）：FNV-1a
+    let mut f: u64 = 0xcbf29ce484222325;
+    for b in s.bytes() {
+        f = (f ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    let mut set = shards[(f as usize) % INTERN_SHARDS].lock().unwrap();
+    if let Some(a) = set.get(s) {
+        return a.clone();
+    }
+    let a: std::sync::Arc<str> = std::sync::Arc::from(s);
+    set.insert(a.clone());
+    a
 }
 
 /// 名稱的各個片段（由根到葉）。空陣列代表 `Name.anonymous`。
@@ -58,7 +88,7 @@ pub fn read_name(olean: &Olean, addr: u64) -> Result<Name> {
             }
             Obj::Ctor { tag: 1, fields, .. } => {
                 let s = olean.string(fields[1])?.to_string();
-                comps.push(Component::Str(s));
+                comps.push(Component::Str(intern(&s)));
                 cur = fields[0];
             }
             Obj::Ctor { tag: 2, fields, .. } => {
@@ -94,7 +124,7 @@ pub fn parse_name(s: &str) -> Name {
         s.split('.')
             .map(|part| match part.parse::<u64>() {
                 Ok(n) if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) => Component::Num(n),
-                _ => Component::Str(part.to_string()),
+                _ => Component::str(part),
             })
             .collect(),
     )

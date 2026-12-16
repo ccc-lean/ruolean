@@ -1,6 +1,6 @@
 # ruolean 版本計劃（Roadmap）
 
-> 更新日期：2026-12-16。基於 v1.31（Lean 4.37.0 與 4.36.0，macOS arm64 與 Linux 全綠，Cranelift 0.138，
+> 更新日期：2026-12-16。基於 v1.32（Lean 4.37.0 與 4.36.0，macOS arm64 與 Linux 全綠，Cranelift 0.138，
 > 已能以 JIT 執行 leangui 的 GUI 應用）。細節與背景見 `README.md` 的「版本紀錄」與「未完成的項目」。
 
 ## 現況摘要
@@ -20,7 +20,7 @@
 
 | 版本 | 主題 | 內容 | 完成的標準 |
 |---|---|---|---|
-| v1.32 | `Name` 改用共用字串 | `Component::Str(String)` 改成全域共用（intern）的 `Arc<str>`，同樣的片段（`Lean`、`Elab`…）只存一份；`clone` 不再複製字串 | 冷啟動的宣告索引（約 650 MB）至少減半；全部 JIT 冷啟動峰值 < 3 GB |
+| v1.32 ✅ | `Name` 改用共用字串 | `Component::Str(String)` 改成全域共用（intern）的 `Arc<str>`，同樣的片段（`Lean`、`Elab`…）只存一份；`clone` 不再複製字串 | 冷啟動的宣告索引（約 650 MB）至少減半；全部 JIT 冷啟動峰值 < 3 GB |
 | v1.33 | 冷啟動其餘部分 | 模組初始化時惰性編譯的約 4 萬個函式（約 800 MB）：編譯完就丟掉解碼後的 IR；可達性摘要與索引用完即放 | 全部 JIT 冷啟動峰值 < 2.5 GB，暖啟動 < 1.2 GB |
 | v1.34 | 給 Lake 用的執行介面 | 配合 lake-plus 的 v0.7（`lake exe --jit`）：`ruolean run` 從 Lake 的建置目錄直接找模組與 `main`；專案的 FFI（`extern_lib`）自動用 `leanffi` 建成 dylib 並快取；固定命令列與結束碼的約定，寫成文件 | leanai 的所有執行檔都能以 `lake exe --jit <名稱>` 執行，輸出與原生相同（`leanai-check.sh` 加上這一項） |
 | v1.35 | 配置器內嵌 | JIT 的程式碼直接從空閒串列配置／釋放小物件（每條執行緒一個執行期結構的指標，不必每次呼叫 `_tlv_get_addr`）；`Float`／`UInt64` 裝箱走這條快速路徑 | milpdemo 14.7 s → ≤ 11 s、gpt 訓練 ≤ 2.5 倍原生 |
@@ -33,6 +33,13 @@
 - 每個 ruolean 行程仍需約 1–1.5 GB（全部 JIT），Lake 平行執行時要限制同時執行的數量；混合模式約 0.6 GB。
 
 ## 里程碑
+
+### v1.32 — `Name` 的字串片段全域共用 ✅（2026-12-16 完成）
+
+- [x] `name::Component::Str` 從 `String` 改成經 `name::intern` 共用的 `Arc<str>`（64 個分片的全域表，
+  平行解碼時不搶同一把鎖）。工具鏈 41 萬個名稱、加上解碼後 IR 裡的名稱，同樣的片段只存一份。
+- [x] 全部 JIT 編譯 Samples.lean：冷啟動峰值 3.45 GB → 2.71 GB（目標 < 3 GB）、
+  暖啟動峰值 1.44 GB → 1.04 GB；冷啟動的宣告索引階段 357 MB → 216 MB。產物與訊息相同。
 
 ### v1.20 — 啟動的其餘部分 ✅（2026-12-12 完成）
 

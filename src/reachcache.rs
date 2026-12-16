@@ -154,7 +154,7 @@ impl R<'_> {
         let mut c = Vec::with_capacity(n);
         for _ in 0..n {
             c.push(match self.u8()? {
-                0 => Component::Str(self.string()?),
+                0 => Component::str(&self.string()?),
                 1 => Component::Num(self.u64()?),
                 _ => return None,
             });
