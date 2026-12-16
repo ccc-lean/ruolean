@@ -13,6 +13,25 @@
 - **主要缺口**：ruolean 自己沒有實作的 148 個 extern（kernel、LLVM、CaDiCaL 等）需要 Lean 執行期模式（libleanshared）；
   Linux 已驗證（Docker，v1.11），GUI 只在 macOS 實測；Task 沒有優先度排程（每個 Task 一條執行緒）。
 
+## 下一階段計劃（2026-12-16 訂）
+
+範圍：只支援 Lean 4.36 以後、先聚焦 macOS（Linux 之後另外處理）、Mathlib 暫緩。
+目標依序是：**8 GB 的 Mac 上用得順**（記憶體）→ **能接進 Lake 的日常流程**（與 lake-plus 配合）→ **跑得快**（效能）。
+
+| 版本 | 主題 | 內容 | 完成的標準 |
+|---|---|---|---|
+| v1.32 | `Name` 改用共用字串 | `Component::Str(String)` 改成全域共用（intern）的 `Arc<str>`，同樣的片段（`Lean`、`Elab`…）只存一份；`clone` 不再複製字串 | 冷啟動的宣告索引（約 650 MB）至少減半；全部 JIT 冷啟動峰值 < 3 GB |
+| v1.33 | 冷啟動其餘部分 | 模組初始化時惰性編譯的約 4 萬個函式（約 800 MB）：編譯完就丟掉解碼後的 IR；可達性摘要與索引用完即放 | 全部 JIT 冷啟動峰值 < 2.5 GB，暖啟動 < 1.2 GB |
+| v1.34 | 給 Lake 用的執行介面 | 配合 lake-plus 的 v0.7（`lake exe --jit`）：`ruolean run` 從 Lake 的建置目錄直接找模組與 `main`；專案的 FFI（`extern_lib`）自動用 `leanffi` 建成 dylib 並快取；固定命令列與結束碼的約定，寫成文件 | leanai 的所有執行檔都能以 `lake exe --jit <名稱>` 執行，輸出與原生相同（`leanai-check.sh` 加上這一項） |
+| v1.35 | 配置器內嵌 | JIT 的程式碼直接從空閒串列配置／釋放小物件（每條執行緒一個執行期結構的指標，不必每次呼叫 `_tlv_get_addr`）；`Float`／`UInt64` 裝箱走這條快速路徑 | milpdemo 14.7 s → ≤ 11 s、gpt 訓練 ≤ 2.5 倍原生 |
+| v1.36 | 跟進新版 Lean | 新的 Lean 版本（4.38…）一發佈就升級預設工具鏈，舊版只保留到 4.36；`leanai-check.sh` 與全部測試在新版通過 | 新版發佈後一週內完成 |
+| 之後 | Mathlib、Linux | Mathlib 的建置與比對（v1.14 已能解碼）；Linux 由其他工作階段處理 | — |
+
+與 lake-plus（`ccc-lean/lean4` 的 `lake-plus` 分支）的關係：
+- lake-plus 的 v0.5（CI 與發佈）、v0.6（rupm 索引與 semver 依賴）與 ruolean 無關，可以並行。
+- lake-plus 的 v0.7 依賴 ruolean 的 v1.34；v1.34 先定好命令列約定，lake-plus 再接上。
+- 每個 ruolean 行程仍需約 1–1.5 GB（全部 JIT），Lake 平行執行時要限制同時執行的數量；混合模式約 0.6 GB。
+
 ## 里程碑
 
 ### v1.20 — 啟動的其餘部分 ✅（2026-12-12 完成）
