@@ -49,6 +49,34 @@ pub struct Program {
     early: std::sync::Mutex<HashMap<Name, &'static Decl>>,
     /// 索引建立前做過的線性搜尋次數
     early_lookups: std::sync::atomic::AtomicUsize,
+    /// 可達性走訪用的宣告摘要（見 [`Program::infos`]），兩趟走訪之間共用，走訪完清掉
+    info_memo: std::sync::Mutex<HashMap<Name, std::sync::Arc<DeclInfo>>>,
+}
+
+/// 可達性走訪需要的宣告資訊（v1.30）：冷啟動時走訪約 20 萬個宣告，若把解碼後的 IR 都留在
+/// 宣告快取裡要 1.4 GB 以上，真正編譯的只有其中一部分；摘要只留簽名與呼叫的函式。
+#[derive(Debug, Clone)]
+pub struct DeclInfo {
+    pub params: Vec<Param>,
+    pub result: IrType,
+    pub is_extern: bool,
+    /// 本體是 `⊥`（`initialize x : T ← act` 的 x）
+    pub unreachable: bool,
+    pub callees: Vec<Name>,
+}
+
+impl DeclInfo {
+    fn of(d: &Decl) -> DeclInfo {
+        let mut callees_v = Vec::new();
+        let (is_extern, unreachable) = match &d.kind {
+            DeclKind::Extern => (true, false),
+            DeclKind::Fn(body) => {
+                callees(body, &mut callees_v);
+                (false, matches!(body, FnBody::Unreachable))
+            }
+        };
+        DeclInfo { params: d.params.clone(), result: d.result.clone(), is_extern, unreachable, callees: callees_v }
+    }
 }
 
 /// 索引建立前，最多在快取的模組清單中直接查這麼多次宣告；再多就建立索引。
@@ -507,6 +535,73 @@ impl Program {
         r.as_ref().map(Some).map_err(|e| e.clone())
     }
 
+    /// 宣告的摘要；宣告還沒解碼時暫時解碼、不留在宣告快取（見 [`DeclInfo`]）。
+    fn info_uncached(&self, n: &Name) -> Result<Option<DeclInfo>, String> {
+        if self.ix.get().is_none() {
+            return Ok(self.try_get(n)?.map(DeclInfo::of));
+        }
+        let ix = self.ix();
+        let Some(e) = ix.decls.get(n) else { return Ok(None) };
+        if let Some(r) = e.decl.get() {
+            return r.as_ref().map(|d| Some(DeclInfo::of(d))).map_err(|e| e.clone());
+        }
+        let o = ix.files[e.file].get().map_err(|err| format!("解碼 {n} 失敗: {err}"))?;
+        let mut d = decode_decl(o, e.addr).map_err(|err| format!("解碼 {n} 失敗: {err}"))?;
+        if e.native {
+            d.kind = DeclKind::Extern;
+        }
+        Ok(Some(DeclInfo::of(&d)))
+    }
+
+    /// 一批宣告的摘要（平行解碼，結果記在 `info_memo`）。`None` 表示沒有這個宣告。
+    pub fn infos(&self, names: &[Name]) -> Result<Vec<Option<std::sync::Arc<DeclInfo>>>, String> {
+        let todo: Vec<&Name> = {
+            let memo = self.info_memo.lock().unwrap();
+            let mut seen = HashSet::new();
+            names.iter().filter(|n| !memo.contains_key(*n) && seen.insert(*n)).collect()
+        };
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let results: Vec<(Name, Result<Option<DeclInfo>, String>)> = if todo.len() < 64 || threads < 2 {
+            todo.iter().map(|n| ((*n).clone(), self.info_uncached(n))).collect()
+        } else {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|sc| {
+                let hs: Vec<_> = (0..threads)
+                    .map(|_| {
+                        sc.spawn(|| {
+                            let mut out = Vec::new();
+                            loop {
+                                let i = next.fetch_add(32, std::sync::atomic::Ordering::Relaxed);
+                                let Some(part) = todo.get(i..(i + 32).min(todo.len())) else { break };
+                                out.extend(part.iter().map(|n| ((*n).clone(), self.info_uncached(n))));
+                            }
+                            out
+                        })
+                    })
+                    .collect();
+                hs.into_iter().flat_map(|h| h.join().expect("解碼執行緒")).collect()
+            })
+        };
+        let mut memo = self.info_memo.lock().unwrap();
+        let mut absent = HashSet::new();
+        for (n, r) in results {
+            match r? {
+                Some(i) => {
+                    memo.insert(n, std::sync::Arc::new(i));
+                }
+                None => {
+                    absent.insert(n);
+                }
+            }
+        }
+        Ok(names.iter().map(|n| if absent.contains(n) { None } else { memo.get(n).cloned() }).collect())
+    }
+
+    /// 清掉可達性走訪的摘要（走訪結束後不再需要）。
+    pub fn clear_infos(&self) {
+        *self.info_memo.lock().unwrap() = HashMap::new();
+    }
+
     /// 索引還沒建立時（暖啟動），在快取的模組清單中直接找宣告並只解碼它：啟動時只查入口與初始化
     /// 函式的簽名，不值得為此建立 41 萬個名稱的索引。查詢次數超過 [`EARLY_LOOKUPS`] 時回傳 None
     ///（改用索引）。
@@ -669,11 +764,11 @@ fn ext_first(n: &Name) -> bool {
 
 /// Lean 執行期模式：工具鏈宣告在 libleanshared 中的原生符號（`l_` ＋ `Name.mangle`）。
 /// 超過 16 個參數的 `_boxed` 版本在 C 中改用陣列傳參，不使用。
-fn lean_native_symbol(prog: &Program, n: &Name, decl: &Decl) -> Option<usize> {
+fn lean_native_symbol(prog: &Program, n: &Name, nparams: usize) -> Option<usize> {
     if !crate::leanmode::enabled() || crate::leanmode::jit_toolchain() || !prog.is_toolchain(n) {
         return None;
     }
-    if decl.params.len() > 16 {
+    if nparams > 16 {
         return None;
     }
     let sym = prog.export_name(n).unwrap_or_else(|| crate::name::mangle(n, "l_"));
@@ -2554,6 +2649,7 @@ fn collect_reach(
             }
         }
         if ok {
+            prog.clear_infos();
             return Ok(Reach {
                 order: p.order,
                 aliases: p.aliases.into_iter().collect(),
@@ -2573,25 +2669,30 @@ fn collect_reach(
     let mut lean_natives: HashMap<Name, usize> = HashMap::new();
     let mut init_decls: HashMap<Name, Name> = HashMap::new();
     let mut meta: HashMap<Name, crate::reachcache::Meta> = HashMap::new();
-    while let Some(n) = queue.pop_front() {
-        if !seen.insert(n.clone()) {
-            continue;
-        }
-        let decl = prog.try_get(&n)?.ok_or_else(|| format!("找不到 IR 宣告: {n}"))?;
-        meta.insert(
-            n.clone(),
-            crate::reachcache::Meta { params: decl.params.clone(), result: decl.result.clone(), is_extern: matches!(decl.kind, DeclKind::Extern) },
-        );
-        // Lean 執行期模式：工具鏈的宣告直接連到 libleanshared 中編譯好、已初始化的版本（不編譯其本體）
-        if let Some(a) = lean_native_symbol(prog, &n, decl) {
-            let sym = prog.export_name(&n).unwrap_or_else(|| crate::name::mangle(&n, "l_"));
-            lean_natives.insert(n.clone(), a);
-            p.lean_natives.push((n.clone(), sym));
-            order.push(n);
-            continue;
-        }
-        match &decl.kind {
-            DeclKind::Extern => {
+    // 逐層走訪（與 FIFO 的 BFS 順序相同）：每一層的宣告摘要平行解碼，不保留解碼後的 IR（v1.30）
+    let mut layer: Vec<Name> = queue.drain(..).collect();
+    while !layer.is_empty() {
+        let cand: Vec<Name> = layer.iter().filter(|n| !seen.contains(*n)).cloned().collect();
+        let infos: HashMap<Name, Option<std::sync::Arc<DeclInfo>>> = cand.iter().cloned().zip(prog.infos(&cand)?).collect();
+        let mut next: Vec<Name> = Vec::new();
+        for n in std::mem::take(&mut layer) {
+            if !seen.insert(n.clone()) {
+                continue;
+            }
+            let info = infos.get(&n).cloned().flatten().ok_or_else(|| format!("找不到 IR 宣告: {n}"))?;
+            meta.insert(
+                n.clone(),
+                crate::reachcache::Meta { params: info.params.clone(), result: info.result.clone(), is_extern: info.is_extern },
+            );
+            // Lean 執行期模式：工具鏈的宣告直接連到 libleanshared 中編譯好、已初始化的版本（不編譯其本體）
+            if let Some(a) = lean_native_symbol(prog, &n, info.params.len()) {
+                let sym = prog.export_name(&n).unwrap_or_else(|| crate::name::mangle(&n, "l_"));
+                lean_natives.insert(n.clone(), a);
+                p.lean_natives.push((n.clone(), sym));
+                order.push(n);
+                continue;
+            }
+            if info.is_extern {
                 // 前向宣告（例如 `@[extern "lean_run_init_attrs"] opaque runInitAttrs`，本體在別的模組以
                 // `@[export lean_run_init_attrs]` 定義）：JIT 工具鏈時一定要呼叫 JIT 的版本，
                 // libleanshared 的原生版本讀寫的是原生那一份全域狀態
@@ -2603,14 +2704,14 @@ fn collect_reach(
                     let same_ty = |a: &IrType, b: &IrType| a == b || (obj_like(a) && obj_like(b));
                     let same = |t: &Name| {
                         prog.get(t).is_some_and(|td| {
-                            td.params.len() == decl.params.len()
-                                && td.params.iter().zip(&decl.params).all(|(a, b)| same_ty(&a.ty, &b.ty) && a.borrow == b.borrow)
+                            td.params.len() == info.params.len()
+                                && td.params.iter().zip(&info.params).all(|(a, b)| same_ty(&a.ty, &b.ty) && a.borrow == b.borrow)
                         })
                     };
                     if let Some(t) = prog.export_target(&prog.extern_symbol(&n)).filter(|t| same(t)) {
                         aliases.insert(n.clone(), t.clone());
                         p.aliases.push((n.clone(), t.clone()));
-                        queue.push_back(t.clone());
+                        next.push(t.clone());
                         order.push(n);
                         continue;
                     }
@@ -2620,30 +2721,29 @@ fn collect_reach(
                         Some(t) => {
                             aliases.insert(n.clone(), t.clone());
                             p.aliases.push((n.clone(), t.clone()));
-                            queue.push_back(t.clone());
+                            next.push(t.clone());
                         }
                         None => p.missing.push(n.to_string()),
                     }
                 }
-            }
-            DeclKind::Fn(body) => {
+            } else {
                 // `initialize x : T ← act`：x 的本體是 ⊥，值由初始化函式產生
-                if decl.params.is_empty() && matches!(body, FnBody::Unreachable) {
+                if info.params.is_empty() && info.unreachable {
                     if let Some(f) = prog.init_fn(&n).cloned() {
                         init_decls.insert(n.clone(), f.clone());
                         p.init_decls.push((n.clone(), f.clone()));
-                        queue.push_back(f.clone());
+                        next.push(f.clone());
                         order.push(n);
                         continue;
                     }
                 }
-                let mut cs = Vec::new();
-                callees(body, &mut cs);
-                queue.extend(cs);
+                next.extend(info.callees.iter().cloned());
             }
+            order.push(n);
         }
-        order.push(n);
+        layer = next;
     }
+    prog.clear_infos();
     p.order = order.clone();
     p.meta = meta.iter().map(|(n, m)| (n.clone(), m.clone())).collect();
     crate::reachcache::store(key, &p);
@@ -3300,42 +3400,37 @@ pub fn unimplemented_externs(prog: &Program, roots: &[Name]) -> Vec<String> {
         return m;
     }
     let mut seen: HashSet<Name> = HashSet::new();
-    let mut queue: VecDeque<Name> = roots.iter().cloned().collect();
     let mut missing: Vec<String> = Vec::new();
-    // 逐層走訪：每一層的宣告先平行解碼（第一次走訪工具鏈時，解碼是主要的時間）
-    let mut next: VecDeque<Name> = VecDeque::new();
-    loop {
-        let Some(n) = queue.pop_front() else {
-            if next.is_empty() {
-                break;
+    // 逐層走訪：每一層的宣告摘要平行解碼（第一次走訪工具鏈時，解碼是主要的時間）。
+    // 摘要留在 `info_memo` 給接著的 `collect_reach` 用；不保留解碼後的 IR（v1.30）
+    let mut layer: Vec<Name> = roots.to_vec();
+    while !layer.is_empty() {
+        layer.retain(|n| !seen.contains(n));
+        let infos = match prog.infos(&layer) {
+            Ok(v) => v,
+            Err(_) => layer.iter().map(|_| None).collect(),
+        };
+        let mut next: Vec<Name> = Vec::new();
+        for (n, info) in std::mem::take(&mut layer).into_iter().zip(infos) {
+            if !seen.insert(n.clone()) {
+                continue;
             }
-            next.retain(|n| !seen.contains(n));
-            prog.prefetch(next.make_contiguous());
-            std::mem::swap(&mut queue, &mut next);
-            continue;
-        };
-        if !seen.insert(n.clone()) {
-            continue;
-        }
-        let Some(decl) = prog.get(&n) else {
-            missing.push(format!("{n}（找不到）"));
-            continue;
-        };
-        match &decl.kind {
-            DeclKind::Extern => {
+            let Some(info) = info else {
+                missing.push(format!("{n}（找不到）"));
+                continue;
+            };
+            if info.is_extern {
                 if extern_impl(prog, &n).is_none() {
                     match prog.export_target(&prog.extern_symbol(&n)) {
-                        Some(t) => next.push_back(t.clone()),
+                        Some(t) => next.push(t.clone()),
                         None => missing.push(n.to_string()),
                     }
                 }
-            }
-            DeclKind::Fn(body) => {
-                let mut cs = Vec::new();
-                callees(body, &mut cs);
-                next.extend(cs);
+            } else {
+                next.extend(info.callees.iter().cloned());
             }
         }
+        layer = next;
     }
     crate::reachcache::store_missing(key, &missing);
     missing
