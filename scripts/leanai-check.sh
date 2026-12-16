@@ -1,7 +1,7 @@
 #!/bin/bash
 # leanai 的端對端比對（v1.27）：原生 Lean 與 ruolean 的結果要相同。
 #
-#   scripts/leanai-check.sh [build] [run] [ffi] [exe]      （預設全部都做）
+#   scripts/leanai-check.sh [build] [run] [ffi] [exe] [par]      （預設全部都做）
 #
 #   build：Lake 以 ruolean（混合模式）從頭建置 leanai，產物與原生建置逐檔比較
 #   run  ：`lean --run` 測試腳本與純 Lean 執行檔（`ruolean run`）的輸出比較
@@ -9,6 +9,8 @@
 #          `ruolean run --native` 執行需要 FFI 的執行檔並比較
 #   exe  ：（v1.34）同樣的執行檔改用 `ruolean exe --lake <名稱>`：根模組與 FFI 都取自 Lake 的連結設定，
 #          不需要手寫的 leanffi 參數
+#   par  ：（v1.39）多個 ruolean 同時冷啟動（空的機器碼快取）：每個的輸出都要與原生相同，
+#          之後再執行一次要全部從快取載入（快取沒有損壞）
 #
 # 環境變數：LEANAI（leanai 原始碼，預設 ../leanai）、WORK（工作目錄，預設 target/leanai-check）。
 # 只複製 leanai 的 git 檔案到 WORK，不修改原本的專案。依序執行，同一時間最多一個原生加一個 ruolean 行程
@@ -19,7 +21,7 @@ LEANAI=${LEANAI:-"$here/../leanai"}
 WORK=${WORK:-"$here/target/leanai-check"}
 R="$here/target/release/ruolean"
 TC="$HOME/.elan/toolchains/leanprover--lean4---v4.37.0"
-steps=${*:-build run ffi exe}
+steps=${*:-build run ffi exe par}
 fails=0
 pass() { echo "  通過  $*"; }
 fail() { echo "  失敗  $*"; fails=$((fails + 1)); }
@@ -162,6 +164,31 @@ if [[ " $steps " == *" exe "* ]]; then
     if [ -n "$x" ] && [ "$x" = "$y" ] && [ "$x" != d41d8cd98f00b204e9800998ecf8427e ]; then pass "exe $e（human 模式首頁）"; else fail "exe $e（human 模式首頁）"; fi
     pkill -9 -P $a 2>/dev/null; pkill -9 -P $b 2>/dev/null; kill -9 $a $b 2>/dev/null; wait $a $b 2>/dev/null
   done
+fi
+
+# ───────── par ─────────
+if [[ " $steps " == *" par "* ]]; then
+  echo "== 多個 ruolean 同時冷啟動（機器碼快取的鎖）"
+  (cd "$N" && lake build iterdemo world >/dev/null 2>&1)
+  cc=$(mktemp -d)
+  for spec in "iterdemo" "world --episodes 3 --seed 7"; do
+    read -r e args <<<"$spec"
+    # shellcheck disable=SC2086
+    (cd "$N" && ./.lake/build/bin/$e $args >"$cc/$e.native" 2>/dev/null)
+    pids=()
+    for i in 1 2 3; do
+      # shellcheck disable=SC2086
+      (cd "$N" && RUOLEAN_CODE_CACHE="$cc/code" exec "$R" exe --lake "$e" $args >"$cc/$e.$i" 2>/dev/null) & pids+=($!)
+    done
+    wait "${pids[@]}"
+    ok=1
+    for i in 1 2 3; do cmp -s "$cc/$e.native" "$cc/$e.$i" || ok=0; done
+    # shellcheck disable=SC2086
+    warm=$(cd "$N" && RUOLEAN_CODE_CACHE="$cc/code" RUOLEAN_TIMING=1 "$R" exe --lake "$e" $args 2>&1 >"$cc/$e.w" | grep -c "新編譯 0 個")
+    cmp -s "$cc/$e.native" "$cc/$e.w" || ok=0
+    if [ $ok = 1 ] && [ "$warm" = 1 ]; then pass "par $e（3 個同時冷啟動，之後全部從快取載入）"; else fail "par $e"; fi
+  done
+  rm -rf "$cc"
 fi
 
 echo "== 失敗 $fails 項"

@@ -117,6 +117,12 @@ pub fn base_runtime() -> Result<PathBuf, String> {
     if out.exists() {
         return Ok(out);
     }
+    // 多個 ruolean 同時第一次使用（v1.39）：只有一個建置，其他的等它建好再取用
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let _lock = lock_file(&dir.join("build.lock"))?;
+    if out.exists() {
+        return Ok(out);
+    }
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("leanffi");
     if !src.join("Cargo.toml").exists() {
         return Err(format!("找不到 leanffi 原始碼（{}）；以 RUOLEAN_LEANFFI 指定共用的執行期 dylib", src.display()));
@@ -139,6 +145,18 @@ pub fn base_runtime() -> Result<PathBuf, String> {
         return Err("建置共用的 FFI 執行期失敗".into());
     }
     Ok(out)
+}
+
+/// 取得檔案的獨占鎖（`flock`）；回傳的檔案關閉時釋放。
+pub fn lock_file(path: &Path) -> Result<std::fs::File, String> {
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    f.lock().map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(f)
 }
 
 /// 連結參數中實際的輸入檔：目的檔、靜態／動態函式庫（`-l` 在 `-L` 目錄中找）。
@@ -210,6 +228,11 @@ pub fn project_dylib(args: &[String], symbols: &[String]) -> Result<Option<PathB
         return Ok(Some(out));
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    // 同一個專案的多個 ruolean 同時啟動（v1.39）：只有一個連結，其他的等它完成
+    let _lock = lock_file(&out.with_extension("lock"))?;
+    if out.exists() {
+        return Ok(Some(out));
+    }
     let keep_c = dir.join(format!("keep-{}.c", std::process::id()));
     let mut src = String::from("/* ruolean：讓連結器把定義這些 extern 的目的檔拉進 dylib */\n");
     for s in &keep {

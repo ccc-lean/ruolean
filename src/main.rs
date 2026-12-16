@@ -268,6 +268,10 @@ fn jit_demo() -> AnyResult {
 /// - `--lib <目錄>`：模組的建置目錄（預設 `.lake/build/lib/lean`）
 /// - 第一個非選項參數是根模組（`--lake` 時省略），其後（或 `--` 之後）都是程式的參數
 fn exe_args(args: &[String]) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    // 機器碼快取預設開啟（v1.39）：`lake exe --jit` 會反覆執行同一個程式
+    if std::env::var_os("RUOLEAN_CODE_CACHE").is_none() {
+        std::env::set_var("RUOLEAN_CODE_CACHE", "1");
+    }
     let mut raw_links: Vec<String> = Vec::new();
     let mut lib = PathBuf::from(".lake/build/lib/lean");
     let mut root: Option<String> = None;

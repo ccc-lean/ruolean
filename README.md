@@ -143,6 +143,8 @@ Lean 4.37.0-rc2）：
   不用原子操作，交給其他執行緒（Task、跨執行緒的 Ref、GUI 派送）之前才標成跨執行緒物件（rc < 0）。
   v1.37 起閉包呼叫（`ap`）在參數剛好足夠時由 JIT 程式碼直接呼叫目標函式（gpt 訓練的指令數少約 9%）；
   v1.38 起小函式內嵌到呼叫端（Cranelift 的 `Context::inline`），gpt 訓練約 2.7 倍原生。
+  v1.39 起多個 ruolean 行程（Lake 平行建置、同時執行的 `ruolean exe`）寫入機器碼快取與建置 FFI 快取時持有檔案鎖；
+  `ruolean exe` 的機器碼快取預設開啟。
   需要 FFI 的執行檔（TLS 網頁、資料庫、ffmpeg、Metal 張量）以 `leanffi` 包成 dylib 後 `ruolean run --native`
   執行，結果與原生相同（v1.27）。`scripts/leanai-check.sh` 重做全部比對。
 - ruolean 的目標不是比原生 `lean` 快，而是**不依賴原生 Lean 編譯器／執行期**。

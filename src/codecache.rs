@@ -11,7 +11,7 @@
 //! 鍵是 ruolean 執行檔、載入的每個模組檔案、入口與影響降階的設定的雜湊。
 //!
 //! `RUOLEAN_CODE_CACHE`：`0` 關閉、`1` 開啟（`~/.cache/ruolean/code/`）、其他值為目錄；
-//! `ruolean lean` 預設開啟，`ruolean run` 預設關閉。`RUOLEAN_CODE_CACHE_VERIFY=1`：不使用快取，
+//! `ruolean lean` 與 `ruolean exe`（v1.39）預設開啟，`ruolean run` 預設關閉。`RUOLEAN_CODE_CACHE_VERIFY=1`：不使用快取，
 //! 重新編譯並與快取逐位元組比較（找出仍內嵌行程位址的程式碼）。
 
 use cranelift_codegen::binemit::Reloc;
@@ -615,21 +615,32 @@ pub fn finish() -> Option<(usize, usize)> {
         funcs.insert(*k, v);
     }
     let pool = POOL_STATE.lock().unwrap().as_ref().map(|p| p.entries.clone()).unwrap_or_default();
-    let write = || -> std::io::Result<u64> {
+    let write = || -> std::io::Result<Option<u64>> {
         std::fs::create_dir_all(st.path.parent().expect("快取目錄"))?;
+        // 多個行程同時執行同一個程式（v1.39）：寫入時持有鎖；另一個行程在我們載入之後已寫入
+        // 至少一樣多的函式時保留它的（各自的常數池編號不同，不能逐項合併）
+        let _lock = crate::ffi::lock_file(&st.path.with_extension("lock")).map_err(std::io::Error::other)?;
+        if let Some(n) = on_disk_count(&st.path) {
+            if n >= funcs.len() && n != st.loaded.len() {
+                return Ok(None);
+            }
+        }
         let tmp = st.path.with_extension(format!("tmp{}", std::process::id()));
         let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
         let n = encode(&mut f, st.lazy_jobs, &st.names, &pool, &funcs)?;
         f.flush()?;
         drop(f);
         std::fs::rename(&tmp, &st.path)?;
-        Ok(n)
+        Ok(Some(n))
     };
     match write() {
         Err(e) => eprintln!("[codecache] 無法寫入 {}: {e}", st.path.display()),
         Ok(n) => {
             if std::env::var_os("RUOLEAN_TIMING").is_some() {
-                eprintln!("[codecache] 寫入 {}（{n} 位元組）", st.path.display());
+                match n {
+                    Some(n) => eprintln!("[codecache] 寫入 {}（{n} 位元組）", st.path.display()),
+                    None => eprintln!("[codecache] 保留另一個行程寫入的 {}（函式不比這次少）", st.path.display()),
+                }
             }
         }
     }
@@ -637,6 +648,13 @@ pub fn finish() -> Option<(usize, usize)> {
     // 已寫出：清掉，同一個行程再呼叫一次（例如 atexit）時不重寫
     st.fresh = HashMap::new();
     Some(r)
+}
+
+/// 快取檔中的函式數（讀檔頭之後的函式表；檔案不存在或格式不對回傳 None）。
+fn on_disk_count(path: &std::path::Path) -> Option<usize> {
+    let fh = std::fs::File::open(path).ok()?;
+    let m = unsafe { memmap2::Mmap::map(&fh) }.ok()?;
+    decode(&m).map(|f| f.funcs.len())
 }
 
 /// 行程以 `exit` 結束（例如 Lean 的 `IO.Process.exit`）時也寫回快取：登記一個 `atexit` 處理函式。
