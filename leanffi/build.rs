@@ -45,6 +45,15 @@ fn main() {
         assert!(st.success(), "編譯 {src} 失敗");
         objs.push(obj);
     }
+    if objs.is_empty() {
+        // 沒有專案的 C shim（例如 `ruolean exe` 用的共用執行期）：放一個空的目的檔，後面的流程不變
+        let src = out.join("empty.c");
+        std::fs::write(&src, "int ruolean_leanffi_no_shim;\n").unwrap();
+        let obj = out.join("empty.o");
+        let st = Command::new("cc").args(["-O2", "-fPIC", "-c"]).arg(&src).arg("-o").arg(&obj).status().expect("執行 cc");
+        assert!(st.success(), "編譯空的 shim 失敗");
+        objs.push(obj);
+    }
     let lib = out.join("libffishim.a");
     let _ = std::fs::remove_file(&lib);
     let st = Command::new("ar").arg("crs").arg(&lib).args(&objs).status().expect("執行 ar");

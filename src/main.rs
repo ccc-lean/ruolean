@@ -12,6 +12,8 @@ fn usage() -> ExitCode {
     eprintln!("  ruolean ir-check <目錄>");
     eprintln!("  ruolean jit-demo");
     eprintln!("  ruolean run [--native <dylib>] <olean檔或目錄>... <函式名稱> [自然數參數...]");
+    eprintln!("  ruolean exe [--lake <執行檔名>] [--rsp <回應檔>] [--link <連結參數>]... [--lib <目錄>] [<根模組>] [-- ] [程式參數...]");
+    eprintln!("                                       執行 Lake 專案的執行檔（根模組的 main；FFI 自動包成 dylib）");
     eprintln!("  ruolean lean <檔案.lean> [-o 輸出.olean]   以 JIT 的 Lean 前端編譯（工具鏈：LEAN_SYSROOT）");
     eprintln!("  ruolean check <olean檔或目錄>... <函式名稱>...");
     ExitCode::from(2)
@@ -45,6 +47,7 @@ fn run(args: &[String]) -> ExitCode {
         [_, cmd, dir] if cmd == "ir-check" => ir_check(Path::new(dir)),
         [_, cmd] if cmd == "jit-demo" => jit_demo(),
         [_, cmd, rest @ ..] if cmd == "run" && rest.len() >= 2 => run_entry(rest),
+        [_, cmd, rest @ ..] if cmd == "exe" && !rest.is_empty() => exe_args(rest).and_then(|a| run_entry(&a)),
         [_, cmd, rest @ ..] if cmd == "lean" && !rest.is_empty() => lean_frontend(rest),
         [_, cmd, rest @ ..] if cmd == "check" && rest.len() >= 2 => check_roots(rest),
         [_, cmd, dir] if cmd == "coverage" => coverage(Path::new(dir)),
@@ -254,6 +257,85 @@ fn jit_demo() -> AnyResult {
 
 /// 以 JIT 執行一個函式。用法：run <olean檔或目錄>... <函式> [自然數參數...]
 /// 若函式的參數比給定的自然數多一個，最後一個視為 IO 世界狀態（傳入 box(0)）。
+/// `ruolean exe` 的參數 → `run_entry` 的參數（v1.34）。給 Lake 用的約定見 README「ruolean exe」。
+///
+/// - `--lake <名稱>`：從 `.lake/build/bin/<名稱>.trace` 取根模組、`<名稱>.rsp` 取連結參數
+///   （執行檔以原生方式連結過一次後才有；給 lake-plus 以外的使用方式）
+/// - `--rsp <檔>`：Lake 的連結回應檔；`--link <參數>`：一個連結參數（可重複）
+/// - `--lib <目錄>`：模組的建置目錄（預設 `.lake/build/lib/lean`）
+/// - 第一個非選項參數是根模組（`--lake` 時省略），其後（或 `--` 之後）都是程式的參數
+fn exe_args(args: &[String]) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut raw_links: Vec<String> = Vec::new();
+    let mut lib = PathBuf::from(".lake/build/lib/lean");
+    let mut root: Option<String> = None;
+    let mut i = 0;
+    let need = |i: usize, o: &str| -> Result<String, String> { args.get(i + 1).cloned().ok_or_else(|| format!("{o} 缺少參數")) };
+    while i < args.len() {
+        match args[i].as_str() {
+            "--lake" => {
+                let name = need(i, "--lake")?;
+                let bin = Path::new(".lake/build/bin");
+                let trace = std::fs::read_to_string(bin.join(format!("{name}.trace")))
+                    .map_err(|e| format!("{}/{name}.trace: {e}（先以 lake build {name} 原生建置一次，或改用 --rsp/--link 與根模組）", bin.display()))?;
+                // 連結步驟的輸入中有「<根模組>:linkInfo」
+                let r = trace
+                    .split('"')
+                    .find_map(|s| s.strip_suffix(":linkInfo"))
+                    .ok_or_else(|| format!("{name}.trace 中找不到根模組"))?;
+                root = Some(r.to_string());
+                if let Ok(t) = std::fs::read_to_string(bin.join(format!("{name}.rsp"))) {
+                    raw_links.extend(ruolean::ffi::parse_rsp(&t));
+                }
+                i += 2;
+            }
+            "--rsp" => {
+                let f = need(i, "--rsp")?;
+                raw_links.extend(ruolean::ffi::parse_rsp(&std::fs::read_to_string(&f).map_err(|e| format!("{f}: {e}"))?));
+                i += 2;
+            }
+            "--link" => {
+                raw_links.push(need(i, "--link")?);
+                i += 2;
+            }
+            "--lib" => {
+                lib = PathBuf::from(need(i, "--lib")?);
+                i += 2;
+            }
+            "--" => {
+                i += 1;
+                break;
+            }
+            _ if root.is_none() => {
+                root = Some(args[i].clone());
+                i += 1;
+                if args.get(i).is_some_and(|a| a == "--") {
+                    i += 1;
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    let root = root.ok_or("缺少根模組")?;
+    let mut olean = lib.clone();
+    for c in root.split('.') {
+        olean.push(c);
+    }
+    olean.set_extension("olean");
+    if !olean.exists() {
+        return Err(format!("找不到 {}（先 lake build 建出模組）", olean.display()).into());
+    }
+    let mut out = Vec::new();
+    for a in ruolean::ffi::project_link_args(&raw_links) {
+        out.push("--ffi-link".to_string());
+        out.push(a);
+    }
+    out.push(olean.to_string_lossy().into_owned());
+    out.push("main".to_string());
+    out.extend(args[i..].iter().cloned());
+    Ok(out)
+}
+
 fn run_entry(args: &[String]) -> AnyResult {
     use ruolean::lower::Program;
     use ruolean::name::parse_name;
@@ -261,11 +343,16 @@ fn run_entry(args: &[String]) -> AnyResult {
     // --native <dylib>：載入原生函式庫，把缺少的外部函式連到 dlsym 的符號
     let mut natives: Vec<String> = Vec::new();
     let mut rest: Vec<&String> = Vec::new();
+    // `ruolean exe` 傳來的專案連結參數（v1.34）：載入程式後依缺少的 extern 建成 dylib
+    let mut ffi_links: Vec<String> = Vec::new();
     let mut j = 0;
     while j < args.len() {
         if args[j] == "--native" {
             j += 1;
             natives.push(args.get(j).ok_or("--native 缺少路徑")?.clone());
+        } else if args[j] == "--ffi-link" {
+            j += 1;
+            ffi_links.push(args.get(j).ok_or("--ffi-link 缺少參數")?.clone());
         } else {
             rest.push(&args[j]);
         }
@@ -321,6 +408,20 @@ fn run_entry(args: &[String]) -> AnyResult {
     let mut roots = vec![entry.clone()];
     roots.extend(inits.iter().map(|(d, _)| d.clone()));
     let mut tph = std::time::Instant::now();
+    if !ffi_links.is_empty() {
+        let syms: Vec<String> = ruolean::lower::unimplemented_externs(&prog, &roots)
+            .iter()
+            .map(|m| prog.extern_symbol(&ruolean::name::parse_name(m)))
+            .collect();
+        if !syms.is_empty() {
+            if let Some(proj) = ruolean::ffi::project_dylib(&ffi_links, &syms)? {
+                // 共用的執行期先載入（專案 dylib 中 lean.h 的函式由它提供）
+                libs.load(&ruolean::ffi::base_runtime()?.to_string_lossy())?;
+                libs.load(&proj.to_string_lossy())?;
+            }
+        }
+        ruolean::lower::phase("建置專案的 FFI dylib", &mut tph);
+    }
     let still = libs.resolve_missing(&prog, &roots);
     ruolean::lower::phase("解析缺少的 extern", &mut tph);
     // 初始化期間 IO.initializing 為 true（環境擴充、屬性只能在這時登記）

@@ -6,6 +6,7 @@
 pub mod codecache;
 pub mod expr;
 pub mod ext;
+pub mod ffi;
 pub mod hash;
 pub mod io;
 pub mod ir;

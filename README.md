@@ -33,6 +33,7 @@ ruolean ir-check <目錄>                # 解碼目錄下所有 olean 的 IR，
 ruolean check <目錄或olean>... <函式>  # 只編譯指定函式（寬鬆模式）
 ruolean coverage <目錄>                # 統計核心前綴函式的外部函式缺口
 ruolean run <目錄或olean>... <函式> [自然數參數...]   # JIT 執行
+ruolean exe [--lake 名稱 | 根模組] [程式參數...]       # 執行 Lake 專案的執行檔（v1.34）
 ruolean lean <與 lean 相同的參數>               # 以 JIT 的 Lean 前端編譯（v1.26 起命令列同 lean）
 ```
 
@@ -57,6 +58,33 @@ cd leanffi && RUOLEAN_FFI_GUI=0 RUOLEAN_FFI_C=專案/c/shim.c RUOLEAN_FFI_LIBS=�
 ruolean run --native leanffi/target/release/libruolean_leanffi.dylib .lake/build/lib/lean/Main.olean main 參數…
 ```
 
+### ruolean exe：給 Lake 的執行介面（v1.34）
+
+在 Lake 專案根目錄（已 `lake build` 出模組）直接以 JIT 執行某個 `lean_exe`，不必原生連結：
+
+```bash
+ruolean exe --lake agent --help            # 根模組、連結設定取自 .lake/build/bin/agent.{trace,rsp}
+ruolean exe examples.CliDemo -- --help     # 只給根模組（純 Lean 程式）
+ruolean exe --rsp 連結回應檔 --link -lfoo --lib .lake/build/lib/lean 根模組 程式參數…
+```
+
+約定（lake-plus 的 `lake exe --jit` 依此呼叫）：
+
+| 參數 | 意義 |
+|------|------|
+| `--lake <名稱>` | 從 `.lake/build/bin/<名稱>.trace` 取根模組、`<名稱>.rsp` 取連結參數（需要原生連結過一次） |
+| `--rsp <檔>` | Lake／clang 的連結回應檔；可重複 |
+| `--link <參數>` | 一個連結參數（`moreLinkArgs`、`moreLinkObjs` 的目的檔、`-L`、`-l`、`-framework`）；可重複 |
+| `--lib <目錄>` | 模組的建置目錄，預設 `.lake/build/lib/lean`；依賴套件在 `.lake/packages/*/.lake/build/lib/lean` 自動加入 |
+| 根模組 | 第一個非選項參數（`--lake` 時省略）；執行它的 `main` |
+| 程式參數 | 根模組之後（或 `--` 之後）的全部參數；結束碼即 `main` 的結果 |
+
+FFI：連結參數去掉 Lean 自己的部分（Lean 模組的 `.c.o.export`、工具鏈的 `-L`、`-lInit` 等）後，
+若其中的目的檔與函式庫定義了程式缺少的 extern，就以 `cc -dynamiclib -undefined dynamic_lookup`
+連結成專案 dylib（只拉進定義這些符號的目的檔），lean.h 的執行期函式由共用的執行期 dylib 提供
+（`leanffi/` 不含專案程式碼建一次）。兩者都快取在 `~/.cache/ruolean/ffi/`（專案 dylib 依輸入檔內容的雜湊）；
+`RUOLEAN_LEANFFI` 可指定現成的執行期 dylib。
+
 parser、elaborator、tactic 等 Lean 寫的部分都由 ruolean JIT（v1.18 起惰性編譯：函式第一次被呼叫時才編譯，
 只需要約 19 萬個中的 6 萬個；`RUOLEAN_LAZY=0` 改回啟動時全部平行編譯），
 kernel 與 olean 讀寫呼叫 libleanshared；訊息與寫出的 olean 與原生 `lean` 逐位元組相同。
@@ -75,6 +103,7 @@ ruolean ir-check <dir>                  # decode all oleans under a directory, r
 ruolean check <dir or olean>... <fn>    # compile a single function (lenient mode)
 ruolean coverage <dir>                  # extern coverage gaps of core-prefix functions
 ruolean run <dir or olean>... <fn> [nat args...]     # JIT-execute a function
+ruolean exe [--lake name | root module] [args...]    # run a Lake project's executable (v1.34; FFI from Lake's link args)
 ruolean lean <same args as lean>                # compile with the JIT'd Lean frontend (lean-compatible CLI, v1.26)
 ```
 

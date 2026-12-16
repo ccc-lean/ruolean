@@ -1,6 +1,6 @@
 # ruolean 版本計劃（Roadmap）
 
-> 更新日期：2026-12-16。基於 v1.33（Lean 4.37.0 與 4.36.0，macOS arm64 與 Linux 全綠，Cranelift 0.138，
+> 更新日期：2026-12-16。基於 v1.34（Lean 4.37.0 與 4.36.0，macOS arm64 與 Linux 全綠，Cranelift 0.138，
 > 已能以 JIT 執行 leangui 的 GUI 應用）。細節與背景見 `README.md` 的「版本紀錄」與「未完成的項目」。
 
 ## 現況摘要
@@ -22,7 +22,7 @@
 |---|---|---|---|
 | v1.32 ✅ | `Name` 改用共用字串 | `Component::Str(String)` 改成全域共用（intern）的 `Arc<str>`，同樣的片段（`Lean`、`Elab`…）只存一份；`clone` 不再複製字串 | 冷啟動的宣告索引（約 650 MB）至少減半；全部 JIT 冷啟動峰值 < 3 GB |
 | v1.33 ✅ | 冷啟動其餘部分 | 模組初始化時惰性編譯的約 4 萬個函式（約 800 MB）：編譯完就丟掉解碼後的 IR；可達性摘要與索引用完即放 | 全部 JIT 冷啟動峰值 < 2.5 GB，暖啟動 < 1.2 GB |
-| v1.34 | 給 Lake 用的執行介面 | 配合 lake-plus 的 v0.7（`lake exe --jit`）：`ruolean run` 從 Lake 的建置目錄直接找模組與 `main`；專案的 FFI（`extern_lib`）自動用 `leanffi` 建成 dylib 並快取；固定命令列與結束碼的約定，寫成文件 | leanai 的所有執行檔都能以 `lake exe --jit <名稱>` 執行，輸出與原生相同（`leanai-check.sh` 加上這一項） |
+| v1.34 ✅ | 給 Lake 用的執行介面 | 配合 lake-plus 的 v0.7（`lake exe --jit`）：`ruolean run` 從 Lake 的建置目錄直接找模組與 `main`；專案的 FFI（`extern_lib`）自動用 `leanffi` 建成 dylib 並快取；固定命令列與結束碼的約定，寫成文件 | leanai 的所有執行檔都能以 `lake exe --jit <名稱>` 執行，輸出與原生相同（`leanai-check.sh` 加上這一項） |
 | v1.35 | 配置器內嵌 | JIT 的程式碼直接從空閒串列配置／釋放小物件（每條執行緒一個執行期結構的指標，不必每次呼叫 `_tlv_get_addr`）；`Float`／`UInt64` 裝箱走這條快速路徑 | milpdemo 14.7 s → ≤ 11 s、gpt 訓練 ≤ 2.5 倍原生 |
 | v1.36 | 跟進新版 Lean | 新的 Lean 版本（4.38…）一發佈就升級預設工具鏈，舊版只保留到 4.36；`leanai-check.sh` 與全部測試在新版通過 | 新版發佈後一週內完成 |
 | 之後 | Mathlib、Linux | Mathlib 的建置與比對（v1.14 已能解碼）；Linux 由其他工作階段處理 | — |
@@ -33,6 +33,19 @@
 - 每個 ruolean 行程仍需約 1–1.5 GB（全部 JIT），Lake 平行執行時要限制同時執行的數量；混合模式約 0.6 GB。
 
 ## 里程碑
+
+### v1.34 — 給 Lake 用的執行介面 ✅（2026-12-16 完成）
+
+- [x] `ruolean exe`：在 Lake 專案根目錄執行某個 `lean_exe` 的 `main`。`--lake <名稱>` 從
+  `.lake/build/bin/<名稱>.trace` 取根模組、`.rsp` 取連結參數；或明確給根模組與 `--rsp`／`--link`／`--lib`。
+  依賴套件的建置目錄自動加入搜尋路徑。約定寫在 README「ruolean exe」，lake-plus 的 `lake exe --jit` 依此呼叫。
+- [x] 專案的 FFI 自動處理（`src/ffi.rs`）：連結參數去掉 Lean 自己的部分後，以 `nm` 找出定義程式缺少的 extern
+  的目的檔與函式庫，連結成專案 dylib（`-undefined dynamic_lookup`，產生一個參照這些符號的 C 檔把需要的目的檔拉進來）；
+  lean.h 的執行期函式由共用的執行期 dylib（`leanffi/` 不含專案程式碼建一次）提供。都快取在 `~/.cache/ruolean/ffi/`。
+  `leanffi/build.rs` 支援沒有 C shim 的情況。
+- [x] `leanai-check.sh exe`：leanai 的 12 個執行檔（純 Lean 4 個；DB、TLS 網頁伺服器、ffmpeg、IR/Metal 8 個）
+  以 `ruolean exe --lake <名稱>` 執行，輸出與結束碼都與原生相同，不需要手寫任何 leanffi 設定。
+- [ ] `lake exe --jit` 本身在 lake-plus（v0.7）那邊做；這裡只提供它要呼叫的介面。
 
 ### v1.33 — 冷啟動其餘部分的記憶體 ✅（2026-12-16 完成）
 

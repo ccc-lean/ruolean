@@ -1,12 +1,14 @@
 #!/bin/bash
 # leanai 的端對端比對（v1.27）：原生 Lean 與 ruolean 的結果要相同。
 #
-#   scripts/leanai-check.sh [build] [run] [ffi]      （預設三項都做）
+#   scripts/leanai-check.sh [build] [run] [ffi] [exe]      （預設全部都做）
 #
 #   build：Lake 以 ruolean（混合模式）從頭建置 leanai，產物與原生建置逐檔比較
 #   run  ：`lean --run` 測試腳本與純 Lean 執行檔（`ruolean run`）的輸出比較
 #   ffi  ：建置 leanai 的 Rust/C 後端（TLS、DB、ffmpeg、IR/Metal），以 leanffi 包成 dylib，
 #          `ruolean run --native` 執行需要 FFI 的執行檔並比較
+#   exe  ：（v1.34）同樣的執行檔改用 `ruolean exe --lake <名稱>`：根模組與 FFI 都取自 Lake 的連結設定，
+#          不需要手寫的 leanffi 參數
 #
 # 環境變數：LEANAI（leanai 原始碼，預設 ../leanai）、WORK（工作目錄，預設 target/leanai-check）。
 # 只複製 leanai 的 git 檔案到 WORK，不修改原本的專案。依序執行，同一時間最多一個原生加一個 ruolean 行程
@@ -17,7 +19,7 @@ LEANAI=${LEANAI:-"$here/../leanai"}
 WORK=${WORK:-"$here/target/leanai-check"}
 R="$here/target/release/ruolean"
 TC="$HOME/.elan/toolchains/leanprover--lean4---v4.37.0"
-steps=${*:-build run ffi}
+steps=${*:-build run ffi exe}
 fails=0
 pass() { echo "  通過  $*"; }
 fail() { echo "  失敗  $*"; fails=$((fails + 1)); }
@@ -133,6 +135,29 @@ if [[ " $steps " == *" ffi "* ]]; then
     for _ in $(seq 1 60); do curl -sf "http://127.0.0.1:$port/" >/dev/null && curl -sf "http://127.0.0.1:$((port + 100))/" >/dev/null && break; sleep 1; done
     x=$(curl -sf "http://127.0.0.1:$((port + 100))/" | md5); y=$(curl -sf "http://127.0.0.1:$port/" | md5)
     if [ -n "$x" ] && [ "$x" = "$y" ] && [ "$x" != d41d8cd98f00b204e9800998ecf8427e ]; then pass "$e（human 模式首頁）"; else fail "$e（human 模式首頁）"; fi
+    pkill -9 -P $a 2>/dev/null; pkill -9 -P $b 2>/dev/null; kill -9 $a $b 2>/dev/null; wait $a $b 2>/dev/null
+  done
+fi
+
+# ───────── exe ─────────
+if [[ " $steps " == *" exe "* ]]; then
+  echo "== ruolean exe --lake（Lake 的執行檔設定）"
+  (cd "$N" && sh web/framework/tls/build.sh >/dev/null && sh util/db/build.sh >/dev/null && sh util/ir/build.sh >/dev/null) \
+    || { fail "建置 Rust/C 後端"; exit 1; }
+  (cd "$N" && lake build clidemo optdemo iterdemo world dbtest dbdemo agent frozenlake cartpole ffmpegtest irnntest irnndemo >/dev/null 2>&1)
+  for spec in "clidemo --help" "optdemo" "iterdemo" "world --episodes 3 --seed 7" "dbtest" "dbdemo" "agent --help" \
+      "ffmpegtest" "irnntest" "irnndemo"; do
+    read -r e args <<<"$spec"
+    # shellcheck disable=SC2086
+    cmp_out "exe $e" ./.lake/build/bin/$e $args -- "$R" exe --lake "$e" $args
+  done
+  for spec in "frozenlake 18897" "cartpole 18898"; do
+    read -r e port <<<"$spec"
+    (cd "$N" && exec ./.lake/build/bin/$e --mode human --port $((port + 100)) >/dev/null 2>&1) & a=$!
+    (cd "$N" && exec "$R" exe --lake "$e" --mode human --port "$port" >/dev/null 2>&1) & b=$!
+    for _ in $(seq 1 90); do curl -sf "http://127.0.0.1:$port/" >/dev/null && curl -sf "http://127.0.0.1:$((port + 100))/" >/dev/null && break; sleep 1; done
+    x=$(curl -sf "http://127.0.0.1:$((port + 100))/" | md5); y=$(curl -sf "http://127.0.0.1:$port/" | md5)
+    if [ -n "$x" ] && [ "$x" = "$y" ] && [ "$x" != d41d8cd98f00b204e9800998ecf8427e ]; then pass "exe $e（human 模式首頁）"; else fail "exe $e（human 模式首頁）"; fi
     pkill -9 -P $a 2>/dev/null; pkill -9 -P $b 2>/dev/null; kill -9 $a $b 2>/dev/null; wait $a $b 2>/dev/null
   done
 fi
