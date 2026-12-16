@@ -24,15 +24,45 @@
 | v1.33 ✅ | 冷啟動其餘部分 | 模組初始化時惰性編譯的約 4 萬個函式（約 800 MB）：編譯完就丟掉解碼後的 IR；可達性摘要與索引用完即放 | 全部 JIT 冷啟動峰值 < 2.5 GB，暖啟動 < 1.2 GB |
 | v1.34 ✅ | 給 Lake 用的執行介面 | 配合 lake-plus 的 v0.7（`lake exe --jit`）：`ruolean run` 從 Lake 的建置目錄直接找模組與 `main`；專案的 FFI（`extern_lib`）自動用 `leanffi` 建成 dylib 並快取；固定命令列與結束碼的約定，寫成文件 | leanai 的所有執行檔都能以 `lake exe --jit <名稱>` 執行，輸出與原生相同（`leanai-check.sh` 加上這一項） |
 | v1.35 ✅（gpt 未達標） | 配置器內嵌 | JIT 的程式碼直接從空閒串列配置／釋放小物件（每條執行緒一個執行期結構的指標，不必每次呼叫 `_tlv_get_addr`）；`Float`／`UInt64` 裝箱走這條快速路徑 | milpdemo 14.7 s → ≤ 11 s、gpt 訓練 ≤ 2.5 倍原生 |
-| v1.36 | 跟進新版 Lean | 新的 Lean 版本（4.38…）一發佈就升級預設工具鏈，舊版只保留到 4.36；`leanai-check.sh` 與全部測試在新版通過 | 新版發佈後一週內完成 |
+| v1.36 | 非原子引用計數 | 照 lean.h 的做法：rc > 0 是只有一條執行緒能碰到的物件，inc／dec 用一般的讀寫；rc < 0 是跨執行緒的物件，才用原子操作；rc = 0 是永久物件。物件交給別的執行緒時（`Task.spawn`／`IO.asTask`／`Task.map`／`bind` 的閉包與參數、`IO.Ref`／`Mutex` 的內容、GUI 回呼）先整棵標成跨執行緒（`lean_mark_mt`）。JIT 的 `emit_inc`／`emit_dec` 與執行期的 `rt_inc`／`drop_ref` 依符號分兩條路 | milpdemo ≤ 11 s；gpt 至少再快 15%；v1.11 的並行測試、leangui、leanai 的 TLS 伺服器與 `leanai-check.sh` 全過 |
+| v1.37 | 閉包呼叫的快速路徑 | JIT 對 `ap f a₁…aₙ`（n ≤ 4）直接產生檢查：是閉包、固定參數 + n 剛好等於 arity，就從閉包讀出固定參數並間接呼叫函式指標（唯一引用時移交、否則 inc），不進 `rt_apply`／`apply_vec`／`call_fn`；其他情況才走原本的路 | gpt 取樣中 `apply_vec`＋`rt_apply`＋`call_fn`（v1.35 合計約 17%）降到 5% 以下 |
+| v1.38 | 函式內嵌 | 用 Cranelift 0.138 的 `Context::inline`（`cranelift_codegen::inline::Inline`）把小函式內嵌到呼叫端：`_boxed` 轉接函式、`_redArg`、`_lam_n`，以及 IR 指令數少於門檻的函式。小函式的 CLIF 在降階時保留一份；機器碼快取的鍵加上被內嵌函式的雜湊；惰性編譯時被呼叫端還沒降階就先降階 | gpt 訓練 ≤ 2.5 倍原生（v1.35 的目標）；冷啟動峰值不超過 v1.35 的 2.25 GB 加 10% |
+| v1.39 | 多個 ruolean 行程同時執行 | Lake 平行建置或 `lake exe --jit` 會同時啟動多個 ruolean：機器碼快取與 FFI 快取的寫入加上檔案鎖（現在只靠原子 rename，兩個行程會重複編譯、後寫的覆蓋先寫的）；暖啟動的機器碼快取改成唯讀 mmap，讓多個行程共用同一份實體記憶體。lake-plus 排入 `lake exe --jit` 後，再做端對端驗收 | 4 個行程同時冷啟動不會損壞快取、只編譯一次；兩個行程同時暖啟動時，合計 RSS 比兩倍單一行程少 30% 以上 |
+| 隨時插隊 | 跟進新版 Lean | 新的 Lean 版本（4.38…）一發佈就升級預設工具鏈，舊版只保留到 4.36；`leanai-check.sh` 與全部測試在新版通過 | 新版發佈後一週內完成 |
 | 之後 | Mathlib、Linux | Mathlib 的建置與比對（v1.14 已能解碼）；Linux 由其他工作階段處理 | — |
 
 與 lake-plus（`ccc-lean/lean4` 的 `lake-plus` 分支）的關係：
 - lake-plus 的 v0.5（CI 與發佈）、v0.6（rupm 索引與 semver 依賴）與 ruolean 無關，可以並行。
-- lake-plus 的 v0.7 依賴 ruolean 的 v1.34；v1.34 先定好命令列約定，lake-plus 再接上。
 - 每個 ruolean 行程仍需約 1–1.5 GB（全部 JIT），Lake 平行執行時要限制同時執行的數量；混合模式約 0.6 GB。
+- ruolean 這邊的介面（v1.34 的 `ruolean exe`）已完成。lake-plus 的路線圖（`doc/ccc-claude/roadmap.md`）把
+  ruolean 整合列為「選做，暫不排入」，原本的 v0.7 改成 `lake publish`／`lake remove`；`lake exe --jit` 等 lake-plus 排入後再做端對端驗收。
+
+### 效能計劃的依據：gpt 的取樣（v1.35，2026-12-16）
+
+`ruolean exe --lake gpt … 1500` 以 `RUOLEAN_PERFMAP=1` 執行，用 macOS 的 `sample` 取樣 15 秒，再以 perf map 對應 JIT 的位址；
+原生的 `.lake/build/bin/gpt` 同樣取樣 8 秒。只算主執行緒忙碌的取樣，佔比如下：
+
+| 項目 | JIT | 原生 | 說明 |
+|---|---|---|---|
+| 閉包呼叫（`apply_vec`＋`rt_apply`＋`call_fn`；原生是 `lean_apply_1`） | 17.5% | 10.5% | `Array.ofFn.go`、`Array.range` 等每個元素呼叫一次閉包 → v1.37 |
+| 釋放物件（`release`、`rt_dec`、`rt_del`；原生是 `lean_dec_ref_cold`、`lean_del_core`、`mi_free`） | 17% | 22% | 比例相當，但絕對時間約原生的 2.7 倍；inc／dec 一律是原子操作 → v1.36 |
+| JIT 產生的程式碼 | 55% | — | 最多的是 `Array.ofFn.go`（12%）與 `Tensor.NDArray` 的索引計算；`_boxed`、`_lam_0` 這類小函式各佔 1–2% → v1.38 |
+| 配置（`alloc_obj`、`arr_push_owned`） | 4.5% | 5.4% | v1.35 已改善，暫不處理 |
+
+結論：JIT 和原生的熱點分佈差不多，差在每一項都比較慢。原生 Lean 對只有一條執行緒碰得到的物件，引用計數不用原子操作；
+ruolean 一律使用原子操作，這是影響最廣的一項，所以先做（v1.36）。
 
 ## 里程碑
+
+### v1.36 — 非原子引用計數（規劃）
+
+- [ ] 引用計數的編碼改成與 lean.h 相同：rc > 0 單執行緒（一般讀寫）、rc < 0 跨執行緒（原子操作）、rc = 0 永久。
+  現在 ruolean 把 rc ≤ 0 都當永久物件，要先把永久物件統一成 0。
+- [ ] `mark_mt`：走訪整棵物件把 rc 改成負值；在 `Task.spawn`／`IO.asTask`／`Task.map`／`Task.bind`、
+  `IO.Ref` 與 `Mutex` 的內容、GUI 主執行緒派送的閉包呼叫。
+- [ ] JIT 的 `emit_inc`／`emit_dec`：rc > 0 走一般的加減（不用 `atomic_rmw`），其他情況呼叫執行期。
+- [ ] Lean 執行期模式（libleanshared）原本就是這種編碼，確認兩邊一致。
+- 驗收：v1.11 的並行測試、`RUOLEAN_RC_DEBUG` 下的差分測試、leangui、`leanai-check.sh` 全過；milpdemo ≤ 11 s。
 
 ### v1.35 — 配置器內嵌 ✅（2026-12-16 完成；gpt 的目標未達成）
 
