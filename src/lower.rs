@@ -202,7 +202,8 @@ struct Entry {
     native: bool,
     /// 宣告是 extern（沒有本體）；用來避免為了查 `@[extern]` 而開啟檔案
     external: bool,
-    decl: std::sync::OnceLock<Result<Decl, String>>,
+    /// 解碼後的宣告（用到時才配置：41 萬個項目中多數從不解碼，內嵌的話每項多 260 位元組）
+    decl: std::sync::OnceLock<Box<Result<Decl, String>>>,
 }
 
 /// 一個模組檔案的宣告與 `initialize` 項目（`scan_module` 只讀檔案，可以平行執行）。
@@ -524,15 +525,15 @@ impl Program {
         }
         let ix = self.ix();
         let Some(e) = ix.decls.get(n) else { return Ok(None) };
-        let r = e.decl.get_or_init(|| {
+        let r = e.decl.get_or_init(|| Box::new((|| {
             let o = ix.files[e.file].get().map_err(|err| format!("解碼 {n} 失敗: {err}"))?;
             let mut d = decode_decl(o, e.addr).map_err(|err| format!("解碼 {n} 失敗: {err}"))?;
             if e.native {
                 d.kind = DeclKind::Extern;
             }
             Ok(d)
-        });
-        r.as_ref().map(Some).map_err(|e| e.clone())
+        })()));
+        r.as_ref().as_ref().map(Some).map_err(|e| e.clone())
     }
 
     /// 宣告的摘要；宣告還沒解碼時暫時解碼、不留在宣告快取（見 [`DeclInfo`]）。
@@ -543,7 +544,7 @@ impl Program {
         let ix = self.ix();
         let Some(e) = ix.decls.get(n) else { return Ok(None) };
         if let Some(r) = e.decl.get() {
-            return r.as_ref().map(|d| Some(DeclInfo::of(d))).map_err(|e| e.clone());
+            return r.as_ref().as_ref().map(|d| Some(DeclInfo::of(d))).map_err(|e| e.clone());
         }
         let o = ix.files[e.file].get().map_err(|err| format!("解碼 {n} 失敗: {err}"))?;
         let mut d = decode_decl(o, e.addr).map_err(|err| format!("解碼 {n} 失敗: {err}"))?;
@@ -1499,13 +1500,20 @@ fn codegen(env: Env, ctx: &mut Context, cp: &mut cranelift_codegen::control::Con
 
 /// `Module::declare_func_in_func`，但只讀宣告表（可以在多條執行緒同時降階）。
 fn import_func(env: Env, id: FuncId, func: &mut cranelift_codegen::ir::Function) -> FuncRef {
+    import_func_with(env, id, func, true)
+}
+
+/// `import_func`；`near = false` 時不當作 colocated。取函式位址（`func_addr`）一定要用這個：
+/// aarch64 上 colocated 的位址是 `adrp`＋`add`（±4 GB，cranelift-jit 只接受 ±2 GB），惰性編譯後來
+/// 配置的程式碼頁可能離得更遠（v1.31 改用 mmap 讀模組檔之後就遇到了）；呼叫則有 veneer 處理距離。
+fn import_func_with(env: Env, id: FuncId, func: &mut cranelift_codegen::ir::Function, near: bool) -> FuncRef {
     let decl = env.decls.get_function_decl(id);
     let signature = func.import_signature(decl.signature.clone());
     let user = func.declare_imported_user_function(cranelift_codegen::ir::UserExternalName { namespace: 0, index: id.as_u32() });
     func.import_function(cranelift_codegen::ir::ExtFuncData {
         name: cranelift_codegen::ir::ExternalName::user(user),
         signature,
-        colocated: decl.linkage.is_final(),
+        colocated: near && decl.linkage.is_final(),
         patchable: false,
     })
 }
@@ -2257,7 +2265,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let addr = match self.sh.lazy_slot(target) {
                     Some(k) => emit_lazy_addr(&mut self.fb, self.module, self.sh, k),
                     None => {
-                        let r = self.fref(target);
+                        let r = import_func_with(self.module, target, self.fb.func, false);
                         self.fb.ins().func_addr(i, r)
                     }
                 };

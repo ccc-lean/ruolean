@@ -107,12 +107,41 @@ pub enum Obj<'a> {
 }
 
 /// 已讀入記憶體的 `.olean` 檔案。
+/// 模組檔案的內容：記憶體中的位元組，或唯讀的記憶體映射（v1.31）。
+/// 映射的頁面是檔案的乾淨頁面：不算進行程的記憶體用量，系統記憶體不足時可以直接丟掉再讀回。
+/// 工具鏈的 2,485 個 `.ir` 檔約 437 MB，原本整個讀進記憶體。
+pub enum Bytes {
+    Owned(Vec<u8>),
+    Mapped(memmap2::Mmap),
+}
+
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Bytes::Owned(v) => v,
+            Bytes::Mapped(m) => m,
+        }
+    }
+}
+
+/// 讀取檔案：映射成功就用映射（之後檔案被改寫的話內容會變，但 Lean 寫 olean 是先寫暫存檔再改名），
+/// 否則（例如空檔案）讀進記憶體。
+fn read_file(path: &Path) -> std::io::Result<Bytes> {
+    let f = std::fs::File::open(path)?;
+    // SAFETY：唯讀映射；Lean/Lake 以改名的方式替換模組檔，不會就地改寫映射中的檔案
+    match unsafe { memmap2::Mmap::map(&f) } {
+        Ok(m) => Ok(Bytes::Mapped(m)),
+        Err(_) => std::fs::read(path).map(Bytes::Owned),
+    }
+}
+
 pub struct Olean {
-    data: Vec<u8>,
+    data: Bytes,
     pub header: Header,
     /// 同一組模組檔案中、排在本檔之前的部分（Lean 4.36 的模組系統把一個模組存成多個檔案，
     /// 後面的部分可以指向前面部分的物件）：`(base, 檔案內容)`。
-    parts: Vec<(u64, Vec<u8>)>,
+    parts: Vec<(u64, Bytes)>,
 }
 
 /// 模組檔案組：`X.ir` 之前是 `X.ir.sig`；`X.olean.server` / `X.olean.private` 之前是
@@ -140,15 +169,19 @@ impl Olean {
     /// 一併載入前段，讓跨檔的指標可以解析。
     pub fn open(path: impl AsRef<Path>) -> Result<Olean> {
         let path = path.as_ref();
-        let mut olean = Olean::from_bytes(std::fs::read(path)?)?;
+        let mut olean = Olean::from_data(read_file(path)?)?;
         for p in preceding_parts(path) {
-            let part = Olean::from_bytes(std::fs::read(&p)?)?;
+            let part = Olean::from_data(read_file(&p)?)?;
             olean.parts.push((part.header.base, part.data));
         }
         Ok(olean)
     }
 
     pub fn from_bytes(data: Vec<u8>) -> Result<Olean> {
+        Olean::from_data(Bytes::Owned(data))
+    }
+
+    fn from_data(data: Bytes) -> Result<Olean> {
         if data.len() < HEADER_LEN || &data[0..5] != MAGIC {
             return Err(OleanError::BadMagic);
         }
@@ -206,7 +239,7 @@ impl Olean {
         if !addr.is_multiple_of(8) {
             return Err(OleanError::OutOfRange { addr });
         }
-        let segs = std::iter::once((self.header.base, &self.data)).chain(self.parts.iter().map(|(b, d)| (*b, d)));
+        let segs = std::iter::once((self.header.base, &*self.data)).chain(self.parts.iter().map(|(b, d)| (*b, &**d)));
         for (base, data) in segs {
             if addr >= base {
                 let off = (addr - base) as usize;

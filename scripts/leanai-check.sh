@@ -51,7 +51,8 @@ if [[ " $steps " == *" build "* ]]; then
   while read -r f; do
     total=$((total + 1))
     cmp -s "$N/.lake/build/$f" "$WORK/ruolean/.lake/build/$f" || diffs+=("$f")
-  done < <(cd "$N/.lake/build" && find lib ir -type f \( -name '*.olean' -o -name '*.ilean' -o -name '*.c' \) | sort)
+  done < <(cd "$WORK/ruolean/.lake/build" && find lib ir -type f \( -name '*.olean' -o -name '*.ilean' -o -name '*.c' \) | sort)
+  # 以 ruolean 建置的產物為準（原生目錄之後的步驟會另外建執行檔，產物比較多）
   # Lean 自己在平行建置下的不確定性：不同的模組單獨重新編譯，原生 lean 與 ruolean 的結果要相同
   bad=0
   for f in "${diffs[@]}"; do
