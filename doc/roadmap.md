@@ -25,7 +25,7 @@
 | v1.34 ✅ | 給 Lake 用的執行介面 | 配合 lake-plus 的 v0.7（`lake exe --jit`）：`ruolean run` 從 Lake 的建置目錄直接找模組與 `main`；專案的 FFI（`extern_lib`）自動用 `leanffi` 建成 dylib 並快取；固定命令列與結束碼的約定，寫成文件 | leanai 的所有執行檔都能以 `lake exe --jit <名稱>` 執行，輸出與原生相同（`leanai-check.sh` 加上這一項） |
 | v1.35 ✅（gpt 未達標） | 配置器內嵌 | JIT 的程式碼直接從空閒串列配置／釋放小物件（每條執行緒一個執行期結構的指標，不必每次呼叫 `_tlv_get_addr`）；`Float`／`UInt64` 裝箱走這條快速路徑 | milpdemo 14.7 s → ≤ 11 s、gpt 訓練 ≤ 2.5 倍原生 |
 | v1.36 ✅（效益小於預期） | 非原子引用計數 | 照 lean.h 的做法：rc > 0 是只有一條執行緒能碰到的物件，inc／dec 用一般的讀寫；rc < 0 是跨執行緒的物件，才用原子操作；rc = 0 是永久物件。物件交給別的執行緒時（`Task.spawn`／`IO.asTask`／`Task.map`／`bind` 的閉包與參數、`IO.Ref`／`Mutex` 的內容、GUI 回呼）先整棵標成跨執行緒（`lean_mark_mt`）。JIT 的 `emit_inc`／`emit_dec` 與執行期的 `rt_inc`／`drop_ref` 依符號分兩條路 | milpdemo ≤ 11 s；gpt 至少再快 15%；v1.11 的並行測試、leangui、leanai 的 TLS 伺服器與 `leanai-check.sh` 全過 |
-| v1.37 | 閉包呼叫的快速路徑 | JIT 對 `ap f a₁…aₙ`（n ≤ 4）直接產生檢查：是閉包、固定參數 + n 剛好等於 arity，就從閉包讀出固定參數並間接呼叫函式指標（唯一引用時移交、否則 inc），不進 `rt_apply`／`apply_vec`／`call_fn`；其他情況才走原本的路 | gpt 取樣中 `apply_vec`＋`rt_apply`＋`call_fn`（v1.35 合計約 17%）降到 5% 以下 |
+| v1.37 ✅ | 閉包呼叫的快速路徑 | JIT 對 `ap f a₁…aₙ`（n ≤ 4）直接產生檢查：是閉包、固定參數 + n 剛好等於 arity，就從閉包讀出固定參數並間接呼叫函式指標（唯一引用時移交、否則 inc），不進 `rt_apply`／`apply_vec`／`call_fn`；其他情況才走原本的路 | gpt 取樣中 `apply_vec`＋`rt_apply`＋`call_fn`（v1.35 合計約 17%）降到 5% 以下 |
 | v1.38 | 函式內嵌 | 用 Cranelift 0.138 的 `Context::inline`（`cranelift_codegen::inline::Inline`）把小函式內嵌到呼叫端：`_boxed` 轉接函式、`_redArg`、`_lam_n`，以及 IR 指令數少於門檻的函式。小函式的 CLIF 在降階時保留一份；機器碼快取的鍵加上被內嵌函式的雜湊；惰性編譯時被呼叫端還沒降階就先降階 | gpt 訓練 ≤ 2.5 倍原生（v1.35 的目標）；冷啟動峰值不超過 v1.35 的 2.25 GB 加 10% |
 | v1.39 | 多個 ruolean 行程同時執行 | Lake 平行建置或 `lake exe --jit` 會同時啟動多個 ruolean：機器碼快取與 FFI 快取的寫入加上檔案鎖（現在只靠原子 rename，兩個行程會重複編譯、後寫的覆蓋先寫的）；暖啟動的機器碼快取改成唯讀 mmap，讓多個行程共用同一份實體記憶體。lake-plus 排入 `lake exe --jit` 後，再做端對端驗收 | 4 個行程同時冷啟動不會損壞快取、只編譯一次；兩個行程同時暖啟動時，合計 RSS 比兩倍單一行程少 30% 以上 |
 | 隨時插隊 | 跟進新版 Lean | 新的 Lean 版本（4.38…）一發佈就升級預設工具鏈，舊版只保留到 4.36；`leanai-check.sh` 與全部測試在新版通過 | 新版發佈後一週內完成 |
@@ -53,6 +53,18 @@
 ruolean 一律使用原子操作，這是影響最廣的一項，所以先做（v1.36）。
 
 ## 里程碑
+
+### v1.37 — 閉包呼叫的快速路徑 ✅（2026-12-16 完成）
+
+- [x] JIT 對 `ap f a₁…aₙ`（1 ≤ n ≤ 4）直接產生檢查：閉包已固定 c 個參數（c ≤ 3）且 c + n 等於 arity 時，從閉包讀出固定參數、
+  以 `call_indirect` 呼叫函式指標，不進 `rt_apply`／`apply_vec`／`call_fn`；其他情況（參數不足、過多、c > 3）照舊呼叫 `rt_apply`。
+- [x] 擁有權同 `lean_apply_n`：閉包是唯一引用時固定參數直接移交、呼叫後只釋放閉包本身（新的執行期函式 `rt_free_obj`）；
+  否則固定參數各 inc 一次、呼叫後 dec 閉包。`RUOLEAN_AP_FAST=0` 可關閉（比較用）。
+- 結果（機器負載高，以 `/usr/bin/time -l` 的指令數與 cycles 比較，不受負載影響的指令數為主）：
+  - gpt 訓練 1500 步：指令數 −9.3%、cycles −6.4%（user time 71.0 → 64.0 s）；模型檔與 v1.36 逐位元組相同。
+    取樣中閉包呼叫（`apply_vec`＋`rt_apply`＋`call_fn`）由約 17% 降到約 3%（剩下的是 Rust 實作的 extern 呼叫閉包）。
+  - milpdemo 很少呼叫閉包，指令數幾乎不變；輸出與原生相同。
+  - 前端（全部 JIT，Samples.lean）：冷啟動峰值 2.38 GB（v1.35 是 2.25 GB；機器碼略多），暖啟動 1.05 GB，產物與訊息相同。
 
 ### v1.36 — 非原子引用計數 ✅（2026-12-16 完成；效益小於預期）
 

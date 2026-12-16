@@ -141,6 +141,7 @@ Lean 4.37.0-rc2）：
   bench 的 countPrimes 約 1.0–1.3 倍原生。v1.35 起 JIT 程式碼直接從空閒串列配置小物件：milpdemo 約 1.6 倍原生、
   gpt 訓練約 3.7 倍（見 `doc/roadmap.md`）。v1.36 起引用計數的編碼與 lean.h 相同：只有一條執行緒碰得到的物件（rc > 0）
   不用原子操作，交給其他執行緒（Task、跨執行緒的 Ref、GUI 派送）之前才標成跨執行緒物件（rc < 0）。
+  v1.37 起閉包呼叫（`ap`）在參數剛好足夠時由 JIT 程式碼直接呼叫目標函式（gpt 訓練的指令數少約 9%）。
   需要 FFI 的執行檔（TLS 網頁、資料庫、ffmpeg、Metal 張量）以 `leanffi` 包成 dylib 後 `ruolean run --native`
   執行，結果與原生相同（v1.27）。`scripts/leanai-check.sh` 重做全部比對。
 - ruolean 的目標不是比原生 `lean` 快，而是**不依賴原生 Lean 編譯器／執行期**。

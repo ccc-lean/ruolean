@@ -872,6 +872,21 @@ fn define_native_constant(
 ///（`LEAN_CLOSURE_MAX_ARGS`）。
 pub const MAX_CLOSURE_ARGS: usize = 16;
 
+/// `ap` 快速路徑（v1.37）處理的參數數上限與閉包已固定參數數的上限。
+const AP_FAST_ARGS: usize = 4;
+const AP_FAST_FIXED: usize = 3;
+
+/// 影響產生的機器碼的開關（機器碼快取的鍵要包含它們）。
+pub fn codegen_switches() -> String {
+    format!("ap_fast={}", ap_fast_enabled())
+}
+
+/// `RUOLEAN_AP_FAST=0` 關閉 `ap` 的快速路徑（比較用）。
+fn ap_fast_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RUOLEAN_AP_FAST").as_deref() != Ok("0"))
+}
+
 /// 「參數陣列」轉接函式：`(args: *const u64) -> u64`，依序讀出 `n` 個參數後呼叫 `target`。
 /// 參數超過 16 個的函式做成閉包時存它，libleanshared 與 ruolean 的 apply 才能正確呼叫。
 fn define_array_adapter(
@@ -1222,6 +1237,7 @@ fn rt_helpers() -> Vec<RtHelper> {
         h("init_value", rt::rt_init_value as *const () as usize, vec![i], Some(i)),
         h("take_io_error", rt::rt_take_io_error as *const () as usize, vec![i], Some(i)),
         h("fail", rt::rt_fail as *const () as usize, vec![i, i], None),
+        h("free_obj", rt::rt_free_obj as *const () as usize, vec![i], None),
     ]
 }
 
@@ -1643,6 +1659,86 @@ impl<'a, 'b> Lower<'a, 'b> {
         let (t, n, s) = (self.fb.ins().iconst(i, tag as i64), self.fb.ins().iconst(i, nobj as i64), self.fb.ins().iconst(i, ssz as i64));
         let p = self.rt_val("alloc_ctor", &[t, n, s]);
         self.fb.ins().jump(done, &[p.into()]);
+        self.fb.switch_to_block(done);
+        self.fb.block_params(done)[0]
+    }
+
+    /// `ap f a₁…aₙ` 的快速路徑（v1.37）：f 是閉包、已固定 c 個參數（c ≤ `AP_FAST_FIXED`）且 c + n 剛好等於 arity 時，
+    /// 從閉包讀出固定參數直接間接呼叫目標函式，不經過 `rt_apply`／`apply_vec`／`call_fn`；其他情況呼叫 `rt_apply`。
+    /// 擁有 f（同 `lean_apply_n`）：f 是唯一引用時固定參數的引用直接移交、呼叫後只釋放閉包本身；
+    /// 否則固定參數各 inc 一次、呼叫後 dec f。
+    fn ap_fast(&mut self, f: Value, vals: &[Value]) -> Value {
+        let i = types::I64;
+        let n = vals.len();
+        let flags = MemFlagsData::trusted();
+        let done = self.fb.create_block();
+        self.fb.append_block_param(done, i);
+        let slow = self.fb.create_block();
+        let merge = self.fb.create_block();
+        self.fb.append_block_param(merge, i);
+        // 閉包的佈局（同 lean.h）：函式指標 @8、arity:u16 @16、固定參數數:u16 @18、固定參數 @24
+        let ar = self.fb.ins().uload16(i, flags, f, 16);
+        let nf = self.fb.ins().uload16(i, flags, f, 18);
+        let fun = self.fb.ins().load(i, flags, f, 8);
+        let rc = self.load_at(types::I32, f, 0);
+        let uniq = self.fb.ins().icmp_imm_s(IntCC::Equal, rc, 1);
+        let total = self.fb.ins().iadd_imm_s(nf, n as i64);
+        let ok = self.fb.ins().icmp(IntCC::Equal, ar, total);
+        let dispatch = self.fb.create_block();
+        self.fb.ins().brif(ok, dispatch, &[], slow, &[]);
+        self.fb.switch_to_block(dispatch);
+        for c in 0..=AP_FAST_FIXED {
+            let case = self.fb.create_block();
+            let next = if c == AP_FAST_FIXED { slow } else { self.fb.create_block() };
+            let is_c = self.fb.ins().icmp_imm_s(IntCC::Equal, nf, c as i64);
+            self.fb.ins().brif(is_c, case, &[], next, &[]);
+            self.fb.switch_to_block(case);
+            let mut args: Vec<Value> = (0..c).map(|k| self.fb.ins().load(i, flags, f, 24 + 8 * k as i32)).collect();
+            let call = self.fb.create_block();
+            if c > 0 {
+                let incs = self.fb.create_block();
+                self.fb.ins().brif(uniq, call, &[], incs, &[]);
+                self.fb.switch_to_block(incs);
+                for a in args.clone() {
+                    self.emit_inc(a, 1);
+                }
+            }
+            self.fb.ins().jump(call, &[]);
+            self.fb.switch_to_block(call);
+            args.extend_from_slice(vals);
+            let mut sig = Signature::new(self.module.isa.default_call_conv());
+            sig.params.extend((0..c + n).map(|_| AbiParam::new(i)));
+            sig.returns.push(AbiParam::new(i));
+            let sref = self.fb.import_signature(sig);
+            let inst = self.fb.ins().call_indirect(sref, fun, &args);
+            let r = self.fb.inst_results(inst)[0];
+            self.fb.ins().jump(merge, &[r.into()]);
+            if c < AP_FAST_FIXED {
+                self.fb.switch_to_block(next);
+            }
+        }
+        // 放掉 f
+        self.fb.switch_to_block(merge);
+        let r = self.fb.block_params(merge)[0];
+        let fr = self.fb.create_block();
+        let dd = self.fb.create_block();
+        self.fb.ins().brif(uniq, fr, &[], dd, &[]);
+        self.fb.switch_to_block(fr);
+        self.rt("free_obj", &[f]);
+        self.fb.ins().jump(done, &[r.into()]);
+        self.fb.switch_to_block(dd);
+        self.emit_dec(f);
+        self.fb.ins().jump(done, &[r.into()]);
+        // 一般情況
+        self.fb.switch_to_block(slow);
+        let slot = self.fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8 * n as u32, 0));
+        let base = self.fb.ins().stack_addr(i, slot, 0);
+        for (k, v) in vals.iter().enumerate() {
+            self.store_at(*v, base, 8 * k as u64);
+        }
+        let cnt = self.fb.ins().iconst(i, n as i64);
+        let r2 = self.rt_val("apply", &[f, cnt, base]);
+        self.fb.ins().jump(done, &[r2.into()]);
         self.fb.switch_to_block(done);
         self.fb.block_params(done)[0]
     }
@@ -2367,6 +2463,9 @@ impl<'a, 'b> Lower<'a, 'b> {
             Expr::Ap(x, args) => {
                 let f = self.use_var(*x);
                 let vals = self.arg_vals(args);
+                if (1..=AP_FAST_ARGS).contains(&vals.len()) && ap_fast_enabled() {
+                    return Ok(self.ap_fast(f, &vals));
+                }
                 let n = vals.len().max(1) as u32;
                 let slot = self
                     .fb

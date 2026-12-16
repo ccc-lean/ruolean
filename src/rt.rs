@@ -695,6 +695,11 @@ pub extern "C" fn rt_del(o: u64, at: u64) {
     unsafe { free_obj(o) }
 }
 
+/// 只釋放物件本身，不處理子值（JIT 的 `ap` 快速路徑：唯一引用的閉包，固定參數已移交給被呼叫的函式）。
+pub extern "C" fn rt_free_obj(o: u64) {
+    unsafe { free_obj(o) }
+}
+
 /// 把所有可達物件標記為持久（rc = 0）。
 pub extern "C" fn rt_mark_persistent(o: u64) {
     // Lean 執行期模式：用 Lean 的版本。它只標記單執行緒物件（rc > 0），跳過多執行緒物件（rc < 0）
