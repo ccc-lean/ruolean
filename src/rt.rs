@@ -124,7 +124,8 @@ pub const TAG_MPZ: u8 = 250;
 pub const TAG_TASK: u8 = 252;
 /// Thunk 物件（lean.h 的 LeanThunk）。
 pub const TAG_THUNK: u8 = 251;
-const PREFIX: usize = 8;
+/// 物件前面的大小前綴（位元組）。
+pub const PREFIX: usize = 8;
 pub const MAX_SMALL_NAT: u64 = (1u64 << 63) - 1;
 
 pub fn fatal(msg: &str) -> ! {
@@ -200,10 +201,10 @@ unsafe fn alloc_obj(size: usize) -> u64 {
     let base = if total <= SMALL_MAX {
         let cls = total / 8;
         with_free(|f| {
-            let h = f[cls].get();
+            let h = f.free[cls].get();
             if h != 0 {
                 // 空閒區塊的下一個指標存在前綴之後
-                f[cls].set(((h + PREFIX) as *const usize).read());
+                f.free[cls].set(((h + PREFIX) as *const usize).read());
                 h as *mut u8
             } else {
                 refill(f, cls, total)
@@ -221,11 +222,12 @@ unsafe fn alloc_obj(size: usize) -> u64 {
     base as u64 + PREFIX as u64
 }
 
-/// 小物件的上限（含前綴）與各大小類別的空閒串列（每 8 位元組一類）。
+/// 小物件的上限（含前綴）與大小類別數（每 8 位元組一類）。
 const SMALL_MAX: usize = 256;
+const NCLS: usize = SMALL_MAX / 8 + 1;
 thread_local! {
-    static FREE: [std::cell::Cell<usize>; SMALL_MAX / 8 + 1] =
-        const { [const { std::cell::Cell::new(0) }; SMALL_MAX / 8 + 1] };
+    /// 本執行緒的堆積（第一次使用時配置，永不釋放：頁的標頭記著擁有者，執行緒結束後指標仍要有效）。
+    static HEAP: std::cell::Cell<*const FreeLists> = const { std::cell::Cell::new(std::ptr::null()) };
 }
 
 /// 主執行緒堆積（v1.35）：執行 Lean 程式的執行緒（`main.rs` 開的 512 MB 堆疊）的空閒串列放在全域，
@@ -245,7 +247,7 @@ unsafe impl Sync for MainHeap {}
 pub static MAIN_HEAP: MainHeap = MainHeap {
     lo: std::sync::atomic::AtomicU64::new(0),
     size: std::sync::atomic::AtomicU64::new(0),
-    free: [const { std::cell::Cell::new(0) }; SMALL_MAX / 8 + 1],
+    free: FreeLists::new(),
 };
 pub const MAIN_HEAP_FREE: i32 = 16;
 /// 可內嵌配置的最大物件（含前綴）。
@@ -288,7 +290,14 @@ fn with_free<R>(g: impl FnOnce(&FreeLists) -> R) -> R {
 #[inline(never)]
 #[cold]
 fn tls_free() -> *const FreeLists {
-    FREE.with(|f| f as *const FreeLists)
+    HEAP.with(|h| {
+        let mut p = h.get();
+        if p.is_null() {
+            p = Box::leak(Box::new(FreeLists::new())) as *const FreeLists;
+            h.set(p);
+        }
+        p
+    })
 }
 
 /// 存活物件數（RC 除錯模式：debug 組建或 `rc-debug` feature）。
@@ -332,41 +341,176 @@ unsafe fn free_obj(o: u64) {
     #[cfg(any(debug_assertions, feature = "rc-debug"))]
     LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     if total <= SMALL_MAX {
-        // 放回本執行緒的空閒串列（在其他執行緒釋放也沒關係：區塊大小由前綴決定）
         with_free(|f| push_free(f, base, total));
         return;
     }
     dealloc(base, Layout::from_size_align(total, 8).expect("layout"));
 }
 
-/// 空閒串列空了：向系統要一塊 `CHUNK` 位元組，切成這個大小類別的區塊（v1.35）。回傳第一塊，其餘放進串列。
-/// 同類別的物件連續放在一起（區域性較好，和 Lean 的配置器一樣），也讓 JIT 的內嵌配置較常命中。
-/// 小區塊永遠不還給系統（與原本的空閒串列相同）。
+/// 頁（v1.41）：小物件放在 `PAGE` 位元組、對齊 `PAGE` 的頁中，每頁只放一個大小類別，開頭是 [`Page`] 標頭。
+/// 物件釋放時放回它所屬的頁；配置時先用完目前的頁，再換到其他有空位的頁（同 mimalloc 的做法）。
+/// v1.40 之前每個大小類別只有一條全域的 LIFO 空閒串列：程式執行久了，連續配置的物件散落在整個堆積，
+/// 讀一個陣列的元素碰到大量不同的 cache line（irnnconnect4 的訓練指令數約原生 2 倍，cycles 卻約 5 倍）。
+const PAGE: usize = 64 * 1024;
+/// 頁內第一個區塊的位移（標頭之後）。
+const PAGE_HDR: usize = 64;
+
+#[repr(C)]
+struct Page {
+    /// 擁有這頁的堆積（`*const FreeLists`）。
+    owner: usize,
+    /// 這頁空出來、但還不在擁有者目前的串列中的區塊（只有擁有者碰）。
+    local: std::cell::Cell<usize>,
+    /// 是否在擁有者的「有空位的頁」串列中。
+    in_avail: std::cell::Cell<bool>,
+    next_avail: std::cell::Cell<usize>,
+    /// 擁有者這個大小類別的所有頁。
+    next_all: std::cell::Cell<usize>,
+    /// 其他執行緒釋放的區塊（CAS 推入，擁有者整串取走）。
+    thread_free: std::sync::atomic::AtomicUsize,
+}
+const _: () = assert!(std::mem::size_of::<Page>() <= PAGE_HDR);
+
+/// 一個執行緒的堆積。`free` 必須是第一個欄位：JIT 以 `MAIN_HEAP_FREE + 8 * 類別` 讀寫主執行緒堆積的空閒串列。
+#[repr(C)]
+pub struct FreeLists {
+    /// 各大小類別目前那一頁的空閒區塊（下一個指標存在前綴之後）。
+    free: [std::cell::Cell<usize>; NCLS],
+    /// 各大小類別目前的頁。
+    cur: [std::cell::Cell<usize>; NCLS],
+    /// 有空位（`local` 不空）的頁。
+    avail: [std::cell::Cell<usize>; NCLS],
+    /// 所有的頁（找其他執行緒釋放的區塊時走訪）。
+    pages: [std::cell::Cell<usize>; NCLS],
+    /// 有其他執行緒釋放到這個堆積的頁（各類別一個旗標，走訪 `pages` 前先看）。
+    remote: [std::sync::atomic::AtomicBool; NCLS],
+}
+
+impl FreeLists {
+    const fn new() -> Self {
+        FreeLists {
+            free: [const { std::cell::Cell::new(0) }; NCLS],
+            cur: [const { std::cell::Cell::new(0) }; NCLS],
+            avail: [const { std::cell::Cell::new(0) }; NCLS],
+            pages: [const { std::cell::Cell::new(0) }; NCLS],
+            remote: [const { std::sync::atomic::AtomicBool::new(false) }; NCLS],
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn page_of(base: *mut u8) -> &'static Page {
+    &*((base as usize & !(PAGE - 1)) as *const Page)
+}
+
+/// 目前那一頁的空閒串列用完了：依序改用 (1) 其他執行緒釋放到目前這頁的區塊、(2) 有空位的頁、
+/// (3) 有其他執行緒釋放的頁、(4) 新的頁。回傳一個區塊，其餘成為目前的空閒串列。
 #[cold]
 #[inline(never)]
 unsafe fn refill(f: &FreeLists, cls: usize, total: usize) -> *mut u8 {
-    const CHUNK: usize = 16 * 1024;
-    let n = if cfg!(any(debug_assertions, feature = "rc-debug")) { 1 } else { CHUNK / total };
-    let chunk = alloc(Layout::from_size_align(total * n, 16).expect("layout"));
-    if chunk.is_null() {
-        return chunk;
+    let take = |page: usize, list: usize| -> *mut u8 {
+        f.cur[cls].set(page);
+        f.free[cls].set(((list + PREFIX) as *const usize).read());
+        list as *mut u8
+    };
+    let cur = f.cur[cls].get();
+    if cur != 0 {
+        let l = (*(cur as *const Page)).thread_free.swap(0, Ordering::Acquire);
+        if l != 0 {
+            return take(cur, l);
+        }
     }
-    // 由後往前放進串列，取用順序就是位址遞增
+    let p = f.avail[cls].get();
+    if p != 0 {
+        let pg = &*(p as *const Page);
+        f.avail[cls].set(pg.next_avail.get());
+        pg.in_avail.set(false);
+        let l = pg.local.replace(0);
+        // 擁有者的頁才會在 avail 裡，local 一定不空
+        return take(p, l);
+    }
+    if f.remote[cls].swap(false, Ordering::Acquire) {
+        let mut q = f.pages[cls].get();
+        let mut found = 0;
+        while q != 0 {
+            let pg = &*(q as *const Page);
+            if pg.thread_free.load(Ordering::Relaxed) != 0 {
+                if found != 0 {
+                    // 還有其他頁有遠端釋放的區塊：下次再來
+                    f.remote[cls].store(true, Ordering::Relaxed);
+                    break;
+                }
+                found = q;
+            }
+            q = pg.next_all.get();
+        }
+        if found != 0 {
+            let l = (*(found as *const Page)).thread_free.swap(0, Ordering::Acquire);
+            if l != 0 {
+                return take(found, l);
+            }
+        }
+    }
+    // 新的頁：切成這個大小類別的區塊，依位址遞增串起來
+    let page = alloc(Layout::from_size_align(PAGE, PAGE).expect("layout"));
+    if page.is_null() {
+        return page;
+    }
+    let pg = page as *mut Page;
+    pg.write(Page {
+        owner: f as *const FreeLists as usize,
+        local: std::cell::Cell::new(0),
+        in_avail: std::cell::Cell::new(false),
+        next_avail: std::cell::Cell::new(0),
+        next_all: std::cell::Cell::new(f.pages[cls].get()),
+        thread_free: std::sync::atomic::AtomicUsize::new(0),
+    });
+    f.pages[cls].set(page as usize);
+    let n = (PAGE - PAGE_HDR) / total;
+    let first = page.add(PAGE_HDR);
+    let mut next = 0usize;
     for k in (1..n).rev() {
-        let b = chunk.add(k * total);
-        ((b as usize + PREFIX) as *mut usize).write(f[cls].get());
-        f[cls].set(b as usize);
+        let b = first.add(k * total);
+        ((b as usize + PREFIX) as *mut usize).write(next);
+        next = b as usize;
     }
-    chunk
+    f.cur[cls].set(page as usize);
+    f.free[cls].set(next);
+    first
 }
 
-type FreeLists = [std::cell::Cell<usize>; SMALL_MAX / 8 + 1];
-
+/// 把區塊放回它所屬的頁。
 #[inline(always)]
 unsafe fn push_free(f: &FreeLists, base: *mut u8, total: usize) {
     let cls = total / 8;
-    ((base as usize + PREFIX) as *mut usize).write(f[cls].get());
-    f[cls].set(base as usize);
+    let pg = page_of(base);
+    let page = pg as *const Page as usize;
+    let link = (base as usize + PREFIX) as *mut usize;
+    if pg.owner == f as *const FreeLists as usize {
+        if f.cur[cls].get() == page {
+            link.write(f.free[cls].get());
+            f.free[cls].set(base as usize);
+        } else {
+            link.write(pg.local.get());
+            pg.local.set(base as usize);
+            if !pg.in_avail.get() {
+                pg.in_avail.set(true);
+                pg.next_avail.set(f.avail[cls].get());
+                f.avail[cls].set(page);
+            }
+        }
+    } else {
+        // 其他執行緒的頁（跨執行緒物件）：推入它的 thread_free，並通知擁有者
+        let mut head = pg.thread_free.load(Ordering::Relaxed);
+        loop {
+            link.write(head);
+            match pg.thread_free.compare_exchange_weak(head, base as usize, Ordering::Release, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(h) => head = h,
+            }
+        }
+        (*(pg.owner as *const FreeLists)).remote[cls].store(true, Ordering::Release);
+    }
 }
 
 /// `free_obj`，但空閒串列由呼叫端先取得（macOS 每次存取 thread-local 都是一次函式呼叫，

@@ -1684,7 +1684,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         let i = types::I64;
         let raw = 8 + 8 * nobj as u64 + ssz as u64;
         let size = (raw + 7) & !7;
-        let total = size + 8;
+        let total = size + rt::PREFIX as u64;
         if total as usize > rt::INLINE_ALLOC_MAX || tag > 255 || nobj > 255 || ssz > 4096 {
             let (t, n, s) = (self.fb.ins().iconst(i, tag as i64), self.fb.ins().iconst(i, nobj as i64), self.fb.ins().iconst(i, ssz as i64));
             return self.rt_val("alloc_ctor", &[t, n, s]);
@@ -1707,11 +1707,11 @@ impl<'a, 'b> Lower<'a, 'b> {
         let head = self.fb.ins().load(i, flags, heap, slot);
         self.fb.ins().brif(head, fast, &[], slow, &[]);
         self.fb.switch_to_block(fast);
-        let next = self.fb.ins().load(i, flags, head, 8);
+        let next = self.fb.ins().load(i, flags, head, rt::PREFIX as i32);
         self.fb.ins().store(flags, next, heap, slot);
         let tot = self.fb.ins().iconst(i, total as i64);
         self.fb.ins().store(flags, tot, head, 0);
-        let o = self.fb.ins().iadd_imm_s(head, 8);
+        let o = self.fb.ins().iadd_imm_s(head, rt::PREFIX as i64);
         // 標頭：rc=1、m_cs_sz=size、m_other=nobj、m_tag=tag（與 rt::set_hdr 相同）
         let hdr = 1u64 | (size << 32) | ((nobj as u64) << 48) | ((tag as u64) << 56);
         let h = self.fb.ins().iconst(i, hdr as i64);
