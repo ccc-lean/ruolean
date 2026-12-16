@@ -145,6 +145,8 @@ if [[ " $steps " == *" exe "* ]]; then
   (cd "$N" && sh web/framework/tls/build.sh >/dev/null && sh util/db/build.sh >/dev/null && sh util/ir/build.sh >/dev/null) \
     || { fail "建置 Rust/C 後端"; exit 1; }
   (cd "$N" && lake build clidemo optdemo iterdemo world dbtest dbdemo agent frozenlake cartpole ffmpegtest irnntest irnndemo >/dev/null 2>&1)
+  # 第一次使用時建置共用的 FFI 執行期（會印一行提示），先做掉，不算在比較裡
+  (cd "$N" && "$R" exe --lake dbtest >/dev/null 2>&1)
   for spec in "clidemo --help" "optdemo" "iterdemo" "world --episodes 3 --seed 7" "dbtest" "dbdemo" "agent --help" \
       "ffmpegtest" "irnntest" "irnndemo"; do
     read -r e args <<<"$spec"

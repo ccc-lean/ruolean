@@ -29,7 +29,10 @@ fn main() -> ExitCode {
     // 遞迴解碼需要較大的棧空間
     let handle = std::thread::Builder::new()
         .stack_size(512 * 1024 * 1024)
-        .spawn(move || run(&argv))
+        .spawn(move || {
+            ruolean::rt::register_main_heap(512 * 1024 * 1024);
+            run(&argv)
+        })
         .expect("spawn");
     handle.join().unwrap_or(ExitCode::from(1))
 }

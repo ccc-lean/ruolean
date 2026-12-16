@@ -138,7 +138,8 @@ Lean 4.37.0-rc2）：
 - **真實專案 leanai**（v1.26）：以 Lake 透過 ruolean（混合模式）從頭建置 188 個模組，產物與原生建置相同；
   JIT 執行純 Lean 的執行檔，數值程式約慢原生 2.6–4 倍（milpdemo 18 s 對 6.8 s、gpt 訓練 175 s 對 43 s）。
   v1.28 起使用者程式以 Cranelift 的 `opt_level=speed` 編譯（`RUOLEAN_OPT=none` 改回），
-  bench 的 countPrimes 約 1.0–1.3 倍原生。
+  bench 的 countPrimes 約 1.0–1.3 倍原生。v1.35 起 JIT 程式碼直接從空閒串列配置小物件：milpdemo 約 1.6 倍原生、
+  gpt 訓練約 3.7 倍（見 `doc/roadmap.md`）。
   需要 FFI 的執行檔（TLS 網頁、資料庫、ffmpeg、Metal 張量）以 `leanffi` 包成 dylib 後 `ruolean run --native`
   執行，結果與原生相同（v1.27）。`scripts/leanai-check.sh` 重做全部比對。
 - ruolean 的目標不是比原生 `lean` 快，而是**不依賴原生 Lean 編譯器／執行期**。

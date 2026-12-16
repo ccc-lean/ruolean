@@ -166,6 +166,7 @@ pub fn enable() -> Result<(), String> {
         }
         let _ = RT.set(rt);
     }
+    crate::rt::disable_main_heap();
     ENABLED.store(true, Ordering::SeqCst);
     Ok(())
 }

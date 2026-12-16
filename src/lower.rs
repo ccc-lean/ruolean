@@ -1463,9 +1463,11 @@ struct RtData {
     slots: cranelift_module::DataId,
     /// `rt::PENDING_ANY`
     pending: cranelift_module::DataId,
+    /// `rt::MAIN_HEAP`（v1.35 內嵌配置）
+    heap: cranelift_module::DataId,
 }
 
-const RT_DATA: [&str; 3] = ["rt:pool", "rt:lazy_slots", "rt:pending_any"];
+const RT_DATA: [&str; 4] = ["rt:pool", "rt:lazy_slots", "rt:pending_any", "rt:main_heap"];
 
 impl RtData {
     fn declare(module: &mut JITModule) -> Result<(), String> {
@@ -1480,7 +1482,7 @@ impl RtData {
             Some(cranelift_module::FuncOrDataId::Data(d)) => d,
             _ => panic!("未宣告的資料符號 {n}"),
         };
-        RtData { pool: d(RT_DATA[0]), slots: d(RT_DATA[1]), pending: d(RT_DATA[2]) }
+        RtData { pool: d(RT_DATA[0]), slots: d(RT_DATA[1]), pending: d(RT_DATA[2]), heap: d(RT_DATA[3]) }
     }
 }
 
@@ -1591,6 +1593,58 @@ impl<'a, 'b> Lower<'a, 'b> {
     fn rt(&mut self, name: &str, args: &[Value]) -> Option<Value> {
         let id = self.sh.rts[name];
         self.call_id(id, args)
+    }
+
+    /// 配置建構子物件（v1.35）：在主執行緒堆積的執行緒上、該大小類別的空閒串列不空時，直接在 JIT 程式碼中
+    /// 取出區塊並寫好前綴與標頭；否則呼叫 `alloc_ctor`。大小在編譯時已知。
+    fn alloc_ctor_inline(&mut self, tag: u32, nobj: u32, ssz: u32) -> Value {
+        let i = types::I64;
+        let raw = 8 + 8 * nobj as u64 + ssz as u64;
+        let size = (raw + 7) & !7;
+        let total = size + 8;
+        if total as usize > rt::INLINE_ALLOC_MAX || tag > 255 || nobj > 255 || ssz > 4096 {
+            let (t, n, s) = (self.fb.ins().iconst(i, tag as i64), self.fb.ins().iconst(i, nobj as i64), self.fb.ins().iconst(i, ssz as i64));
+            return self.rt_val("alloc_ctor", &[t, n, s]);
+        }
+        let check = self.fb.create_block();
+        let fast = self.fb.create_block();
+        let slow = self.fb.create_block();
+        let done = self.fb.create_block();
+        self.fb.append_block_param(done, i);
+        let heap = data_addr(&mut self.fb, self.module.data.heap, 0);
+        let flags = MemFlagsData::trusted();
+        let lo = self.fb.ins().load(i, flags, heap, 0);
+        let sz = self.fb.ins().load(i, flags, heap, 8);
+        let sp = self.fb.ins().get_stack_pointer(i);
+        let d = self.fb.ins().isub(sp, lo);
+        let inside = self.fb.ins().icmp(IntCC::UnsignedLessThan, d, sz);
+        self.fb.ins().brif(inside, check, &[], slow, &[]);
+        self.fb.switch_to_block(check);
+        let slot = rt::MAIN_HEAP_FREE + 8 * (total / 8) as i32;
+        let head = self.fb.ins().load(i, flags, heap, slot);
+        self.fb.ins().brif(head, fast, &[], slow, &[]);
+        self.fb.switch_to_block(fast);
+        let next = self.fb.ins().load(i, flags, head, 8);
+        self.fb.ins().store(flags, next, heap, slot);
+        let tot = self.fb.ins().iconst(i, total as i64);
+        self.fb.ins().store(flags, tot, head, 0);
+        let o = self.fb.ins().iadd_imm_s(head, 8);
+        // 標頭：rc=1、m_cs_sz=size、m_other=nobj、m_tag=tag（與 rt::set_hdr 相同）
+        let hdr = 1u64 | (size << 32) | ((nobj as u64) << 48) | ((tag as u64) << 56);
+        let h = self.fb.ins().iconst(i, hdr as i64);
+        self.fb.ins().store(flags, h, o, 0);
+        if size > raw {
+            // 同 rt::alloc_ctor：最後一個字組的填充歸零
+            let z = self.fb.ins().iconst(i, 0);
+            self.fb.ins().store(flags, z, o, (size - 8) as i32);
+        }
+        self.fb.ins().jump(done, &[o.into()]);
+        self.fb.switch_to_block(slow);
+        let (t, n, s) = (self.fb.ins().iconst(i, tag as i64), self.fb.ins().iconst(i, nobj as i64), self.fb.ins().iconst(i, ssz as i64));
+        let p = self.rt_val("alloc_ctor", &[t, n, s]);
+        self.fb.ins().jump(done, &[p.into()]);
+        self.fb.switch_to_block(done);
+        self.fb.block_params(done)[0]
     }
 
     fn rt_val(&mut self, name: &str, args: &[Value]) -> Value {
@@ -2218,10 +2272,10 @@ impl<'a, 'b> Lower<'a, 'b> {
                     // 沒有欄位的建構子是裝箱純量
                     self.fb.ins().iconst(i, rt::box_nat(info.cidx) as i64)
                 } else {
-                    let tag = self.fb.ins().iconst(i, info.cidx as i64);
-                    let nobj = self.fb.ins().iconst(i, info.size as i64);
-                    let ssz = self.fb.ins().iconst(i, (info.usize * 8 + info.ssize) as i64);
-                    let p = self.rt_val("alloc_ctor", &[tag, nobj, ssz]);
+                    let p = {
+                        let c = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+                        self.alloc_ctor_inline(c(info.cidx), c(info.size), c(info.usize * 8 + info.ssize))
+                    };
                     for (k, a) in args.iter().enumerate() {
                         let v = self.arg(a);
                         self.store_at(v, p, 8 + 8 * k as u64);
@@ -2331,8 +2385,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                         let sh = self.fb.ins().ishl_imm_s(e64, 1);
                         self.fb.ins().bor_imm_s(sh, 1)
                     }
-                    IrType::UInt64 | IrType::USize => self.rt_val("box_u64", &[v]),
-                    IrType::Float => self.rt_val("box_f64", &[v]),
+                    IrType::UInt64 | IrType::USize | IrType::Float => {
+                        let o = self.alloc_ctor_inline(0, 0, 8);
+                        self.store_at(v, o, 8);
+                        o
+                    }
                     IrType::Float32 => self.rt_val("box_f32", &[v]),
                     _ => v,
                 }
@@ -2842,6 +2899,7 @@ fn compile_with(
     }
     jb.symbol(RT_DATA[0], crate::codecache::pool_base());
     jb.symbol(RT_DATA[2], &rt::PENDING_ANY as *const _ as *const u8);
+    jb.symbol(RT_DATA[3], &rt::MAIN_HEAP as *const _ as *const u8);
     // 位址槽在宣告之後才配置：finalize 時才查
     jb.symbol_lookup_fn(Box::new(|n| match n {
         "rt:lazy_slots" => LAZY_SLOTS.get().map(|s| s.as_ptr() as *const u8),

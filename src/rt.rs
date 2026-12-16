@@ -199,19 +199,16 @@ unsafe fn alloc_obj(size: usize) -> u64 {
     let total = size + PREFIX;
     let base = if total <= SMALL_MAX {
         let cls = total / 8;
-        let head = FREE.with(|f| {
+        with_free(|f| {
             let h = f[cls].get();
             if h != 0 {
                 // 空閒區塊的下一個指標存在前綴之後
                 f[cls].set(((h + PREFIX) as *const usize).read());
+                h as *mut u8
+            } else {
+                refill(f, cls, total)
             }
-            h
-        });
-        if head != 0 {
-            head as *mut u8
-        } else {
-            alloc(Layout::from_size_align(total, 8).expect("layout"))
-        }
+        })
     } else {
         alloc(Layout::from_size_align(total, 8).expect("layout"))
     };
@@ -229,6 +226,69 @@ const SMALL_MAX: usize = 256;
 thread_local! {
     static FREE: [std::cell::Cell<usize>; SMALL_MAX / 8 + 1] =
         const { [const { std::cell::Cell::new(0) }; SMALL_MAX / 8 + 1] };
+}
+
+/// 主執行緒堆積（v1.35）：執行 Lean 程式的執行緒（`main.rs` 開的 512 MB 堆疊）的空閒串列放在全域，
+/// JIT 程式碼以「堆疊指標是否落在這個執行緒的堆疊範圍內」判斷能否直接取用，不必經過 thread-local
+/// （macOS 每次存取 thread-local 都是一次 `_tlv_get_addr` 呼叫）。其他執行緒的堆疊與這個範圍不重疊，
+/// 判斷失敗就走一般的配置函式。`size == 0` 表示停用（尚未登記、Lean 執行期模式、RC 除錯模式）。
+///
+/// 佈局（JIT 依此讀寫）：`lo` @0、`size` @8、空閒串列 @16（每個大小類別 8 位元組）。
+#[repr(C)]
+pub struct MainHeap {
+    lo: std::sync::atomic::AtomicU64,
+    size: std::sync::atomic::AtomicU64,
+    free: FreeLists,
+}
+// 空閒串列只有堆疊在範圍內的那個執行緒會碰
+unsafe impl Sync for MainHeap {}
+pub static MAIN_HEAP: MainHeap = MainHeap {
+    lo: std::sync::atomic::AtomicU64::new(0),
+    size: std::sync::atomic::AtomicU64::new(0),
+    free: [const { std::cell::Cell::new(0) }; SMALL_MAX / 8 + 1],
+};
+pub const MAIN_HEAP_FREE: i32 = 16;
+/// 可內嵌配置的最大物件（含前綴）。
+pub const INLINE_ALLOC_MAX: usize = SMALL_MAX;
+
+/// 在執行 Lean 程式的執行緒一開始呼叫：`stack_size` 是這個執行緒的堆疊大小。
+#[inline(never)]
+pub fn register_main_heap(stack_size: usize) {
+    if cfg!(any(debug_assertions, feature = "rc-debug")) || std::env::var_os("RUOLEAN_INLINE_ALLOC").is_some_and(|v| v == "0") {
+        return; // 除錯模式要計數每個物件
+    }
+    let probe = 0u8;
+    let here = std::hint::black_box(&probe) as *const u8 as u64;
+    // 呼叫鏈更深的框架都在 here 之下；底部留 1 MB 不算（保護頁與誤差）
+    let lo = here - stack_size as u64 + (1 << 20);
+    MAIN_HEAP.lo.store(lo, Ordering::Relaxed);
+    MAIN_HEAP.size.store(here + 4096 - lo, Ordering::Relaxed);
+}
+
+/// 停用主執行緒堆積的內嵌配置（Lean 執行期模式：物件改由 Lean 的配置器配置）。
+pub fn disable_main_heap() {
+    MAIN_HEAP.size.store(0, Ordering::SeqCst);
+}
+
+/// 本執行緒的空閒串列：主執行緒堆積的執行緒用全域的那一份，其他用 thread-local。
+#[inline(always)]
+fn with_free<R>(g: impl FnOnce(&FreeLists) -> R) -> R {
+    let probe = 0u8;
+    let sp = &probe as *const u8 as u64;
+    if sp.wrapping_sub(MAIN_HEAP.lo.load(Ordering::Relaxed)) < MAIN_HEAP.size.load(Ordering::Relaxed) {
+        g(&MAIN_HEAP.free)
+    } else {
+        // SAFETY: thread-local 在本執行緒存活期間有效，g 不會把參照帶出
+        g(unsafe { &*tls_free() })
+    }
+}
+
+/// 另成一個不內嵌的函式：否則 LLVM 會把 thread-local 的位址計算（`_tlv_get_addr`）提到呼叫端的開頭，
+/// 主執行緒堆積的路徑也照樣付這個成本。
+#[inline(never)]
+#[cold]
+fn tls_free() -> *const FreeLists {
+    FREE.with(|f| f as *const FreeLists)
 }
 
 /// 存活物件數（RC 除錯模式：debug 組建或 `rc-debug` feature）。
@@ -273,10 +333,31 @@ unsafe fn free_obj(o: u64) {
     LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     if total <= SMALL_MAX {
         // 放回本執行緒的空閒串列（在其他執行緒釋放也沒關係：區塊大小由前綴決定）
-        FREE.with(|f| push_free(f, base, total));
+        with_free(|f| push_free(f, base, total));
         return;
     }
     dealloc(base, Layout::from_size_align(total, 8).expect("layout"));
+}
+
+/// 空閒串列空了：向系統要一塊 `CHUNK` 位元組，切成這個大小類別的區塊（v1.35）。回傳第一塊，其餘放進串列。
+/// 同類別的物件連續放在一起（區域性較好，和 Lean 的配置器一樣），也讓 JIT 的內嵌配置較常命中。
+/// 小區塊永遠不還給系統（與原本的空閒串列相同）。
+#[cold]
+#[inline(never)]
+unsafe fn refill(f: &FreeLists, cls: usize, total: usize) -> *mut u8 {
+    const CHUNK: usize = 16 * 1024;
+    let n = if cfg!(any(debug_assertions, feature = "rc-debug")) { 1 } else { CHUNK / total };
+    let chunk = alloc(Layout::from_size_align(total * n, 16).expect("layout"));
+    if chunk.is_null() {
+        return chunk;
+    }
+    // 由後往前放進串列，取用順序就是位址遞增
+    for k in (1..n).rev() {
+        let b = chunk.add(k * total);
+        ((b as usize + PREFIX) as *mut usize).write(f[cls].get());
+        f[cls].set(b as usize);
+    }
+    chunk
 }
 
 type FreeLists = [std::cell::Cell<usize>; SMALL_MAX / 8 + 1];
@@ -421,7 +502,7 @@ unsafe fn release(root: u64) {
         free_obj(root);
         return;
     }
-    FREE.with(|f| release_from(f, root));
+    with_free(|f| release_from(f, root));
 }
 
 unsafe fn release_from(f: &FreeLists, root: u64) {
@@ -676,13 +757,22 @@ pub fn apply_vec(f: u64, args: &[u64]) -> u64 {
             heap.resize(total, 0);
             &mut heap
         };
-        for (i, slot) in all.iter_mut().enumerate().take(nfixed) {
-            let a = rd(f, 24 + 8 * i as u64);
-            rt_inc(a, 1);
-            *slot = a;
+        if (f as *const i32).read() == 1 {
+            // 閉包是唯一引用（v1.35，同 lean.h 的 lean_apply）：固定參數的引用直接移交，只釋放閉包本身
+            //（原本對每個固定參數 inc 一次、釋放閉包時再 dec 一次，都是原子操作）
+            for (i, slot) in all.iter_mut().enumerate().take(nfixed) {
+                *slot = rd(f, 24 + 8 * i as u64);
+            }
+            free_obj(f);
+        } else {
+            for (i, slot) in all.iter_mut().enumerate().take(nfixed) {
+                let a = rd(f, 24 + 8 * i as u64);
+                rt_inc(a, 1);
+                *slot = a;
+            }
+            rt_dec(f);
         }
         all[nfixed..].copy_from_slice(args);
-        rt_dec(f);
         if total == arity {
             call_fn(fun, all)
         } else if total < arity {
