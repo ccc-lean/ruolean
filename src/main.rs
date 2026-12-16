@@ -513,6 +513,7 @@ fn run_entry(args: &[String]) -> AnyResult {
             ns(2)
         );
         eprintln!("[timing]   其中降階 {:?}", std::time::Duration::from_nanos(ruolean::lower::LAZY_BUILD_NS.load(std::sync::atomic::Ordering::Relaxed)));
+        eprintln!("[timing]   內嵌的呼叫 {} 處", ruolean::lower::INLINED.load(std::sync::atomic::Ordering::Relaxed));
     }
     if is_io {
         // IO 入口：執行期錯誤轉成 Lean 的 IO 錯誤結果

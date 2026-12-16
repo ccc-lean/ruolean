@@ -53,6 +53,8 @@ pub struct Program {
     info_memo: std::sync::Mutex<HashMap<Name, std::sync::Arc<DeclInfo>>>,
     /// 宣告的參數數目（見 [`Program::arity`]；只為了這個不保留解碼後的整個宣告）
     arity_memo: std::sync::Mutex<HashMap<Name, usize>>,
+    /// 宣告是否夠小、可以內嵌到呼叫端（見 [`Program::inlinable`]，v1.38）
+    inline_memo: std::sync::Mutex<HashMap<Name, bool>>,
 }
 
 /// 可達性走訪需要的宣告資訊（v1.30）：冷啟動時走訪約 20 萬個宣告，若把解碼後的 IR 都留在
@@ -576,6 +578,19 @@ impl Program {
     }
 
     /// 宣告的參數數目（不保留解碼後的宣告）。
+    /// 函式本體是否小到可以內嵌到呼叫端（v1.38）：有參數、有 IR 本體、節點數不超過 `inline_max_nodes()`。
+    pub fn inlinable(&self, n: &Name) -> bool {
+        if let Some(k) = self.inline_memo.lock().unwrap().get(n) {
+            return *k;
+        }
+        let k = match self.decl_for_lowering(n) {
+            Ok(Some(d)) => !d.params.is_empty() && matches!(&d.kind, DeclKind::Fn(b) if body_size(b, inline_max_nodes()) <= inline_max_nodes()),
+            _ => false,
+        };
+        self.inline_memo.lock().unwrap().insert(n.clone(), k);
+        k
+    }
+
     pub fn arity(&self, n: &Name) -> Option<usize> {
         if let Some(k) = self.arity_memo.lock().unwrap().get(n) {
             return Some(*k);
@@ -878,7 +893,55 @@ const AP_FAST_FIXED: usize = 3;
 
 /// 影響產生的機器碼的開關（機器碼快取的鍵要包含它們）。
 pub fn codegen_switches() -> String {
-    format!("ap_fast={}", ap_fast_enabled())
+    format!("ap_fast={} inline={} inline_max={}", ap_fast_enabled(), inline_enabled(), inline_max_nodes())
+}
+
+/// 內嵌的函式本體最多幾個 IR 節點（v1.38）；`RUOLEAN_INLINE_MAX` 可調整。
+fn inline_max_nodes() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("RUOLEAN_INLINE_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(24))
+}
+
+/// 是否把小函式內嵌到呼叫端（v1.38）：`RUOLEAN_INLINE=0` 關閉；最佳化等級 `none`（JIT 工具鏈的預設，
+/// 冷啟動要編譯 6 萬個函式）也不做，編譯時間優先。
+fn inline_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RUOLEAN_INLINE").as_deref() != Ok("0") && opt_level() != "none")
+}
+
+/// 函式本體的 IR 節點數（超過 `limit` 就提早停止）。
+fn body_size(b: &FnBody, limit: usize) -> usize {
+    let mut n = 0;
+    let mut stack = vec![b];
+    while let Some(b) = stack.pop() {
+        n += 1;
+        if n > limit {
+            return n;
+        }
+        match b {
+            FnBody::VDecl { b, .. }
+            | FnBody::Set { b, .. }
+            | FnBody::SetTag { b, .. }
+            | FnBody::USet { b, .. }
+            | FnBody::SSet { b, .. }
+            | FnBody::Inc { b, .. }
+            | FnBody::Dec { b, .. }
+            | FnBody::Del { b, .. } => stack.push(b),
+            FnBody::JDecl { v, b, .. } => {
+                stack.push(v);
+                stack.push(b);
+            }
+            FnBody::Case { alts, .. } => {
+                for a in alts {
+                    stack.push(match a {
+                        Alt::Ctor(_, b) | Alt::Default(b) => b,
+                    });
+                }
+            }
+            FnBody::Ret(_) | FnBody::Jmp(..) | FnBody::Unreachable => {}
+        }
+    }
+    n
 }
 
 /// `RUOLEAN_AP_FAST=0` 關閉 `ap` 的快速路徑（比較用）。
@@ -1581,6 +1644,10 @@ struct Lower<'a, 'b> {
     case_blocks: HashMap<usize, Block>,
     /// IR 變數編號 → Cranelift Variable（0.138 的 declare_var 自行配置索引）
     vmap: HashMap<VarId, Variable>,
+    /// 是否可以對小函式產生之後要內嵌的直接呼叫（v1.38）
+    inline: bool,
+    /// 要內嵌的呼叫目標：FuncId 的編號 → 宣告名稱
+    inline_calls: HashMap<u32, Name>,
 }
 
 impl<'a, 'b> Lower<'a, 'b> {
@@ -2429,6 +2496,13 @@ impl<'a, 'b> Lower<'a, 'b> {
                         return Ok(self.arr_fast(op, borrowed, &vals, id));
                     }
                 }
+                // 小函式：產生直接呼叫，函式降階完再由 `inline_calls` 內嵌（惰性編譯時也不經過位址槽）
+                if self.inline && *c != self.self_name && self.module.decls.get_function_decl(id).name.as_deref() == Some(&format!("fn:{c}")) && self.sh.prog.inlinable(c) {
+                    self.inline_calls.insert(id.as_u32(), c.clone());
+                    let r = self.fref(id);
+                    let inst = self.fb.ins().call(r, &vals);
+                    return self.fb.inst_results(inst).first().copied().ok_or_else(|| format!("{c}: 沒有回傳值"));
+                }
                 // 常數（無參數）呼叫的是取值函式，參數為空，正好符合
                 self.call_id(id, &vals).ok_or_else(|| format!("{c}: 沒有回傳值"))?
             }
@@ -2571,7 +2645,7 @@ fn define_body(
     Ok(())
 }
 
-/// 把一個函式本體降階成 `ctx.func` 中的 Cranelift IR。
+/// 把一個函式本體降階成 `ctx.func` 中的 Cranelift IR；小函式的呼叫內嵌到這裡（v1.38）。
 #[allow(clippy::too_many_arguments)]
 fn build_body(
     module: Env,
@@ -2584,6 +2658,38 @@ fn build_body(
     body: &FnBody,
     is_const: bool,
 ) -> Result<(), String> {
+    let inline = inline_enabled();
+    let calls = lower_body(module, ctx, fbctx, sh, name, params, result, body, is_const, inline)?;
+    if calls.is_empty() {
+        return Ok(());
+    }
+    match inline_calls(module, ctx, sh, &calls) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // 內嵌失敗（例如被呼叫的函式降階失敗）：改成一般的呼叫重新降階
+            if std::env::var_os("RUOLEAN_INLINE_DEBUG").is_some() {
+                eprintln!("內嵌失敗（{name}）: {e}");
+            }
+            ctx.clear();
+            lower_body(module, ctx, fbctx, sh, name, params, result, body, is_const, false).map(|_| ())
+        }
+    }
+}
+
+/// 降階一個函式本體；回傳要內嵌的直接呼叫目標（`inline` 為 false 時一定是空的）。
+#[allow(clippy::too_many_arguments)]
+fn lower_body(
+    module: Env,
+    ctx: &mut Context,
+    fbctx: &mut FunctionBuilderContext,
+    sh: &Shared,
+    name: &Name,
+    params: &[Param],
+    result: &IrType,
+    body: &FnBody,
+    is_const: bool,
+    inline: bool,
+) -> Result<HashMap<u32, Name>, String> {
     ctx.func.signature = signature_cc(module.isa.default_call_conv(), params, result)?;
     let fb = FunctionBuilder::new(&mut ctx.func, fbctx);
     let mut l = Lower {
@@ -2599,11 +2705,81 @@ fn build_body(
         jps: HashMap::new(),
         case_blocks: HashMap::new(),
         vmap: HashMap::new(),
+        inline,
+        inline_calls: HashMap::new(),
     };
     l.run(body).map_err(|e| format!("{name}: {e}"))?;
+    let calls = std::mem::take(&mut l.inline_calls);
     l.fb.finalize(module.isa.frontend_config());
+    Ok(calls)
+}
+
+thread_local! {
+    /// 被內嵌函式的 Cranelift IR（以編譯代數與 FuncId 為鍵；同一執行緒的後續函式共用）
+    static INLINE_BODIES: std::cell::RefCell<(usize, HashMap<u32, std::rc::Rc<cranelift_codegen::ir::Function>>)> =
+        std::cell::RefCell::new((usize::MAX, HashMap::new()));
+}
+
+/// 把 `ctx.func` 中對 `calls` 的直接呼叫內嵌（一層：被內嵌函式自己的呼叫不再內嵌）。
+fn inline_calls(module: Env, ctx: &mut Context, sh: &Shared, calls: &HashMap<u32, Name>) -> Result<(), String> {
+    // 先準備好所有被呼叫函式的 IR
+    let mut bodies: HashMap<u32, std::rc::Rc<cranelift_codegen::ir::Function>> = HashMap::new();
+    INLINE_BODIES.with(|c| -> Result<(), String> {
+        let mut c = c.borrow_mut();
+        if c.0 != sh.gen || c.1.len() > 20_000 {
+            *c = (sh.gen, HashMap::new());
+        }
+        for (&k, n) in calls {
+            if let Some(f) = c.1.get(&k) {
+                bodies.insert(k, f.clone());
+                continue;
+            }
+            let d = sh.prog.decl_for_lowering(n)?.ok_or_else(|| format!("找不到 IR 宣告: {n}"))?;
+            let DeclKind::Fn(body) = &d.kind else { return Err(format!("{n} 不是函式")) };
+            let mut cctx = Context::new();
+            let mut fbc = FunctionBuilderContext::new();
+            lower_body(module, &mut cctx, &mut fbc, sh, n, &d.params, &d.result, body, false, false)?;
+            let f = std::rc::Rc::new(cctx.func);
+            c.1.insert(k, f.clone());
+            bodies.insert(k, f);
+        }
+        Ok(())
+    })?;
+    struct Inliner<'x> {
+        bodies: &'x HashMap<u32, std::rc::Rc<cranelift_codegen::ir::Function>>,
+        done: usize,
+    }
+    impl cranelift_codegen::inline::Inline for Inliner<'_> {
+        fn inline(
+            &mut self,
+            caller: &cranelift_codegen::ir::Function,
+            _inst: cranelift_codegen::ir::Inst,
+            _op: cranelift_codegen::ir::Opcode,
+            callee: FuncRef,
+            _args: &[Value],
+        ) -> cranelift_codegen::inline::InlineCommand<'_> {
+            use cranelift_codegen::inline::InlineCommand;
+            let cranelift_codegen::ir::ExternalName::User(r) = &caller.dfg.ext_funcs[callee].name else {
+                return InlineCommand::KeepCall;
+            };
+            let idx = caller.params.user_named_funcs()[*r].index;
+            match self.bodies.get(&idx) {
+                Some(f) => {
+                    self.done += 1;
+                    InlineCommand::Inline { callee: std::borrow::Cow::Borrowed(&**f), visit_callee: false }
+                }
+                None => InlineCommand::KeepCall,
+            }
+        }
+    }
+    let mut inl = Inliner { bodies: &bodies, done: 0 };
+    ctx.inline(&mut inl).map_err(|e| format!("{e:?}"))?;
+    INLINED.fetch_add(inl.done, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
+
+/// 內嵌過的呼叫數（`RUOLEAN_TIMING`）。
+pub static INLINED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// `initialize` 常數的本體：以世界參數呼叫初始化函式，取出 IO 結果的值（錯誤則設定執行期錯誤）。
 fn define_init_body(
@@ -3543,7 +3719,7 @@ pub fn check_lowering(prog: &Program, names: &[Name]) -> Vec<(Name, String)> {
         }
     }
     let no_arrs = HashMap::new();
-    let shared = Shared { prog, fns: &fns, rts: &rts, arrs: &no_arrs, lazy: None, gen: usize::MAX };
+    let shared = Shared { prog, fns: &fns, rts: &rts, arrs: &no_arrs, lazy: None, gen: COMPILE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) };
     let mut ctx = module.make_context();
     let mut fbctx = FunctionBuilderContext::new();
     for (n, bid, getter) in &bodies {

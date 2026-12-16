@@ -26,7 +26,7 @@
 | v1.35 ✅（gpt 未達標） | 配置器內嵌 | JIT 的程式碼直接從空閒串列配置／釋放小物件（每條執行緒一個執行期結構的指標，不必每次呼叫 `_tlv_get_addr`）；`Float`／`UInt64` 裝箱走這條快速路徑 | milpdemo 14.7 s → ≤ 11 s、gpt 訓練 ≤ 2.5 倍原生 |
 | v1.36 ✅（效益小於預期） | 非原子引用計數 | 照 lean.h 的做法：rc > 0 是只有一條執行緒能碰到的物件，inc／dec 用一般的讀寫；rc < 0 是跨執行緒的物件，才用原子操作；rc = 0 是永久物件。物件交給別的執行緒時（`Task.spawn`／`IO.asTask`／`Task.map`／`bind` 的閉包與參數、`IO.Ref`／`Mutex` 的內容、GUI 回呼）先整棵標成跨執行緒（`lean_mark_mt`）。JIT 的 `emit_inc`／`emit_dec` 與執行期的 `rt_inc`／`drop_ref` 依符號分兩條路 | milpdemo ≤ 11 s；gpt 至少再快 15%；v1.11 的並行測試、leangui、leanai 的 TLS 伺服器與 `leanai-check.sh` 全過 |
 | v1.37 ✅ | 閉包呼叫的快速路徑 | JIT 對 `ap f a₁…aₙ`（n ≤ 4）直接產生檢查：是閉包、固定參數 + n 剛好等於 arity，就從閉包讀出固定參數並間接呼叫函式指標（唯一引用時移交、否則 inc），不進 `rt_apply`／`apply_vec`／`call_fn`；其他情況才走原本的路 | gpt 取樣中 `apply_vec`＋`rt_apply`＋`call_fn`（v1.35 合計約 17%）降到 5% 以下 |
-| v1.38 | 函式內嵌 | 用 Cranelift 0.138 的 `Context::inline`（`cranelift_codegen::inline::Inline`）把小函式內嵌到呼叫端：`_boxed` 轉接函式、`_redArg`、`_lam_n`，以及 IR 指令數少於門檻的函式。小函式的 CLIF 在降階時保留一份；機器碼快取的鍵加上被內嵌函式的雜湊；惰性編譯時被呼叫端還沒降階就先降階 | gpt 訓練 ≤ 2.5 倍原生（v1.35 的目標）；冷啟動峰值不超過 v1.35 的 2.25 GB 加 10% |
+| v1.38 ✅（gpt 約 2.7 倍，未達 2.5 倍） | 函式內嵌 | 用 Cranelift 0.138 的 `Context::inline`（`cranelift_codegen::inline::Inline`）把小函式內嵌到呼叫端：`_boxed` 轉接函式、`_redArg`、`_lam_n`，以及 IR 指令數少於門檻的函式。小函式的 CLIF 在降階時保留一份；機器碼快取的鍵加上被內嵌函式的雜湊；惰性編譯時被呼叫端還沒降階就先降階 | gpt 訓練 ≤ 2.5 倍原生（v1.35 的目標）；冷啟動峰值不超過 v1.35 的 2.25 GB 加 10% |
 | v1.39 | 多個 ruolean 行程同時執行 | Lake 平行建置或 `lake exe --jit` 會同時啟動多個 ruolean：機器碼快取與 FFI 快取的寫入加上檔案鎖（現在只靠原子 rename，兩個行程會重複編譯、後寫的覆蓋先寫的）；暖啟動的機器碼快取改成唯讀 mmap，讓多個行程共用同一份實體記憶體。lake-plus 排入 `lake exe --jit` 後，再做端對端驗收 | 4 個行程同時冷啟動不會損壞快取、只編譯一次；兩個行程同時暖啟動時，合計 RSS 比兩倍單一行程少 30% 以上 |
 | 隨時插隊 | 跟進新版 Lean | 新的 Lean 版本（4.38…）一發佈就升級預設工具鏈，舊版只保留到 4.36；`leanai-check.sh` 與全部測試在新版通過 | 新版發佈後一週內完成 |
 | 之後 | Mathlib、Linux | Mathlib 的建置與比對（v1.14 已能解碼）；Linux 由其他工作階段處理 | — |
@@ -53,6 +53,25 @@
 ruolean 一律使用原子操作，這是影響最廣的一項，所以先做（v1.36）。
 
 ## 里程碑
+
+### v1.38 — 函式內嵌 ✅（2026-12-16 完成；gpt 約 2.7 倍原生，未達成 ≤ 2.5 倍）
+
+- [x] 用 Cranelift 0.138 的 `Context::inline` 把小函式內嵌到呼叫端：被呼叫的是一般的 Lean 函式（`fn:` 宣告，不含 extern、
+  原生覆寫、常數與自己）、有參數、IR 本體不超過 24 個節點（`RUOLEAN_INLINE_MAX` 可調）。降階時對它們產生直接呼叫
+  （惰性編譯時也不經過位址槽），函式降階完再內嵌；被內嵌函式自己的呼叫不再內嵌（一層）。
+- [x] 被內嵌函式的 Cranelift IR 以「編譯代數＋FuncId」快取在各編譯執行緒；內嵌失敗時改用一般呼叫重新降階。
+  `check_lowering` 每批也用新的代數（否則不同模組的 FuncId 會拿到別的函式本體）。
+- [x] 只在最佳化等級不是 `none` 時做（JIT 工具鏈預設 `none`，冷啟動編譯時間優先）；`RUOLEAN_INLINE=0` 關閉。
+  機器碼快取的鍵包含這些開關。`RUOLEAN_TIMING` 印出內嵌的呼叫數。
+- 結果（這段時間機器常進入睡眠，牆上時間不可信，以 user time 與 cycles 為準）：
+  - 驗證：`cargo test` 全過；差分與 run 測試在 `RUOLEAN_LEAN_RUNTIME=1`／`RUOLEAN_LAZY=0`／`RUOLEAN_INLINE_ALLOC=0`／`RUOLEAN_INLINE=0` 下全過；
+    多 Task 壓力程式與原生相同；前端產物與訊息相同（冷啟動峰值 2.39 GB）；`leanai-check.sh run ffi exe` 33 項通過。
+  - gpt 訓練 1500 步：cycles 2240 億 → 1716 億（−23%）、user 59.5 → 44.9 s；指令數只少約 5%，省下的主要是呼叫與分支。
+    原生 640 億 cycles、user 17.3 s，**JIT 約 2.7 倍**（v1.35 是 3.7 倍）。門檻 12／24／40 的 cycles 為 1770／1716／1723 億，
+    取 24。模型檔與 v1.37 逐位元組相同。
+  - milpdemo：幾乎不變（熱點是 Rust 實作的 extern 與配置，不是小函式呼叫）。
+- [ ] 後續：要到 2.5 倍以下，可能還要 (1) 去掉物件的 8 位元組大小前綴（見 v1.36），(2) 對 `Array.ofFn` 這類「每個元素呼叫一次閉包」的
+  迴圈做特化（閉包的目標在編譯時已知時直接呼叫）。
 
 ### v1.37 — 閉包呼叫的快速路徑 ✅（2026-12-16 完成）
 
