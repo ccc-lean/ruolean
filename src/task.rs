@@ -1,7 +1,7 @@
 //! Lean 的 Task API 與相關 IO 原語（`BaseIO.asTask`、`Task.get`、`IO.wait`、`IO.sleep` …）。
 //!
 //! 每個非同步 Task 以一條作業系統執行緒執行（不實作 Lean 的執行緒池與優先度排程；
-//! `.dedicated` 與其他優先度一視同仁）。引用計數是原子的，物件可跨執行緒共享。
+//! `.dedicated` 與其他優先度一視同仁）。帶到 Task 執行緒的物件先標成跨執行緒物件（引用計數改用原子操作，v1.36）。
 //!
 //! 4.36 的呼叫慣例：`BaseIO α` 編譯後直接回傳值；`IO α`/`EIO ε α` 回傳 `EST.Out`
 //!（ctor 0 = ok [值]，ctor 1 = error [錯誤]）。`◾`（型別等無關參數）與世界狀態照樣佔一個參數位置。
@@ -19,8 +19,12 @@ thread_local! {
 /// Task 執行緒的堆疊大小（非尾遞迴的 Lean 函式可能很深）。
 const STACK: usize = 256 * 1024 * 1024;
 
-/// 在新執行緒執行 `work`，其結果成為新 Task 的值。回傳 Task（引用計數 1，歸呼叫端）。
-pub(crate) fn spawn_task(work: impl FnOnce() -> u64 + Send + 'static) -> u64 {
+/// 在新執行緒執行 `work`，其結果成為新 Task 的值。回傳 Task（一個引用，歸呼叫端）。
+/// `shared`：`work` 帶到新執行緒的 Lean 物件，先標成跨執行緒物件（v1.36）。
+pub(crate) fn spawn_task(shared: &[u64], work: impl FnOnce() -> u64 + Send + 'static) -> u64 {
+    for &o in shared {
+        crate::rt::mark_mt(o);
+    }
     unsafe {
         let t = alloc_task(None);
         rt_inc(t, 1); // 執行緒持有一個引用，完成後放掉
@@ -64,7 +68,7 @@ pub(crate) extern "C" fn task_pure(_a: u64, v: u64) -> u64 {
 
 /// `Task.spawn (fn : Unit → α) (prio)`
 pub(crate) extern "C" fn task_spawn(_a: u64, f: u64, _prio: u64) -> u64 {
-    spawn_task(move || apply_vec(f, &[box_nat(0)]))
+    spawn_task(&[f], move || apply_vec(f, &[box_nat(0)]))
 }
 
 /// `Task.get`（lean_task_get_own：擁有 Task）
@@ -74,22 +78,22 @@ pub(crate) extern "C" fn task_get(_a: u64, t: u64) -> u64 {
 
 /// `Task.map (f : α → β) (x : Task α) (prio) (sync)`
 pub(crate) extern "C" fn task_map(_a: u64, _b: u64, f: u64, t: u64, _prio: u64, _sync: u8) -> u64 {
-    spawn_task(move || unsafe { apply_vec(f, &[get_own(t)]) })
+    spawn_task(&[f, t], move || unsafe { apply_vec(f, &[get_own(t)]) })
 }
 
 /// `Task.bind (x : Task α) (f : α → Task β) (prio) (sync)`
 pub(crate) extern "C" fn task_bind(_a: u64, _b: u64, t: u64, f: u64, _prio: u64, _sync: u8) -> u64 {
-    spawn_task(move || unsafe { get_own(apply_vec(f, &[get_own(t)])) })
+    spawn_task(&[f, t], move || unsafe { get_own(apply_vec(f, &[get_own(t)])) })
 }
 
 /// `BaseIO.asTask (act : BaseIO α) (prio)`
 pub(crate) extern "C" fn base_io_as_task(_a: u64, act: u64, _prio: u64, _w: u64) -> u64 {
-    spawn_task(move || apply_vec(act, &[box_nat(0)]))
+    spawn_task(&[act], move || apply_vec(act, &[box_nat(0)]))
 }
 
 /// `IO.asTask (act : IO α) (prio) : BaseIO (Task (Except IO.Error α))`
 pub(crate) extern "C" fn io_as_task(_a: u64, act: u64, _prio: u64, _w: u64) -> u64 {
-    spawn_task(move || unsafe { out_to_except(io_run(act)) })
+    spawn_task(&[act], move || unsafe { out_to_except(io_run(act)) })
 }
 
 /// `EIO.asTask (act : EIO ε α) (prio) : BaseIO (Task (Except ε α))`
@@ -105,12 +109,12 @@ fn io_run(act: u64) -> u64 {
 
 /// `BaseIO.mapTask (f : α → BaseIO β) (t : Task α) (prio) (sync)`
 pub(crate) extern "C" fn base_io_map_task(_a: u64, _b: u64, f: u64, t: u64, _prio: u64, _sync: u8, _w: u64) -> u64 {
-    spawn_task(move || unsafe { apply_vec(f, &[get_own(t), box_nat(0)]) })
+    spawn_task(&[f, t], move || unsafe { apply_vec(f, &[get_own(t), box_nat(0)]) })
 }
 
 /// `BaseIO.bindTask (t : Task α) (f : α → BaseIO (Task β)) (prio) (sync)`
 pub(crate) extern "C" fn base_io_bind_task(_a: u64, _b: u64, t: u64, f: u64, _prio: u64, _sync: u8, _w: u64) -> u64 {
-    spawn_task(move || unsafe { get_own(apply_vec(f, &[get_own(t), box_nat(0)])) })
+    spawn_task(&[f, t], move || unsafe { get_own(apply_vec(f, &[get_own(t), box_nat(0)])) })
 }
 
 /// `IO.wait (t : Task α) : BaseIO α`

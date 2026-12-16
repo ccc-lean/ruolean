@@ -15,7 +15,7 @@ use crate::name::Name;
 use crate::olean::Olean;
 use crate::rt;
 use cranelift_codegen::ir::{ BlockArg,
-    condcodes::{FloatCC, IntCC}, types, AbiParam, AtomicRmwOp, Block, FuncRef, InstBuilder, MemFlagsData, Signature,
+    condcodes::{FloatCC, IntCC}, types, AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, Signature,
     StackSlotData, StackSlotKind, Type, Value,
 };
 use cranelift_codegen::settings::{self, Configurable};
@@ -1721,7 +1721,8 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.fb.ins().return_(&[d]);
     }
 
-    /// 內嵌的 inc：純量跳過；持久物件（rc = 0）不變；否則直接加到計數上。
+    /// 內嵌的 inc（同 lean.h，v1.36）：純量跳過；rc > 0（單執行緒物件）一般的加法；
+    /// rc < 0（跨執行緒物件）交給執行期做原子操作；rc = 0（永久物件）不變。
     fn emit_inc(&mut self, v: Value, n: u64) {
         let cont = self.fb.create_block();
         let chk = self.fb.create_block();
@@ -1734,7 +1735,6 @@ impl<'a, 'b> Lower<'a, 'b> {
         let nonpos = self.fb.create_block();
         let mt = self.fb.create_block();
         self.fb.ins().brif(pos, upd, &[], nonpos, &[]);
-        // rc < 0：Lean 的多執行緒物件（Lean 執行期模式）→ 交給執行期；rc == 0：永久物件
         self.fb.switch_to_block(nonpos);
         let neg = self.fb.ins().icmp_imm_s(IntCC::SignedLessThan, rc, 0);
         self.fb.ins().brif(neg, mt, &[], cont, &[]);
@@ -1743,22 +1743,22 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.rt("inc", &[v, k]);
         self.fb.ins().jump(cont, &[]);
         self.fb.switch_to_block(upd);
-        // 原子加：物件可能同時被 Task 執行緒持有（與 rt_inc 相同的語意）
-        let k = self.fb.ins().iconst(types::I32, n as i64);
-        self.fb.ins().atomic_rmw(types::I32, MemFlagsData::trusted(), AtomicRmwOp::Add, v, k);
+        let nrc = self.fb.ins().iadd_imm_s(rc, n as i64);
+        self.fb.ins().store(MemFlagsData::trusted(), nrc, v, 0);
         self.fb.ins().jump(cont, &[]);
         self.fb.switch_to_block(cont);
     }
 
-    /// 內嵌的 dec（與 rt_dec 相同的語意）：rc == 1 交給執行期釋放；rc > 1 原子減一，
-    /// 若減之前已被其他執行緒減到 1（我們是最後一個）也交給執行期；純量與持久物件不動。
+    /// 內嵌的 dec（同 lean.h，v1.36）：rc > 1 一般的減法；rc == 1 是最後一個引用，交給執行期釋放；
+    /// rc < 0（跨執行緒物件）交給執行期做原子操作；純量與永久物件（rc = 0）不動。
     fn emit_dec(&mut self, v: Value) {
         let cont = self.fb.create_block();
         let chk = self.fb.create_block();
         let c2 = self.fb.create_block();
         let dec1 = self.fb.create_block();
-        let slow = self.fb.create_block();
+        let c3 = self.fb.create_block();
         let last = self.fb.create_block();
+        let mt = self.fb.create_block();
         let low = self.fb.ins().band_imm_s(v, 1);
         self.fb.ins().brif(low, cont, &[], chk, &[]);
         self.fb.switch_to_block(chk);
@@ -1766,18 +1766,19 @@ impl<'a, 'b> Lower<'a, 'b> {
         let gt1 = self.fb.ins().icmp_imm_s(IntCC::SignedGreaterThan, rc, 1);
         self.fb.ins().brif(gt1, dec1, &[], c2, &[]);
         self.fb.switch_to_block(dec1);
-        let m1 = self.fb.ins().iconst(types::I32, 1);
-        let old = self.fb.ins().atomic_rmw(types::I32, MemFlagsData::trusted(), AtomicRmwOp::Sub, v, m1);
-        let was1 = self.fb.ins().icmp_imm_s(IntCC::Equal, old, 1);
-        self.fb.ins().brif(was1, last, &[], cont, &[]);
+        let nrc = self.fb.ins().iadd_imm_s(rc, -1);
+        self.fb.ins().store(MemFlagsData::trusted(), nrc, v, 0);
+        self.fb.ins().jump(cont, &[]);
+        self.fb.switch_to_block(c2);
+        let is1 = self.fb.ins().icmp_imm_s(IntCC::Equal, rc, 1);
+        self.fb.ins().brif(is1, last, &[], c3, &[]);
         self.fb.switch_to_block(last);
         self.rt("release", &[v]);
         self.fb.ins().jump(cont, &[]);
-        self.fb.switch_to_block(c2);
-        // rc == 1（最後一個引用）或 rc < 0（Lean 的多執行緒物件）→ 執行期；rc == 0（永久）不動
-        let nz = self.fb.ins().icmp_imm_s(IntCC::NotEqual, rc, 0);
-        self.fb.ins().brif(nz, slow, &[], cont, &[]);
-        self.fb.switch_to_block(slow);
+        self.fb.switch_to_block(c3);
+        let neg = self.fb.ins().icmp_imm_s(IntCC::SignedLessThan, rc, 0);
+        self.fb.ins().brif(neg, mt, &[], cont, &[]);
+        self.fb.switch_to_block(mt);
         self.rt("dec", &[v]);
         self.fb.ins().jump(cont, &[]);
         self.fb.switch_to_block(cont);

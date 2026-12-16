@@ -105,12 +105,19 @@ pub extern "C" fn lean_dec_ref_cold(o: Obj) {
 pub extern "C" fn lean_inc_ref_huge_n(o: Obj, n: usize) {
     rt_inc(o, n as u64)
 }
-/// ruolean 的 RC 一律正數且原子；不改成負數（負數在 ruolean 代表永久物件）。
+/// 同 lean.h（v1.36）：把可達的單執行緒物件改成跨執行緒物件。
 #[no_mangle]
 pub extern "C" fn lean_mark_mt(o: Obj) {
-    if crate::leanmode::enabled() {
-        unsafe { (crate::leanmode::rt().mark_mt)(o) }
-    }
+    mark_mt(o)
+}
+/// inline 的 `lean_inc_ref` 遇到跨執行緒物件（rc < 0）時呼叫。
+#[no_mangle]
+pub extern "C" fn lean_inc_ref_cold(o: Obj) {
+    rt_inc(o, 1)
+}
+#[no_mangle]
+pub extern "C" fn lean_inc_ref_n_cold(o: Obj, n: u32) {
+    rt_inc(o, n as u64)
 }
 #[no_mangle]
 pub extern "C" fn lean_mark_persistent(o: Obj) {
@@ -588,11 +595,31 @@ pub unsafe extern "C" fn lean_thunk_get_core(t: Obj) -> Obj {
     if crate::leanmode::enabled() {
         return (crate::leanmode::rt().thunk_get_core)(t);
     }
-    let c = rd(t, 16);
-    wr(t, 16, 0);
-    let v = apply_vec(c, &[box_nat(0)]);
-    wr(t, 8, v);
-    v
+    if rc_of(t) >= 0 {
+        let c = rd(t, 16);
+        wr(t, 16, 0);
+        let v = apply_vec(c, &[box_nat(0)]);
+        wr(t, 8, v);
+        return v;
+    }
+    // 跨執行緒的 thunk（v1.36）：搶到閉包的執行緒負責計算，其他執行緒等值出現
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let val = &*((t + 8) as *const AtomicU64);
+    let clo = &*((t + 16) as *const AtomicU64);
+    let c = clo.swap(0, Ordering::AcqRel);
+    if c != 0 {
+        let v = apply_vec(c, &[box_nat(0)]);
+        mark_mt(v);
+        val.store(v, Ordering::Release);
+        return v;
+    }
+    loop {
+        let v = val.load(Ordering::Acquire);
+        if v != 0 {
+            return v;
+        }
+        std::thread::yield_now();
+    }
 }
 /// ruolean 的 Task（見 `task.rs`）：等待並回傳借用的結果。
 #[no_mangle]
@@ -607,19 +634,19 @@ pub extern "C" fn lean_task_spawn_core(c: Obj, prio: u32, keep: bool) -> Obj {
     if crate::leanmode::enabled() {
         return unsafe { (crate::leanmode::rt().task_spawn_core)(c, prio, keep) };
     }
-    crate::task::spawn_task(move || apply_vec(c, &[box_nat(0)]))
+    crate::task::spawn_task(&[c], move || apply_vec(c, &[box_nat(0)]))
 }
 #[no_mangle]
 pub extern "C" fn lean_task_map_core(f: Obj, t: Obj, prio: u32, sync: bool, keep: bool) -> Obj {
     if crate::leanmode::enabled() {
         return unsafe { (crate::leanmode::rt().task_map_core)(f, t, prio, sync, keep) };
     }
-    crate::task::spawn_task(move || unsafe { apply_vec(f, &[crate::task::get_own(t)]) })
+    crate::task::spawn_task(&[f, t], move || unsafe { apply_vec(f, &[crate::task::get_own(t)]) })
 }
 #[no_mangle]
 pub extern "C" fn lean_task_bind_core(x: Obj, f: Obj, prio: u32, sync: bool, keep: bool) -> Obj {
     if crate::leanmode::enabled() {
         return unsafe { (crate::leanmode::rt().task_bind_core)(x, f, prio, sync, keep) };
     }
-    crate::task::spawn_task(move || unsafe { crate::task::get_own(apply_vec(f, &[crate::task::get_own(x)])) })
+    crate::task::spawn_task(&[f, x], move || unsafe { crate::task::get_own(apply_vec(f, &[crate::task::get_own(x)])) })
 }

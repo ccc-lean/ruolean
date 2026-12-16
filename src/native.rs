@@ -57,6 +57,9 @@ pub struct CompatVtable {
     pub mk_user_error: extern "C" fn(msg: u64) -> u64,
     /// 把 IO 錯誤結果印到 stderr（借用 r）
     pub io_show_error: extern "C" fn(r: u64),
+    // ── v1.36 ──
+    /// 物件交給其他執行緒之前呼叫（同 lean.h 的 `lean_mark_mt`）
+    pub mark_mt: extern "C" fn(o: u64),
 }
 
 /// 已載入的原生函式庫。
@@ -187,6 +190,7 @@ fn vtable() -> CompatVtable {
         mk_string_bytes: v_mk_string_bytes,
         mk_user_error: v_mk_user_error,
         io_show_error: v_io_show_error,
+        mark_mt: crate::rt::rt_mark_mt,
     }
 }
 

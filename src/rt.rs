@@ -558,28 +558,30 @@ pub extern "C" fn rt_inc(o: u64, n: u64) {
         return;
     }
     unsafe {
-        // 原子 RC：物件可能跨執行緒共享（GUI 派送、背景工作）；rc 0 = 永久物件
-        let a = &*(o as *const AtomicI32);
-        let rc = a.load(Ordering::Relaxed);
+        // 同 lean.h（v1.36）：rc > 0 只有本執行緒碰得到，一般的加法；rc < 0 是跨執行緒物件（計數是負的，
+        // 增加引用 = 原子地減）；rc 0 = 永久物件
+        let rc = rc_of(o);
         if rc > 0 {
-            a.fetch_add(n as i32, Ordering::Relaxed);
+            (o as *mut i32).write(rc + n as i32);
         } else if rc < 0 {
-            // Lean 的多執行緒物件：計數是負的，增加引用 = 減
-            a.fetch_sub(n as i32, Ordering::Relaxed);
+            (*(o as *const AtomicI32)).fetch_sub(n as i32, Ordering::Relaxed);
         }
     }
 }
 
 /// 放掉一個引用；回傳 true 表示這是最後一個引用、呼叫端應釋放物件。
-/// 以 fetch_sub 判斷，兩個執行緒同時放掉時恰好一方負責釋放。
+/// 跨執行緒物件（rc < 0）以原子加法判斷，兩個執行緒同時放掉時恰好一方負責釋放。
 #[inline]
 unsafe fn drop_ref(o: u64) -> bool {
-    let a = &*(o as *const AtomicI32);
-    match a.load(Ordering::Relaxed) {
-        rc if rc <= 0 => false, // 永久物件
-        1 => true,              // 唯一擁有者：其他執行緒不可能同時持有
+    match rc_of(o) {
+        1 => true,
+        rc if rc > 1 => {
+            (o as *mut i32).write(rc - 1);
+            false
+        }
+        0 => false, // 永久物件
         _ => {
-            if a.fetch_sub(1, Ordering::Release) == 1 {
+            if (*(o as *const AtomicI32)).fetch_add(1, Ordering::Release) == -1 {
                 std::sync::atomic::fence(Ordering::Acquire);
                 true
             } else {
@@ -587,6 +589,54 @@ unsafe fn drop_ref(o: u64) -> bool {
             }
         }
     }
+}
+
+/// 把 `o` 可達的單執行緒物件（rc > 0）都改成跨執行緒物件（rc 取負值），之後的 inc／dec 用原子操作
+///（同 lean.h 的 `lean_mark_mt`）。物件交給其他執行緒之前呼叫：此時只有本執行緒碰得到這些物件。
+/// 已是跨執行緒或永久的物件（rc ≤ 0）不再往下走：它們的子物件也已是跨執行緒或永久的。
+pub fn mark_mt(o: u64) {
+    if crate::leanmode::enabled() {
+        return unsafe { (crate::leanmode::rt().mark_mt)(o) };
+    }
+    if o == 0 || is_scalar(o) || unsafe { rc_of(o) } <= 0 {
+        return;
+    }
+    let mut stack = vec![o];
+    while let Some(x) = stack.pop() {
+        unsafe {
+            let rc = rc_of(x);
+            if rc <= 0 {
+                continue;
+            }
+            (x as *mut i32).write(-rc);
+            let mut kid = |k: u64| {
+                if k != 0 && !is_scalar(k) && rc_of(k) > 0 {
+                    stack.push(k);
+                }
+            };
+            let tag = tag_of(x);
+            if tag <= MAX_CTOR_TAG {
+                for i in 0..other_of(x) as u64 {
+                    kid(rd(x, 8 + 8 * i));
+                }
+            } else if tag == TAG_CLOSURE {
+                for i in 0..closure_fixed(x) as u64 {
+                    kid(rd(x, 24 + 8 * i));
+                }
+            } else if tag == TAG_ARRAY {
+                for i in 0..rd(x, 8) {
+                    kid(rd(x, 24 + 8 * i));
+                }
+            } else if tag == TAG_THUNK {
+                kid(rd(x, 8));
+                kid(rd(x, 16));
+            }
+        }
+    }
+}
+
+pub extern "C" fn rt_mark_mt(o: u64) {
+    mark_mt(o)
 }
 
 /// 引用計數已由呼叫端（JIT 的原子減法）降到 0：直接釋放。
@@ -597,30 +647,21 @@ fn lean_mode_dec(o: u64) -> bool {
         return false;
     }
     unsafe {
-        let a = &*(o as *const AtomicI32);
-        let rc = a.load(Ordering::Relaxed);
-        if rc == 0 {
-            return true;
-        }
-        if rc < 0 || rc == 1 {
-            (crate::leanmode::rt().dec_ref_cold)(o);
-        } else if a.fetch_sub(1, Ordering::Release) == 1 {
-            std::sync::atomic::fence(Ordering::Acquire);
-            a.store(1, Ordering::Relaxed);
-            (crate::leanmode::rt().dec_ref_cold)(o);
+        match rc_of(o) {
+            0 => {}
+            rc if rc > 1 => (o as *mut i32).write(rc - 1),
+            _ => (crate::leanmode::rt().dec_ref_cold)(o),
         }
     }
     true
 }
 
+/// JIT 的 dec 遇到 rc == 1（最後一個引用，單執行緒物件）時呼叫：釋放物件。
 pub extern "C" fn rt_release(o: u64) {
     if crate::leanmode::enabled() {
-        // JIT 的原子減法已把計數減到 0：恢復成 1 再交給 Lean
-        unsafe { (*(o as *const AtomicI32)).store(1, Ordering::Relaxed) };
         unsafe { (crate::leanmode::rt().dec_ref_cold)(o) };
         return;
     }
-    std::sync::atomic::fence(Ordering::Acquire);
     unsafe { release(o) }
 }
 
@@ -667,7 +708,8 @@ pub extern "C" fn rt_mark_persistent(o: u64) {
             continue;
         }
         unsafe {
-            if rc_of(x) == 0 {
+            // 跨執行緒物件（rc < 0）不改：其他執行緒可能正以原子操作增減它的計數（同 Lean 的 lean_mark_persistent）
+            if rc_of(x) <= 0 {
                 continue;
             }
             set_rc(x, 0);
@@ -902,10 +944,14 @@ pub struct TaskState {
     pub canceled: std::sync::atomic::AtomicBool,
 }
 
-/// 建立 Task 物件；`value` 為 Some 時是已完成的 Task（`Task.pure`）。引用計數為 1。
+/// 建立 Task 物件；`value` 為 Some 時是已完成的 Task（`Task.pure`）。引用計數為 -1（跨執行緒物件的一個引用）。
 pub unsafe fn alloc_task(value: Option<u64>) -> u64 {
+    // Task 一律是跨執行緒物件（執行緒與呼叫端都持有它）；值也先標成跨執行緒（v1.36）
+    if let Some(v) = value {
+        mark_mt(v);
+    }
     let o = alloc_obj(16);
-    set_hdr(o, 1, 0, 0, TAG_TASK);
+    set_hdr(o, -1, 0, 0, TAG_TASK);
     let st = Box::new(TaskState {
         value: std::sync::Mutex::new(value),
         cv: std::sync::Condvar::new(),
@@ -921,6 +967,8 @@ pub unsafe fn task_state<'a>(t: u64) -> &'a TaskState {
 
 /// 設定 Task 的結果（擁有 v）並喚醒等待者。
 pub unsafe fn task_complete(t: u64, v: u64) {
+    // 結果會被其他執行緒讀取（`Task.get` 回傳借用的值）
+    mark_mt(v);
     let st = task_state(t);
     *st.value.lock().unwrap_or_else(|e| e.into_inner()) = Some(v);
     st.cv.notify_all();

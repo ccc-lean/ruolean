@@ -756,7 +756,7 @@ extern "C" fn arr_get_internal_borrowed(_t: u64, a: u64, i: u64, _p: u64) -> u64
 
 // ───────────────────── IO.Ref（ST.Prim.Ref，4.36） ─────────────────────
 
-/// Ref 的欄位：只有值 @8（單欄位建構子）。所有存取都在主執行緒上（GUI 模型）。
+/// Ref 的欄位：只有值 @8（單欄位建構子）。Ref 被帶到其他執行緒時整棵標成跨執行緒物件（v1.36）。
 extern "C" fn st_prim_mk_ref(_a: u64, _b: u64, v: u64, _w: u64) -> u64 {
     unsafe {
         let c = alloc_ctor(0, 1, 0);
@@ -797,7 +797,14 @@ extern "C" fn st_ref_take(_a: u64, _b: u64, r: u64, _w: u64) -> u64 {
     use std::sync::atomic::Ordering;
     ref_wait(r, |cell, v| cell.compare_exchange(v, 0, Ordering::AcqRel, Ordering::Relaxed).map(|_| v).map_err(|_| ()))
 }
+/// 跨執行緒的 Ref（rc < 0，例如被 Task 的閉包帶走）：放進去的值其他執行緒也會讀到，先標成跨執行緒物件。
+fn ref_publish(r: u64, v: u64) {
+    if unsafe { crate::rt::rc_of(r) } < 0 {
+        crate::rt::mark_mt(v);
+    }
+}
 extern "C" fn st_ref_put(_a: u64, _b: u64, r: u64, v: u64, _w: u64) -> u64 {
+    ref_publish(r, v);
     let old = ref_cell(r).swap(v, std::sync::atomic::Ordering::AcqRel);
     if old != 0 {
         rt_dec(old);
@@ -806,6 +813,7 @@ extern "C" fn st_ref_put(_a: u64, _b: u64, r: u64, v: u64, _w: u64) -> u64 {
 }
 extern "C" fn st_ref_swap(_a: u64, _b: u64, r: u64, v: u64, _w: u64) -> u64 {
     use std::sync::atomic::Ordering;
+    ref_publish(r, v);
     ref_wait(r, |cell, old| cell.compare_exchange(old, v, Ordering::AcqRel, Ordering::Relaxed).map(|_| old).map_err(|_| ()))
 }
 extern "C" fn st_ref_ptr_eq(_a: u64, _b: u64, r1: u64, r2: u64, _w: u64) -> u8 {

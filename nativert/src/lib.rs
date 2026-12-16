@@ -27,6 +27,10 @@ pub struct CompatVtable {
     pub io_take_value: unsafe extern "C" fn(r: u64) -> u64,
     pub io_error: unsafe extern "C" fn(cstr: *const c_char) -> u64,
     pub free_cstring: unsafe extern "C" fn(ptr: *mut c_char),
+    /// v1.5 附加給 leanffi 的 7 個欄位（這裡不用）
+    _v15: [usize; 7],
+    /// v1.36：物件交給其他執行緒之前呼叫（同 lean.h 的 `lean_mark_mt`）
+    pub mark_mt: unsafe extern "C" fn(o: u64),
 }
 
 static mut VT: Option<CompatVtable> = None;
@@ -154,7 +158,8 @@ unsafe extern "C" fn lean_action(ctx: *mut c_void) {
 /// 對應 `leangui_shim.c` 的 `leangui_dispatch_lean`。
 #[no_mangle]
 pub unsafe extern "C" fn leangui_dispatch_lean(act: *mut c_void, _w: u64) -> u64 {
-    // 物件將跨執行緒使用（對應 shim 的 lean_mark_mt；我們的 RC 是原子的）
+    // 物件將跨執行緒使用（對應 shim 的 lean_mark_mt）
+    (vt().mark_mt)(act as u64);
     let rc = leangui_dispatch(lean_action, act);
     if rc != 0 {
         (vt().dec)(act as u64, 1);

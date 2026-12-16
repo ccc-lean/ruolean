@@ -24,7 +24,7 @@
 | v1.33 ✅ | 冷啟動其餘部分 | 模組初始化時惰性編譯的約 4 萬個函式（約 800 MB）：編譯完就丟掉解碼後的 IR；可達性摘要與索引用完即放 | 全部 JIT 冷啟動峰值 < 2.5 GB，暖啟動 < 1.2 GB |
 | v1.34 ✅ | 給 Lake 用的執行介面 | 配合 lake-plus 的 v0.7（`lake exe --jit`）：`ruolean run` 從 Lake 的建置目錄直接找模組與 `main`；專案的 FFI（`extern_lib`）自動用 `leanffi` 建成 dylib 並快取；固定命令列與結束碼的約定，寫成文件 | leanai 的所有執行檔都能以 `lake exe --jit <名稱>` 執行，輸出與原生相同（`leanai-check.sh` 加上這一項） |
 | v1.35 ✅（gpt 未達標） | 配置器內嵌 | JIT 的程式碼直接從空閒串列配置／釋放小物件（每條執行緒一個執行期結構的指標，不必每次呼叫 `_tlv_get_addr`）；`Float`／`UInt64` 裝箱走這條快速路徑 | milpdemo 14.7 s → ≤ 11 s、gpt 訓練 ≤ 2.5 倍原生 |
-| v1.36 | 非原子引用計數 | 照 lean.h 的做法：rc > 0 是只有一條執行緒能碰到的物件，inc／dec 用一般的讀寫；rc < 0 是跨執行緒的物件，才用原子操作；rc = 0 是永久物件。物件交給別的執行緒時（`Task.spawn`／`IO.asTask`／`Task.map`／`bind` 的閉包與參數、`IO.Ref`／`Mutex` 的內容、GUI 回呼）先整棵標成跨執行緒（`lean_mark_mt`）。JIT 的 `emit_inc`／`emit_dec` 與執行期的 `rt_inc`／`drop_ref` 依符號分兩條路 | milpdemo ≤ 11 s；gpt 至少再快 15%；v1.11 的並行測試、leangui、leanai 的 TLS 伺服器與 `leanai-check.sh` 全過 |
+| v1.36 ✅（效益小於預期） | 非原子引用計數 | 照 lean.h 的做法：rc > 0 是只有一條執行緒能碰到的物件，inc／dec 用一般的讀寫；rc < 0 是跨執行緒的物件，才用原子操作；rc = 0 是永久物件。物件交給別的執行緒時（`Task.spawn`／`IO.asTask`／`Task.map`／`bind` 的閉包與參數、`IO.Ref`／`Mutex` 的內容、GUI 回呼）先整棵標成跨執行緒（`lean_mark_mt`）。JIT 的 `emit_inc`／`emit_dec` 與執行期的 `rt_inc`／`drop_ref` 依符號分兩條路 | milpdemo ≤ 11 s；gpt 至少再快 15%；v1.11 的並行測試、leangui、leanai 的 TLS 伺服器與 `leanai-check.sh` 全過 |
 | v1.37 | 閉包呼叫的快速路徑 | JIT 對 `ap f a₁…aₙ`（n ≤ 4）直接產生檢查：是閉包、固定參數 + n 剛好等於 arity，就從閉包讀出固定參數並間接呼叫函式指標（唯一引用時移交、否則 inc），不進 `rt_apply`／`apply_vec`／`call_fn`；其他情況才走原本的路 | gpt 取樣中 `apply_vec`＋`rt_apply`＋`call_fn`（v1.35 合計約 17%）降到 5% 以下 |
 | v1.38 | 函式內嵌 | 用 Cranelift 0.138 的 `Context::inline`（`cranelift_codegen::inline::Inline`）把小函式內嵌到呼叫端：`_boxed` 轉接函式、`_redArg`、`_lam_n`，以及 IR 指令數少於門檻的函式。小函式的 CLIF 在降階時保留一份；機器碼快取的鍵加上被內嵌函式的雜湊；惰性編譯時被呼叫端還沒降階就先降階 | gpt 訓練 ≤ 2.5 倍原生（v1.35 的目標）；冷啟動峰值不超過 v1.35 的 2.25 GB 加 10% |
 | v1.39 | 多個 ruolean 行程同時執行 | Lake 平行建置或 `lake exe --jit` 會同時啟動多個 ruolean：機器碼快取與 FFI 快取的寫入加上檔案鎖（現在只靠原子 rename，兩個行程會重複編譯、後寫的覆蓋先寫的）；暖啟動的機器碼快取改成唯讀 mmap，讓多個行程共用同一份實體記憶體。lake-plus 排入 `lake exe --jit` 後，再做端對端驗收 | 4 個行程同時冷啟動不會損壞快取、只編譯一次；兩個行程同時暖啟動時，合計 RSS 比兩倍單一行程少 30% 以上 |
@@ -54,15 +54,25 @@ ruolean 一律使用原子操作，這是影響最廣的一項，所以先做（
 
 ## 里程碑
 
-### v1.36 — 非原子引用計數（規劃）
+### v1.36 — 非原子引用計數 ✅（2026-12-16 完成；效益小於預期）
 
-- [ ] 引用計數的編碼改成與 lean.h 相同：rc > 0 單執行緒（一般讀寫）、rc < 0 跨執行緒（原子操作）、rc = 0 永久。
-  現在 ruolean 把 rc ≤ 0 都當永久物件，要先把永久物件統一成 0。
-- [ ] `mark_mt`：走訪整棵物件把 rc 改成負值；在 `Task.spawn`／`IO.asTask`／`Task.map`／`Task.bind`、
-  `IO.Ref` 與 `Mutex` 的內容、GUI 主執行緒派送的閉包呼叫。
-- [ ] JIT 的 `emit_inc`／`emit_dec`：rc > 0 走一般的加減（不用 `atomic_rmw`），其他情況呼叫執行期。
-- [ ] Lean 執行期模式（libleanshared）原本就是這種編碼，確認兩邊一致。
-- 驗收：v1.11 的並行測試、`RUOLEAN_RC_DEBUG` 下的差分測試、leangui、`leanai-check.sh` 全過；milpdemo ≤ 11 s。
+- [x] 引用計數的編碼改成與 lean.h 相同：rc > 0 單執行緒（一般讀寫）、rc < 0 跨執行緒（原子操作，計數是負的）、rc = 0 永久。
+  JIT 的 `emit_inc`／`emit_dec` 與執行期的 `rt_inc`／`drop_ref` 依符號分兩條路；`emit_dec` 遇到 rc == 1 直接呼叫 `rt_release`。
+- [x] `mark_mt`：走訪整棵物件把 rc 改成負值（已是跨執行緒或永久的物件不再往下走）。呼叫的地方：
+  Task 的閉包與參數（`Task.spawn`／`map`／`bind`、`IO.asTask`、`BaseIO.mapTask`／`bindTask` 與 lean.h 的 `lean_task_*_core`）、
+  Task 的結果（`task_complete`，Promise 與 uv 的非同步結果也走這裡）、跨執行緒的 Ref 被 `put`／`swap` 進去的值、
+  nativert 的 GUI 派送（`leangui_dispatch_lean`）、`Runtime.markMultiThreaded`。Task 物件一律是跨執行緒物件。
+- [x] 跨執行緒的 thunk：搶到閉包的執行緒計算，其他執行緒等值出現（原本兩個執行緒可能各算一次）。
+- [x] `mark_persistent` 跳過跨執行緒物件（同 Lean）。C 端的相容層（leanffi）補上 `lean_inc_ref_cold`／`lean_inc_ref_n_cold`，
+  `lean_mark_mt` 不再是空函式；函式表（`CompatVtable`）在尾端附加 `mark_mt`。
+- 驗證：`cargo test` 全過；差分與 run 測試在 `RUOLEAN_LEAN_RUNTIME=1`／`RUOLEAN_LAZY=1`／`RUOLEAN_INLINE_ALLOC=0` 下全過；
+  16 個 Task 共享同一個串列與陣列、經由 Ref 傳遞、8 個 Task 同時取同一個 thunk 的壓力程式，JIT（含 Lean 執行期模式）
+  各跑多次都與原生輸出相同；前端（全部 JIT）編譯 Samples.lean 的產物與訊息相同；`leanai-check.sh run ffi exe` 33 項通過。
+- 結果（同一時段交替量測，機器負載高）：milpdemo user time 12.5 → 12.2 s（約 −2%），gpt 訓練 64.6 → 63.2 s（約 −2%），
+  模型檔逐位元組相同。**未達成「milpdemo ≤ 11 s、gpt 再快 15%」**：arm64 上沒有競爭的原子加減（LSE 指令）本來就不貴，
+  釋放物件的成本主要是讀取每個子物件標頭的快取未命中，不是原子操作。
+- [ ] 後續：每個物件前面 8 位元組的大小前綴（建構子的大小其實已在標頭的 `m_cs_sz`）讓裝箱的 Float 從 16 變成 24 位元組，
+  多出的記憶體流量可能才是釋放與配置比原生慢的原因，可列為之後的版本。
 
 ### v1.35 — 配置器內嵌 ✅（2026-12-16 完成；gpt 的目標未達成）
 

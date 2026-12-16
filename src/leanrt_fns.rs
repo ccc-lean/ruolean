@@ -596,6 +596,7 @@ extern "C" fn runtime_forget(a: Obj) -> Obj {
     box_nat(0)
 }
 extern "C" fn runtime_mark_mt(a: Obj) -> Obj {
+    mark_mt(a);
     a
 }
 extern "C" fn runtime_mark_persistent(a: Obj) -> Obj {

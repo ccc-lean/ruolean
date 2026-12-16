@@ -7,9 +7,8 @@
 //!
 //! 相容性前提（ruolean 與 lean.h 相同）：物件標頭（rc:i32, cs_sz:u16, other:u8, tag:u8）、
 //! 裝箱純量、建構子/閉包/陣列/字串的欄位佈局、4.36 的 IO 結果（ctor 0/1 各一個欄位）。
-//! 差異：ruolean 的 RC 一律是正數＋原子操作，因此 `lean_mark_mt` 不把計數改成負數（無作用）；
-//! C 端 inline 的 `lean_inc/dec` 在正數計數上是非原子操作——同一物件若同時被其他執行緒
-//! 增減計數會有競爭（GUI 模型下物件只在主執行緒上被 C 端操作）。
+//! 引用計數的編碼也相同（v1.36）：rc > 0 單執行緒（非原子）、rc < 0 跨執行緒（原子）、rc 0 永久；
+//! 物件交給其他執行緒之前要 `lean_mark_mt`。
 
 // 這些函式只由 C 程式依 lean.h 的約定呼叫
 #![allow(clippy::missing_safety_doc)]
@@ -39,6 +38,7 @@ pub struct CompatVtable {
     pub mk_string_bytes: unsafe extern "C" fn(p: *const u8, len: usize) -> u64,
     pub mk_user_error: unsafe extern "C" fn(msg: u64) -> u64,
     pub io_show_error: unsafe extern "C" fn(r: u64),
+    pub mark_mt: unsafe extern "C" fn(o: u64),
 }
 
 static mut VT: Option<CompatVtable> = None;
@@ -79,9 +79,20 @@ pub unsafe extern "C" fn lean_dec_ref_cold(o: Obj) {
 pub unsafe extern "C" fn lean_inc_ref_huge_n(o: Obj, n: usize) {
     (vt().inc)(o as u64, n as u64)
 }
-/// ruolean 的 RC 本來就是原子的；保持正數計數（負數在 ruolean 代表永久物件）。
+/// inline 的 `lean_inc_ref`／`lean_inc_ref_n` 遇到跨執行緒物件（rc < 0）時呼叫。
 #[no_mangle]
-pub extern "C" fn lean_mark_mt(_o: Obj) {}
+pub unsafe extern "C" fn lean_inc_ref_cold(o: Obj) {
+    (vt().inc)(o as u64, 1)
+}
+#[no_mangle]
+pub unsafe extern "C" fn lean_inc_ref_n_cold(o: Obj, n: u32) {
+    (vt().inc)(o as u64, n as u64)
+}
+/// 同 lean.h：rc > 0 是單執行緒物件、rc < 0 是跨執行緒物件（v1.36 起 ruolean 也是這個編碼）。
+#[no_mangle]
+pub unsafe extern "C" fn lean_mark_mt(o: Obj) {
+    (vt().mark_mt)(o as u64)
+}
 #[no_mangle]
 pub unsafe extern "C" fn lean_mark_persistent(o: Obj) {
     (vt().mark_persistent)(o as u64)
