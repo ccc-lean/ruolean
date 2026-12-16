@@ -49,6 +49,14 @@ scripts/ruolean-sysroot.sh                 # 建立 target/ruolean-sysroot（bin
 LAKE_OVERRIDE_LEAN=1 LEAN_SYSROOT=$PWD/target/ruolean-sysroot lake build
 ```
 
+專案的執行檔若有 `@[extern]` 的 C/Rust 實作，用 `leanffi/` 把它們包成一個 dylib（v1.27）：
+
+```bash
+cd leanffi && RUOLEAN_FFI_GUI=0 RUOLEAN_FFI_C=專案/c/shim.c RUOLEAN_FFI_LIBS=專案/rs/target/release=名稱 \
+  RUOLEAN_FFI_CFLAGS=-I/opt/homebrew/include RUOLEAN_FFI_LINK_ARGS="-framework Security" cargo build --release
+ruolean run --native leanffi/target/release/libruolean_leanffi.dylib .lake/build/lib/lean/Main.olean main 參數…
+```
+
 parser、elaborator、tactic 等 Lean 寫的部分都由 ruolean JIT（v1.18 起惰性編譯：函式第一次被呼叫時才編譯，
 只需要約 19 萬個中的 6 萬個；`RUOLEAN_LAZY=0` 改回啟動時全部平行編譯），
 kernel 與 olean 讀寫呼叫 libleanshared；訊息與寫出的 olean 與原生 `lean` 逐位元組相同。
@@ -100,6 +108,8 @@ Lean 4.37.0-rc2）：
   暖啟動約 0.2–0.3 s（v1.25），接近原生 `lean`，比同一個驅動程式的原生執行檔 `leandriver`（0.75–0.87 s）快。
 - **真實專案 leanai**（v1.26）：以 Lake 透過 ruolean（混合模式）從頭建置 188 個模組，產物與原生建置相同；
   JIT 執行純 Lean 的執行檔，數值程式約慢原生 2.6–4 倍（milpdemo 18 s 對 6.8 s、gpt 訓練 175 s 對 43 s）。
+  需要 FFI 的執行檔（TLS 網頁、資料庫、ffmpeg、Metal 張量）以 `leanffi` 包成 dylib 後 `ruolean run --native`
+  執行，結果與原生相同（v1.27）。`scripts/leanai-check.sh` 重做全部比對。
 - ruolean 的目標不是比原生 `lean` 快，而是**不依賴原生 Lean 編譯器／執行期**。
 
 ## Lean 4.36 的 IR 佈局（與 4.22 的差異）

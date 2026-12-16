@@ -1,6 +1,6 @@
 # ruolean 版本計劃（Roadmap）
 
-> 更新日期：2026-12-16。基於 v1.26（Lean 4.37.0 與 4.36.0，macOS arm64 與 Linux 全綠，Cranelift 0.138，
+> 更新日期：2026-12-16。基於 v1.27（Lean 4.37.0 與 4.36.0，macOS arm64 與 Linux 全綠，Cranelift 0.138，
 > 已能以 JIT 執行 leangui 的 GUI 應用）。細節與背景見 `README.md` 的「版本紀錄」與「未完成的項目」。
 
 ## 現況摘要
@@ -37,6 +37,18 @@
 - [x] 「開啟模組與 import」1.6 s → 約 0.7 s（讀 67 MB 快取、建 41 萬個名稱索引）、
   「索引宣告」1.4–1.7 s → 約 0；暖啟動再省約 2.3 s（同條件下約 9.1 s → 6.8–7 s）。
   冷啟動的 `@[export]` 掃描改成平行，略快或持平。
+
+### v1.27 — leanai 需要 FFI 的執行檔 ✅（2026-12-16 完成）
+
+- [x] 以 `leanffi` 把 leanai 的 C shim 與 Rust 靜態函式庫包成 dylib，`ruolean run --native <dylib>` 執行：
+  TLS 網頁框架（`leanweb_tls.c`＋`libleantls.a`）、資料庫（`leanai_db.c`＋`libleanai_db_rs.a`）、
+  ffmpeg（`leanai_ffmpeg_shim.c`＋Homebrew 的 libav*）、IR 張量後端（`leanai_ir.c`＋Rust JIT＋Metal/MPS）。
+  dbtest（10 項）、dbdemo、`agent --help`、ffmpegtest（44 項）、irnntest、irnndemo 的輸出與結束碼都與原生相同
+  （排除 x264 日誌的位址與計時行）；frozenlake、cartpole 的 human 模式網頁伺服器首頁相同。
+- [x] `leanffi/build.rs` 新增 `RUOLEAN_FFI_CFLAGS`（例如 ffmpeg shim 需要 `-I/opt/homebrew/include`）。
+- [x] **`scripts/leanai-check.sh [build] [run] [ffi]`**：複製 leanai 的 git 檔案到 `target/leanai-check`，
+  做 v1.26 與 v1.27 的全部比對（Lake 建置產物、`lean --run` 腳本、純 Lean 執行檔、FFI 執行檔），
+  依序執行以免記憶體不足。
 
 ### v1.26 — 跑通 leanai：Lake 以 ruolean 建置、執行檔加速 ✅（2026-12-16 完成）
 

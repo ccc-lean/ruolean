@@ -5,6 +5,8 @@
 //! - `RUOLEAN_FFI_LIBS`：額外的靜態函式庫 `目錄=名稱`（冒號分隔）；預設為 leangui 的 Tauri 原生層
 //! - `LEAN_INCLUDE`：`lean.h` 所在目錄；預設為 elan 的 v4.37.0 工具鏈
 //! - `RUOLEAN_FFI_GUI`：設為 0 時不連結 macOS GUI framework / Linux WebKitGTK（非 GUI 專案）
+//! - `RUOLEAN_FFI_CFLAGS`：編譯 C shim 的額外參數（空白分隔），例如 `-I/opt/homebrew/include`
+//! - `RUOLEAN_FFI_LINK_ARGS`：額外的連結參數（空白分隔），例如 `-L/opt/homebrew/lib -lavformat`
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
@@ -18,7 +20,8 @@ fn main() {
     let libs = env::var("RUOLEAN_FFI_LIBS")
         .unwrap_or_else(|_| format!("{leangui}/native/target/release=leangui_native"));
     // RUOLEAN_FFI_LIBS="" 表示不連結其他函式庫
-    for v in ["RUOLEAN_FFI_C", "RUOLEAN_FFI_LIBS", "LEAN_INCLUDE", "RUOLEAN_FFI_GUI", "LEANGUI_DIR"] {
+    let cflags = env::var("RUOLEAN_FFI_CFLAGS").unwrap_or_default();
+    for v in ["RUOLEAN_FFI_C", "RUOLEAN_FFI_LIBS", "LEAN_INCLUDE", "RUOLEAN_FFI_GUI", "LEANGUI_DIR", "RUOLEAN_FFI_CFLAGS"] {
         println!("cargo:rerun-if-env-changed={v}");
     }
 
@@ -33,7 +36,9 @@ fn main() {
             cmd.arg("-mmacosx-version-min=11.0");
         }
         let st = cmd
-            .args(["-O2", "-fPIC", "-c", "-I", &include, src, "-o"])
+            .args(["-O2", "-fPIC", "-c", "-I", &include])
+            .args(cflags.split_whitespace())
+            .args([src, "-o"])
             .arg(&obj)
             .status()
             .expect("執行 cc");

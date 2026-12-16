@@ -1,0 +1,140 @@
+#!/bin/bash
+# leanai 的端對端比對（v1.27）：原生 Lean 與 ruolean 的結果要相同。
+#
+#   scripts/leanai-check.sh [build] [run] [ffi]      （預設三項都做）
+#
+#   build：Lake 以 ruolean（混合模式）從頭建置 leanai，產物與原生建置逐檔比較
+#   run  ：`lean --run` 測試腳本與純 Lean 執行檔（`ruolean run`）的輸出比較
+#   ffi  ：建置 leanai 的 Rust/C 後端（TLS、DB、ffmpeg、IR/Metal），以 leanffi 包成 dylib，
+#          `ruolean run --native` 執行需要 FFI 的執行檔並比較
+#
+# 環境變數：LEANAI（leanai 原始碼，預設 ../leanai）、WORK（工作目錄，預設 target/leanai-check）。
+# 只複製 leanai 的 git 檔案到 WORK，不修改原本的專案。依序執行，同一時間最多一個原生加一個 ruolean 行程
+# （lake 建置時為 Lake 的平行數；混合模式每個行程約 350 MB）。
+set -u
+here=$(cd "$(dirname "$0")/.." && pwd)
+LEANAI=${LEANAI:-"$here/../leanai"}
+WORK=${WORK:-"$here/target/leanai-check"}
+R="$here/target/release/ruolean"
+TC="$HOME/.elan/toolchains/leanprover--lean4---v4.37.0"
+steps=${*:-build run ffi}
+fails=0
+pass() { echo "  通過  $*"; }
+fail() { echo "  失敗  $*"; fails=$((fails + 1)); }
+to() { local t=$1; shift; perl -e 'alarm shift; exec @ARGV' "$t" "$@"; }
+
+[ -x "$R" ] || { echo "先 cargo build --release" >&2; exit 1; }
+mkdir -p "$WORK"
+copy() { # copy <目錄>：leanai 的 git 檔案
+  rm -rf "$1"; mkdir -p "$1"
+  (cd "$LEANAI" && git ls-files | tar cf - -T -) | (cd "$1" && tar xf -)
+}
+if [ ! -d "$WORK/native/.lake/build/lib/lean" ]; then
+  echo "== 原生建置 leanai（基準）"
+  copy "$WORK/native"
+  (cd "$WORK/native" && lake build >"$WORK/native.log" 2>&1) || { echo "原生建置失敗，見 $WORK/native.log"; exit 1; }
+fi
+N="$WORK/native"
+
+# ───────── build ─────────
+if [[ " $steps " == *" build "* ]]; then
+  echo "== Lake 以 ruolean 建置 leanai"
+  sys=$("$here/scripts/ruolean-sysroot.sh" "$WORK/sysroot")
+  copy "$WORK/ruolean"
+  t0=$(date +%s)
+  if (cd "$WORK/ruolean" && LAKE_OVERRIDE_LEAN=1 LEAN_SYSROOT="$sys" lake build >"$WORK/ruolean.log" 2>&1); then
+    pass "lake build（$(( $(date +%s) - t0 )) s）"
+  else
+    fail "lake build（見 $WORK/ruolean.log）"
+  fi
+  total=0; diffs=()
+  while read -r f; do
+    total=$((total + 1))
+    cmp -s "$N/.lake/build/$f" "$WORK/ruolean/.lake/build/$f" || diffs+=("$f")
+  done < <(cd "$N/.lake/build" && find lib ir -type f \( -name '*.olean' -o -name '*.ilean' -o -name '*.c' \) | sort)
+  # Lean 自己在平行建置下的不確定性：不同的模組單獨重新編譯，原生 lean 與 ruolean 的結果要相同
+  bad=0
+  for f in "${diffs[@]}"; do
+    case $f in lib/lean/*.olean) ;; *) bad=$((bad + 1)); echo "    不同：$f"; continue ;; esac
+    m=${f#lib/lean/}; m=${m%.olean}
+    src=$(cd "$N" && find . -path ./.lake -prune -o -path "*/$m.lean" -print | head -1)
+    setup="$N/.lake/build/ir/$m.setup.json"
+    (cd "$N" && LEAN_PATH=.lake/build/lib/lean "$TC/bin/lean" "$src" -o "$WORK/a.olean" --setup "$setup" >/dev/null 2>&1)
+    (cd "$N" && LEAN_PATH=.lake/build/lib/lean RUOLEAN_JIT_TOOLCHAIN=0 "$R" lean "$src" -o "$WORK/b.olean" --setup "$setup" >/dev/null 2>&1)
+    cmp -s "$WORK/a.olean" "$WORK/b.olean" || { bad=$((bad + 1)); echo "    單獨編譯仍不同：$f"; }
+  done
+  if [ $bad -eq 0 ]; then pass "產物 $total 個（${#diffs[@]} 個 olean 因平行建置而異，單獨編譯相同）"; else fail "產物 $bad 個不同"; fi
+fi
+
+# ───────── run ─────────
+cmp_out() { # cmp_out <名稱> <原生指令…> -- <ruolean 指令…>
+  local name=$1; shift
+  local a=() b=() side=a
+  for x in "$@"; do if [ "$x" = -- ]; then side=b; elif [ $side = a ]; then a+=("$x"); else b+=("$x"); fi; done
+  local oa ob ra rb
+  oa=$(cd "$N" && to 300 "${a[@]}" 2>&1 </dev/null); ra=$?
+  ob=$(cd "$N" && to 600 "${b[@]}" 2>&1 </dev/null); rb=$?
+  # 排除含計時或記憶體位址的行
+  local f='matmul 512×512|^\[libx264 @'
+  if [ $ra = $rb ] && [ "$(grep -Ev "$f" <<<"$oa")" = "$(grep -Ev "$f" <<<"$ob")" ]; then pass "$name"; else
+    fail "$name（結束碼 $ra/$rb）"; diff <(echo "$oa") <(echo "$ob") | head -6; fi
+}
+if [[ " $steps " == *" run "* ]]; then
+  echo "== lean --run 測試腳本"
+  export LEAN_PATH="$N/.lake/build/lib/lean"
+  for s in sci/tensor/examples/Demo.lean util/lib/examples/RngDemo.lean util/lib/examples/ZipDemo.lean \
+      ai/nn/tests/Check.lean ai/ml/tests/Check.lean sci/rplot/tests/Check.lean ai/agent/tests/Check.lean; do
+    [ -f "$N/$s" ] || { fail "$s 不存在"; continue; }
+    cmp_out "$s" "$TC/bin/lean" --run "$s" -- env RUOLEAN_JIT_TOOLCHAIN=0 "$R" lean --run "$s"
+  done
+  unset LEAN_PATH
+  echo "== 純 Lean 執行檔（ruolean run）"
+  (cd "$N" && lake build clidemo optdemo ctnpdemo milpdemo iterdemo world >/dev/null 2>&1)
+  O=.lake/build/lib/lean
+  for spec in "clidemo examples/CliDemo --help" "optdemo OptDemo" "ctnpdemo NpDemo" "milpdemo MilpDemo" \
+      "iterdemo IterToolsDemo" "world examples/WorldMain --episodes 3 --seed 7"; do
+    read -r e root args <<<"$spec"
+    # shellcheck disable=SC2086
+    cmp_out "$e" ./.lake/build/bin/$e $args -- "$R" run $O/$root.olean main $args
+  done
+fi
+
+# ───────── ffi ─────────
+if [[ " $steps " == *" ffi "* ]]; then
+  echo "== 需要 FFI 的執行檔（leanffi＋ruolean run --native）"
+  (cd "$N" && sh web/framework/tls/build.sh >/dev/null && sh util/db/build.sh >/dev/null && sh util/ir/build.sh >/dev/null) \
+    || { fail "建置 Rust/C 後端"; exit 1; }
+  (cd "$N" && lake build dbtest dbdemo agent frozenlake cartpole ffmpegtest irnntest irnndemo >/dev/null 2>&1)
+  mkdir -p "$WORK/mps" && rm -f "$WORK/mps/libmpsmm.a" && ar rcs "$WORK/mps/libmpsmm.a" "$N/util/ir/metal/build/mps_matmul.o"
+  ffi() { # ffi <目標目錄> <C shims> <libs> <link args> [cflags]
+    (cd "$here/leanffi" && CARGO_TARGET_DIR="$1" RUOLEAN_FFI_GUI=0 RUOLEAN_FFI_C="$2" RUOLEAN_FFI_LIBS="$3" \
+      RUOLEAN_FFI_LINK_ARGS="$4" RUOLEAN_FFI_CFLAGS="${5:-}" cargo build --release --quiet) && echo "$1/release/libruolean_leanffi.dylib"
+  }
+  D1=$(ffi "$WORK/ffi-app" "$N/web/framework/tls/c/leanweb_tls.c:$N/util/db/c/leanai_db.c:$N/util/ffmpeg/c/leanai_ffmpeg_shim.c" \
+    "$N/web/framework/tls/target/release=leantls:$N/util/db/rs/target/release=leanai_db_rs" \
+    "-framework Security -framework CoreFoundation -framework SystemConfiguration -L/opt/homebrew/lib -lavformat -lavcodec -lswscale -lswresample -lavfilter -lavutil" \
+    "-I/opt/homebrew/include") || { fail "leanffi（TLS/DB/ffmpeg）"; exit 1; }
+  D2=$(ffi "$WORK/ffi-ir" "$N/util/ir/c/leanai_ir.c:$N/util/ir/metal/mps_shim.c" \
+    "$N/util/ir/rs/target/release=leanai_ir_rs:$WORK/mps=mpsmm" \
+    "-framework Metal -framework MetalPerformanceShaders -framework Foundation -lc++ -lobjc") || { fail "leanffi（IR）"; exit 1; }
+  O=.lake/build/lib/lean
+  cmp_out dbtest ./.lake/build/bin/dbtest -- "$R" run --native "$D1" $O/examples/DbTestMain.olean main
+  cmp_out dbdemo ./.lake/build/bin/dbdemo -- "$R" run --native "$D1" $O/examples/DbMain.olean main
+  cmp_out "agent --help" ./.lake/build/bin/agent --help -- "$R" run --native "$D1" $O/examples/AgentMain.olean main --help
+  cmp_out ffmpegtest ./.lake/build/bin/ffmpegtest -- "$R" run --native "$D1" $O/examples/FfmpegTestMain.olean main
+  cmp_out irnntest ./.lake/build/bin/irnntest -- "$R" run --native "$D2" $O/examples/IrnnTestMain.olean main
+  cmp_out irnndemo ./.lake/build/bin/irnndemo -- "$R" run --native "$D2" $O/examples/IrnnDemo.olean main
+  # human 模式的網頁伺服器：首頁要相同
+  for spec in "frozenlake examples/FrozenLakeMain 18797" "cartpole examples/CartPoleMain 18798"; do
+    read -r e root port <<<"$spec"
+    (cd "$N" && ./.lake/build/bin/$e --mode human --port $((port + 100)) >/dev/null 2>&1) & a=$!
+    (cd "$N" && "$R" run --native "$D1" $O/$root.olean main --mode human --port "$port" >/dev/null 2>&1) & b=$!
+    for _ in $(seq 1 60); do curl -sf "http://127.0.0.1:$port/" >/dev/null && curl -sf "http://127.0.0.1:$((port + 100))/" >/dev/null && break; sleep 1; done
+    x=$(curl -sf "http://127.0.0.1:$((port + 100))/" | md5); y=$(curl -sf "http://127.0.0.1:$port/" | md5)
+    if [ -n "$x" ] && [ "$x" = "$y" ] && [ "$x" != d41d8cd98f00b204e9800998ecf8427e ]; then pass "$e（human 模式首頁）"; else fail "$e（human 模式首頁）"; fi
+    pkill -9 -P $a 2>/dev/null; pkill -9 -P $b 2>/dev/null; kill -9 $a $b 2>/dev/null; wait $a $b 2>/dev/null
+  done
+fi
+
+echo "== 失敗 $fails 項"
+[ $fails -eq 0 ]
