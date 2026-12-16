@@ -373,7 +373,7 @@ fn run_entry(args: &[String]) -> AnyResult {
     }
     ruolean::leanmode::end_initialization();
     if timing && !inits.is_empty() {
-        eprintln!("[timing] 執行 {} 個模組初始化", inits.len());
+        eprintln!("[timing] 執行 {} 個模組初始化{}", inits.len(), ruolean::lower::footprint_note());
     }
     let p = compiled.entry(&entry).ok_or("無法取得入口位址")?;
     if timing {

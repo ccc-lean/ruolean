@@ -54,7 +54,7 @@ pub struct Program {
 /// 索引建立前，最多在快取的模組清單中直接查這麼多次宣告；再多就建立索引。
 /// v1.25 起每次查詢是雜湊表上的二分搜尋（微秒級），建立索引則要約 0.5 秒與數百 MB：
 /// v1.26 的驅動程式（lean 相容的命令列）有 262 個函式、查詢數百次，原本的 64 次不夠。
-const EARLY_LOOKUPS: usize = 4096;
+const EARLY_LOOKUPS: usize = 1 << 16;
 
 /// 快取的模組清單中一個宣告的位置：(IR 檔, 位址, 改用原生實作, extern, `@[extern]` 符號)。
 type EarlyHit = crate::progcache::Hit;
@@ -285,7 +285,7 @@ impl Program {
                 }
                 ix.merge_owned(files, &mut HashMap::new());
                 if std::env::var_os("RUOLEAN_TIMING").is_some() {
-                    eprintln!("[timing]   建立宣告索引（延遲） {:?}", t.elapsed());
+                    eprintln!("[timing]   建立宣告索引（延遲） {:?}{}", t.elapsed(), footprint_note());
                 }
             }
             ix
@@ -2486,12 +2486,36 @@ pub fn compile_lenient(prog: &Program, roots: &[Name]) -> Result<Compiled, Strin
     compile_with(prog, roots, true, &HashMap::new(), false)
 }
 
+/// 行程目前的實體記憶體用量（macOS 的 phys_footprint，與「活動監視器」的「記憶體」欄相同）；
+/// 其他平台回傳 `None`。
+pub fn phys_footprint() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+        }
+        // rusage_info_v2：uuid（16 位元組）之後依序是 user_time、system_time、pkg_idle_wkups、
+        // interrupt_wkups、pageins、wired_size、resident_size、phys_footprint …（都是 u64）
+        let mut buf = [0u64; 64];
+        let r = unsafe { proc_pid_rusage(std::process::id() as i32, 2, buf.as_mut_ptr()) };
+        if r == 0 {
+            return Some(buf[2 + 7]);
+        }
+    }
+    None
+}
+
+/// `RUOLEAN_TIMING` 的記憶體註記（「［記憶體 123 MB］」）。
+pub fn footprint_note() -> String {
+    phys_footprint().map(|b| format!("［記憶體 {} MB］", b >> 20)).unwrap_or_default()
+}
+
 /// `RUOLEAN_TIMING`：函式本體在 Cranelift 程式碼產生（`define_function`）花的時間。
 static CODEGEN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn phase(name: &str, t: &mut std::time::Instant) {
     if std::env::var_os("RUOLEAN_TIMING").is_some() {
-        eprintln!("[timing]   {name} {:?}", t.elapsed());
+        eprintln!("[timing]   {name} {:?}{}", t.elapsed(), footprint_note());
     }
     *t = std::time::Instant::now();
 }
@@ -2910,7 +2934,7 @@ fn compile_with(
     compile_parallel(&mut module, &shared, &jobs)?;
     if std::env::var_os("RUOLEAN_TIMING").is_some() {
         let cg = std::time::Duration::from_nanos(CODEGEN_NS.load(std::sync::atomic::Ordering::Relaxed));
-        eprintln!("[timing]   定義本體 {:?}（其中 Cranelift 程式碼產生 {cg:?}）", tph.elapsed());
+        eprintln!("[timing]   定義本體 {:?}（其中 Cranelift 程式碼產生 {cg:?}）{}", tph.elapsed(), footprint_note());
     }
     // 快取中有的惰性函式直接放入，finalize 後填位址槽
     let mut lazy_cached = Vec::new();
