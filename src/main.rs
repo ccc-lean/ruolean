@@ -65,31 +65,27 @@ type AnyResult = Result<(), Box<dyn std::error::Error>>;
 /// `samples/LeanDriver.lean`：呼叫 `Lean.Elab.runFrontend` 的驅動程式（同 `lean` 執行檔）。
 const LEAN_DRIVER_SRC: &str = include_str!("../samples/LeanDriver.lean");
 
-/// `ruolean lean <檔案.lean> [-o 輸出.olean]`：以 JIT 的 Lean 編譯器前端編譯一個檔案（v1.15–v1.17）。
+/// `ruolean lean <與 lean 相同的參數>`：以 JIT 的 Lean 編譯器前端編譯（v1.15–v1.17；v1.26 起命令列同 `lean`，
+/// 所以可以當 Lake 的 `lean` 使用，見 `scripts/ruolean-sysroot.sh`）。
 /// 工具鏈：`LEAN_SYSROOT`，否則 `LEAN_LIB` 的上兩層（預設為 elan 的 [`ruolean::LEAN_VERSION`]）。
 /// 驅動程式第一次使用時以工具鏈的 `lean` 編譯一次，快取在 `~/.cache/ruolean/leandriver/<工具鏈版本>/`
 /// （`RUOLEAN_LEAN_DRIVER` 可指定已建置的 `LeanDriver.olean`）。
 fn lean_frontend(args: &[String]) -> AnyResult {
-    let mut file = None;
-    let mut out = None;
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "-o" => out = Some(it.next().ok_or("-o 後面要接輸出檔名")?.clone()),
-            _ if a.starts_with("-o=") => out = Some(a[3..].to_string()),
-            _ if file.is_none() => file = Some(a.clone()),
-            _ => return Err(format!("多餘的參數: {a}").into()),
-        }
-    }
-    let file = file.ok_or("缺少 .lean 檔案")?;
     let sysroot = match std::env::var_os("LEAN_SYSROOT") {
         Some(s) => std::path::PathBuf::from(s),
         None => ruolean::default_lean_lib().parent().and_then(Path::parent).ok_or("找不到工具鏈")?.to_path_buf(),
     };
-    let lib = sysroot.join("lib/lean");
-    if !lib.join("Init/Prelude.olean").exists() {
+    if !sysroot.join("lib/lean/Init/Prelude.olean").exists() {
         return Err(format!("{} 不是 Lean 工具鏈（設定 LEAN_SYSROOT）", sysroot.display()).into());
     }
+    // 當成 Lake 的 `lean` 時，LEAN_SYSROOT 是 bin/lean 換成 ruolean 的包裝目錄（lib 是連結）：
+    // 取真正的工具鏈，否則建置驅動程式時會呼叫到自己
+    let sysroot = std::fs::canonicalize(sysroot.join("lib/lean"))?
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("找不到工具鏈")?
+        .to_path_buf();
+    let lib = sysroot.join("lib/lean");
     std::env::set_var("LEAN_SYSROOT", &sysroot);
     std::env::set_var("LEAN_LIB", &lib);
     if std::env::var_os("RUOLEAN_JIT_TOOLCHAIN").is_none() {
@@ -103,8 +99,10 @@ fn lean_frontend(args: &[String]) -> AnyResult {
         Some(d) => std::path::PathBuf::from(d),
         None => build_lean_driver(&sysroot)?,
     };
-    let mut run_args = vec![driver.to_string_lossy().into_owned(), "main".into(), file];
-    run_args.extend(out);
+    let mut run_args = vec![driver.to_string_lossy().into_owned(), "main".into()];
+    run_args.extend(args.iter().cloned());
+    // Lean 的 shellMain 最後以 `IO.Process.exit` 結束：在行程結束時寫回機器碼快取
+    ruolean::codecache::finish_at_exit();
     run_entry(&run_args)
 }
 

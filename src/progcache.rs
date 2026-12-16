@@ -11,7 +11,7 @@ use crate::name::{Component, Name};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 8] = b"RUOLPG04";
+const MAGIC: &[u8; 8] = b"RUOLPG05";
 
 /// 一個模組檔案的掃描結果（`scan_module` 的輸出加上檔案身分）。
 pub struct FileScan {

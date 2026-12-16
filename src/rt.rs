@@ -346,24 +346,68 @@ pub unsafe fn string_of<'a>(o: u64) -> &'a str {
 
 // ───────────────────── 引用計數 ─────────────────────
 
-/// 把一個物件交給釋放流程：先收集子值，再釋放自身；子值 rc 降到 0 時加入堆疊。
+/// 釋放流程的工作堆疊：先用函式堆疊上的固定陣列，滿了才配置 Vec（v1.26：原本每次釋放都
+/// `vec![root]` 再加一個子值 Vec，系統配置器佔了數值程式約 40% 的執行時間）。
+struct ReleaseStack {
+    buf: [std::mem::MaybeUninit<u64>; 64],
+    n: usize,
+    spill: Vec<u64>,
+}
+
+impl ReleaseStack {
+    #[inline(always)]
+    fn push(&mut self, o: u64) {
+        if self.n < self.buf.len() {
+            self.buf[self.n].write(o);
+            self.n += 1;
+        } else {
+            self.spill.push(o);
+        }
+    }
+    #[inline(always)]
+    fn pop(&mut self) -> Option<u64> {
+        if let Some(o) = self.spill.pop() {
+            Some(o)
+        } else if self.n > 0 {
+            self.n -= 1;
+            // 低於 n 的格子都已寫入
+            Some(unsafe { self.buf[self.n].assume_init() })
+        } else {
+            None
+        }
+    }
+}
+
+/// 放掉子值的一個引用；降到 0 時加入堆疊。
+#[inline(always)]
+unsafe fn release_kid(stack: &mut ReleaseStack, c: u64) {
+    if c != 0 && !is_scalar(c) && drop_ref(c) {
+        stack.push(c);
+    }
+}
+
+/// 把一個物件交給釋放流程：放掉子值的引用（降到 0 的加入堆疊），再釋放自身。
 unsafe fn release(root: u64) {
-    let mut stack = vec![root];
-    let mut kids: Vec<u64> = Vec::new();
+    // 葉節點（沒有物件欄位的建構子，例如裝箱的 Float、UInt64）：直接釋放
+    if tag_of(root) <= MAX_CTOR_TAG && other_of(root) == 0 {
+        free_obj(root);
+        return;
+    }
+    let mut stack = ReleaseStack { buf: [std::mem::MaybeUninit::uninit(); 64], n: 0, spill: Vec::new() };
+    stack.push(root);
     while let Some(o) = stack.pop() {
-        kids.clear();
         let tag = tag_of(o);
         if tag <= MAX_CTOR_TAG {
             for i in 0..other_of(o) as u64 {
-                kids.push(rd(o, 8 + 8 * i));
+                release_kid(&mut stack, rd(o, 8 + 8 * i));
             }
         } else if tag == TAG_CLOSURE {
             for i in 0..closure_fixed(o) as u64 {
-                kids.push(rd(o, 24 + 8 * i));
+                release_kid(&mut stack, rd(o, 24 + 8 * i));
             }
         } else if tag == TAG_ARRAY {
             for i in 0..rd(o, 8) {
-                kids.push(rd(o, 24 + 8 * i));
+                release_kid(&mut stack, rd(o, 24 + 8 * i));
             }
         } else if tag == crate::io::TAG_EXTERNAL {
             // 外部物件：執行類別的 finalize（例如關閉檔案）
@@ -371,24 +415,16 @@ unsafe fn release(root: u64) {
         } else if tag == TAG_THUNK {
             // lean.h 的 Thunk：值 @8、閉包 @16（未計算/已計算時其中一個為 0）
             for off in [8, 16] {
-                let k = rd(o, off);
-                if k != 0 {
-                    kids.push(k);
-                }
+                release_kid(&mut stack, rd(o, off));
             }
         } else if tag == TAG_TASK {
             // 最後一個引用：工作執行緒已結束（它持有一個引用），取出結果值
             let st = Box::from_raw(rd(o, 8) as *mut TaskState);
             if let Some(v) = st.value.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                kids.push(v);
+                release_kid(&mut stack, v);
             }
         }
         free_obj(o);
-        for &c in &kids {
-            if c != 0 && !is_scalar(c) && drop_ref(c) {
-                stack.push(c);
-            }
-        }
     }
 }
 
@@ -588,10 +624,9 @@ pub extern "C" fn rt_closure(fun: u64, arity: u64, nfixed: u64) -> u64 {
 
 /// `ap f args`：`args` 指向連續的 `n` 個 u64。
 pub extern "C" fn rt_apply(f: u64, n: u64, args: u64) -> u64 {
-    let argv: Vec<u64> = (0..n)
-        .map(|i| unsafe { ((args + 8 * i) as *const u64).read() })
-        .collect();
-    apply_vec(f, &argv)
+    // 參數在呼叫端（JIT 程式碼）的堆疊上：直接當 slice 用（v1.26：原本每次套用都配置一個 Vec）
+    let argv = unsafe { std::slice::from_raw_parts(args as *const u64, n as usize) };
+    apply_vec(f, argv)
 }
 
 pub fn apply_vec(f: u64, args: &[u64]) -> u64 {

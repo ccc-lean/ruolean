@@ -46,7 +46,7 @@ fn frontend_matches_native_lean() {
     let dir = std::env::temp_dir().join(format!("ruolean-frontend-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (a, b) = (dir.join("native.olean"), dir.join("jit.olean"));
-    let st = Command::new(&native).arg(&src).arg(&a).env("LEAN_SYSROOT", sysroot).status().expect("原生 leandriver");
+    let st = Command::new(&native).arg(&src).arg("-o").arg(&a).env("LEAN_SYSROOT", sysroot).status().expect("原生 leandriver");
     assert!(st.success());
     let out = Command::new(env!("CARGO_BIN_EXE_ruolean"))
         .args(["lean".as_ref(), src.as_os_str(), "-o".as_ref(), b.as_os_str()])

@@ -33,13 +33,20 @@ ruolean ir-check <目錄>                # 解碼目錄下所有 olean 的 IR，
 ruolean check <目錄或olean>... <函式>  # 只編譯指定函式（寬鬆模式）
 ruolean coverage <目錄>                # 統計核心前綴函式的外部函式缺口
 ruolean run <目錄或olean>... <函式> [自然數參數...]   # JIT 執行
-ruolean lean <檔案.lean> [-o 輸出.olean]         # 以 JIT 的 Lean 前端編譯
+ruolean lean <與 lean 相同的參數>               # 以 JIT 的 Lean 前端編譯（v1.26 起命令列同 lean）
 ```
 
-以 JIT 執行 Lean 編譯器前端（v1.15、v1.17）：
+以 JIT 執行 Lean 編譯器前端（v1.15、v1.17；v1.26 起參數與 `lean` 完全相同，例如 `-o -i -c --setup --json --run`）：
 
 ```bash
-ruolean lean 檔案.lean [-o 輸出.olean]
+ruolean lean 檔案.lean -o 輸出.olean
+```
+
+讓 Lake 用 ruolean 編譯整個專案（v1.26；預設混合模式，記憶體與原生 lean 相近）：
+
+```bash
+scripts/ruolean-sysroot.sh                 # 建立 target/ruolean-sysroot（bin/lean → ruolean）
+LAKE_OVERRIDE_LEAN=1 LEAN_SYSROOT=$PWD/target/ruolean-sysroot lake build
 ```
 
 parser、elaborator、tactic 等 Lean 寫的部分都由 ruolean JIT（v1.18 起惰性編譯：函式第一次被呼叫時才編譯，
@@ -60,7 +67,7 @@ ruolean ir-check <dir>                  # decode all oleans under a directory, r
 ruolean check <dir or olean>... <fn>    # compile a single function (lenient mode)
 ruolean coverage <dir>                  # extern coverage gaps of core-prefix functions
 ruolean run <dir or olean>... <fn> [nat args...]     # JIT-execute a function
-ruolean lean <file.lean> [-o out.olean]         # compile with the JIT'd Lean frontend
+ruolean lean <same args as lean>                # compile with the JIT'd Lean frontend (lean-compatible CLI, v1.26)
 ```
 
 `LEAN_LIB` points at the Lean library directory (`lean --print-libdir`; defaults to elan's
@@ -91,6 +98,8 @@ Lean 4.37.0-rc2）：
   ruolean 暖啟動（機器碼快取）約 4.4–4.9 s、冷啟動約 25 s，差距主要是每個行程都要載入並
   JIT 約 17.7 萬個函式。混合模式（`RUOLEAN_JIT_TOOLCHAIN=0`，工具鏈用 libleanshared 的原生機器碼）
   暖啟動約 0.2–0.3 s（v1.25），接近原生 `lean`，比同一個驅動程式的原生執行檔 `leandriver`（0.75–0.87 s）快。
+- **真實專案 leanai**（v1.26）：以 Lake 透過 ruolean（混合模式）從頭建置 188 個模組，產物與原生建置相同；
+  JIT 執行純 Lean 的執行檔，數值程式約慢原生 2.6–4 倍（milpdemo 18 s 對 6.8 s、gpt 訓練 175 s 對 43 s）。
 - ruolean 的目標不是比原生 `lean` 快，而是**不依賴原生 Lean 編譯器／執行期**。
 
 ## Lean 4.36 的 IR 佈局（與 4.22 的差異）

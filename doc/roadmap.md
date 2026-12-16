@@ -1,6 +1,6 @@
 # ruolean 版本計劃（Roadmap）
 
-> 更新日期：2026-12-16。基於 v1.25（Lean 4.37.0 與 4.36.0，macOS arm64 與 Linux 全綠，Cranelift 0.138，
+> 更新日期：2026-12-16。基於 v1.26（Lean 4.37.0 與 4.36.0，macOS arm64 與 Linux 全綠，Cranelift 0.138，
 > 已能以 JIT 執行 leangui 的 GUI 應用）。細節與背景見 `README.md` 的「版本紀錄」與「未完成的項目」。
 
 ## 現況摘要
@@ -37,6 +37,50 @@
 - [x] 「開啟模組與 import」1.6 s → 約 0.7 s（讀 67 MB 快取、建 41 萬個名稱索引）、
   「索引宣告」1.4–1.7 s → 約 0；暖啟動再省約 2.3 s（同條件下約 9.1 s → 6.8–7 s）。
   冷啟動的 `@[export]` 掃描改成平行，略快或持平。
+
+### v1.26 — 跑通 leanai：Lake 以 ruolean 建置、執行檔加速 ✅（2026-12-16 完成）
+
+目標專案 `leanai`（Lean 4.37.0，188 個模組、341 個建置工作）。只支援 Lean 4.36 以後，只在 macOS 驗證。
+
+- [x] **`ruolean lean` 的命令列與 `lean` 相同**：`samples/LeanDriver.lean` 改成呼叫 `Lean.Shell`
+  （4.37 的 `lean` 只在 C++ 切分參數，其餘都在 Lean 的 `ShellOptions.process`／`shellMain`）。
+  驅動程式用 Lean 重寫參數切分（長短選項表同 `lean --help`），以 `@[extern "lean_shell_…"]` 呼叫
+  （`Lean.Shell` 是 module 系統的私有宣告）。Lake 用的 `-o -i -c --setup --json`、`--githash` 都能用；
+  預設平行展開（`Elab.async`）同 `lean`。`shellMain` 以 `IO.Process.exit` 結束，機器碼快取改在
+  `atexit` 寫回（`codecache::finish_at_exit`）。
+- [x] **`scripts/ruolean-sysroot.sh`**：建立 `bin/lean` 換成 ruolean 的工具鏈目錄，
+  `LAKE_OVERRIDE_LEAN=1 LEAN_SYSROOT=<目錄> lake build` 就以 ruolean 編譯。預設混合模式（每個行程約 350 MB，
+  原生 lean 約 320 MB）；全部 JIT 每個行程約 1.7 GB，Lake 平行執行時 8 GB 的機器會不夠。
+  `ruolean lean` 把 `LEAN_SYSROOT` 解析回真正的工具鏈（否則建置驅動程式時會呼叫到自己）。
+- [x] leanai 從頭建置（混合模式，2 分 40 秒；原生 1 分 42 秒）：644 個產物（`.olean`/`.ilean`/`.c`/`.hash`）
+  中 638 個與原生建置逐位元組相同，訊息相同。另外 3 個 olean 不同是 Lean 本身在平行建置下的不確定性：
+  單獨編譯時 ruolean 與原生 `lean` 的結果相同（原生 `lean` 單獨跑也與原生 lake 建置的結果不同）。
+  全部 JIT 模式單獨編譯 `Lib.Regex` 也與原生相同（冷 31 s、暖 7.5 s）。
+- [x] 修正：模組系統中私有宣告的 `@[export]` 屬性只在 `.olean.private`（例如 `lean_shell_main`），
+  原本只讀 `.olean`，全部 JIT 時前向宣告連到 libleanshared 的原生版本（讀不到 JIT 這一份的搜尋路徑）。
+  `module::module_export_entries` 兩個檔案都讀；模組清單快取格式改為 `RUOLPG05`。
+  前向宣告與 export 定義的參數比對把 `obj`/`tobj` 視為相同（C 裡都是 `lean_object*`）。
+- [x] 修正：早期查詢上限 64 次不夠新的驅動程式（262 個函式），混合模式暖啟動又建立了宣告索引
+  （0.55 s、數百 MB）。v1.25 起每次查詢是雜湊表的二分搜尋，上限改為 4096：
+  空檔案暖啟動 2.4 s／834 MB → 0.23 s／258 MB。
+- [x] leanai 的 7 個 `lean --run` 測試腳本（tensor Demo、Rng/Zip、nn/ml/rplot/agent 的 Check）
+  輸出與結束碼都與原生相同；以 `ruolean run` JIT 執行 8 個純 Lean 的執行檔（clidemo、optdemo、ctnpdemo、
+  milpdemo、iterdemo、graphdrawdemo、world、gpt），輸出相同，gpt 訓練後寫出的權重檔也逐位元組相同。
+- [x] **使用者程式碼加速**（取樣分析 milpdemo 與 gpt 找出）：
+  - `rt::release` 每次釋放都配置 `Vec`（系統配置器佔數值程式約 40% 的時間）：改用堆疊上的固定陣列，
+    葉節點直接釋放。
+  - JIT 內聯 Array 運算（`uget`/`getInternal`/`get!Internal`（含 `…Borrowed`）/`size`/`usize`/
+    `uset`/`set`/`set!`/`push`）：獨佔（rc = 1）且在範圍內時原地處理，否則呼叫原本的 extern。
+    milpdemo 有 10 億次 `Array.uset`。`RUOLEAN_ARRAY_INLINE=0` 關閉。
+  - 純量 extern 內聯成單一指令：UInt8–64/USize 的加減乘、位元運算、位移、比較，Float 的四則、負號、比較；
+    裝箱的 UInt64/USize/Float 拆箱改為直接讀取。
+  - `rt_apply`（套用閉包）不再為參數配置 `Vec`。
+  - 結果：milpdemo 53 s → 18 s（原生 6.8 s）、gpt 訓練 200 步 >300 s → 175 s（原生 43 s）、
+    bench 的 countPrimes 124 → 101 ms、listWork 27 → 23 ms。
+- [x] 差分測試新增 `inlineBattery`（陣列獨佔／共享、越界、push 容量、UInt 溢位與位移、Float 的 NaN 與 -0），
+  四種模式（預設、Lean 執行期、惰性、兩者）都通過；`tests/frontend.rs` 的原生 `leandriver` 改用 `-o`。
+- [ ] 剩下的差距：每次 inc/dec 都是原子操作（獨立模式沒有像 Lean 那樣把跨執行緒的物件標成 MT），
+  閉包套用（`apply_vec`）、Float 裝箱的配置。需要 FFI 的執行檔（TLS、DB、GUI、IR/Metal）這一版沒有測。
 
 ### v1.25 — 模組清單快取改用 mmap ✅（2026-12-16 完成）
 

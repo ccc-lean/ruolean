@@ -137,6 +137,23 @@ pub fn export_entries(olean: &Olean) -> Result<Vec<(Name, String)>> {
     Ok(Vec::new())
 }
 
+/// 一個模組的全部 `@[export]` 屬性（`X.olean` 路徑）：模組系統中私有宣告的屬性只在
+/// `X.olean.private`（例如 `Lean.Shell` 的 `lean_shell_main`），所以兩個檔案都讀。
+pub fn module_export_entries(olean_path: &std::path::Path) -> Vec<(Name, String)> {
+    let mut out: Vec<(Name, String)> = Vec::new();
+    let private = olean_path.with_extension("olean.private");
+    for p in [olean_path.to_path_buf(), private] {
+        if let Ok(o) = Olean::open(&p) {
+            for e in export_entries(&o).unwrap_or_default() {
+                if !out.contains(&e) {
+                    out.push(e);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// `initialize`／`builtin_initialize`：(宣告名, 初始化函式名)，依宣告順序。
 /// 存在 `Lean.regularInitAttr` 與 `Lean.builtinInitAttr` 擴充中（ParametricAttribute 的 (Name × Name) 陣列）。
 pub fn init_entries(olean: &Olean) -> Result<Vec<(Name, Name)>> {

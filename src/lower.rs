@@ -15,7 +15,7 @@ use crate::name::Name;
 use crate::olean::Olean;
 use crate::rt;
 use cranelift_codegen::ir::{ BlockArg,
-    condcodes::IntCC, types, AbiParam, AtomicRmwOp, Block, FuncRef, InstBuilder, MemFlagsData, Signature,
+    condcodes::{FloatCC, IntCC}, types, AbiParam, AtomicRmwOp, Block, FuncRef, InstBuilder, MemFlagsData, Signature,
     StackSlotData, StackSlotKind, Type, Value,
 };
 use cranelift_codegen::settings::{self, Configurable};
@@ -51,8 +51,10 @@ pub struct Program {
     early_lookups: std::sync::atomic::AtomicUsize,
 }
 
-/// 索引建立前，最多以線性搜尋查這麼多次宣告；再多就建立索引。
-const EARLY_LOOKUPS: usize = 64;
+/// 索引建立前，最多在快取的模組清單中直接查這麼多次宣告；再多就建立索引。
+/// v1.25 起每次查詢是雜湊表上的二分搜尋（微秒級），建立索引則要約 0.5 秒與數百 MB：
+/// v1.26 的驅動程式（lean 相容的命令列）有 262 個函式、查詢數百次，原本的 64 次不夠。
+const EARLY_LOOKUPS: usize = 4096;
 
 /// 快取的模組清單中一個宣告的位置：(IR 檔, 位址, 改用原生實作, extern, `@[extern]` 符號)。
 type EarlyHit = crate::progcache::Hit;
@@ -216,13 +218,8 @@ fn scan_module(olean: &Olean, src: &Path, want_exports: bool) -> Result<Option<S
     // 平行執行，暖啟動直接從快取取得。
     let exports = if !want_exports {
         Vec::new()
-    } else if from_ir {
-        match Olean::open(src.with_extension("olean")) {
-            Ok(o) => crate::module::export_entries(&o).unwrap_or_default(),
-            Err(_) => Vec::new(),
-        }
     } else {
-        crate::module::export_entries(olean).unwrap_or_default()
+        crate::module::module_export_entries(&src.with_extension("olean"))
     };
     Ok(Some(Scan { decls, inits, exports }))
 }
@@ -255,12 +252,9 @@ impl Program {
             }
             let mut m = HashMap::new();
             for p in &self.olean_paths {
-                let Ok(o) = Olean::open(p) else { continue };
-                if let Ok(es) = crate::module::export_entries(&o) {
-                    for (decl, sym) in es {
-                        if self.ix().decls.contains_key(&decl) {
-                            m.insert(sym, decl);
-                        }
+                for (decl, sym) in crate::module::module_export_entries(p) {
+                    if self.ix().decls.contains_key(&decl) {
+                        m.insert(sym, decl);
                     }
                 }
             }
@@ -539,7 +533,7 @@ impl Program {
         }))
     }
 
-    /// 在快取的模組清單中線性搜尋宣告（索引尚未建立、次數未超過 [`EARLY_LOOKUPS`] 時）。
+    /// 在快取的模組清單中查詢宣告（索引尚未建立、次數未超過 [`EARLY_LOOKUPS`] 時）。
     /// 外層 None：改用索引；內層 None：沒有這個宣告。
     fn early_find(&self, n: &Name) -> Option<Option<EarlyHit>> {
         let pending = self.pending.lock().unwrap();
@@ -859,6 +853,56 @@ fn nat_fast_op(c: &Name) -> Option<NatOp> {
         "Nat.decLe" | "Nat.ble" => NatOp::Le,
         _ => return None,
     })
+}
+
+/// 可內聯快速路徑的 Array 運算（v1.26）：物件佈局同 lean.h 的 `lean_array_object`
+/// （大小 @8、容量 @16、元素 @24）。原生 Lean 的這些操作是 lean.h 的 inline 函式；ruolean 原本每次都
+/// 呼叫 extern，數值程式（leanai 的 milpdemo 有 10 億次 `Array.uset`）因此慢了數倍。
+#[derive(Clone, Copy, PartialEq)]
+enum ArrOp {
+    /// `Array.uget (◾) (a @&) (i : usize) (◾)`
+    Uget,
+    /// `Array.getInternal (◾) (a @&) (i @& Nat) (◾)`：索引已證明在範圍內
+    GetInternal,
+    /// `Array.get!Internal (◾) (default @&) (a @&) (i @& Nat)`
+    GetBang,
+    /// `Array.size (◾) (a @&)`：裝箱的 Nat
+    Size,
+    /// `Array.usize (◾) (a @&)`
+    Usize,
+    /// `Array.uset (◾) (a) (i : usize) (v) (◾)`
+    Uset,
+    /// `Array.set (◾) (a) (i @& Nat) (v) (◾)`：索引已證明在範圍內
+    Set,
+    /// `Array.set! (◾) (a) (i @& Nat) (v)`
+    SetBang,
+    /// `Array.push (◾) (a) (v)`
+    Push,
+}
+
+/// `RUOLEAN_ARRAY_INLINE=0` 關閉陣列內聯（除錯、比較用）。
+fn arr_inline_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("RUOLEAN_ARRAY_INLINE").as_deref() != Ok("0"))
+}
+
+/// (運算, 結果是否為借用)：`…Borrowed` 版本（4.37）回傳借用的元素，不 inc。
+fn arr_fast_op(c: &Name, nargs: usize) -> Option<(ArrOp, bool)> {
+    let s = c.to_string();
+    let borrowed = s.ends_with("Borrowed");
+    let (op, n) = match s.trim_end_matches("Borrowed") {
+        "Array.uget" => (ArrOp::Uget, 4),
+        "Array.getInternal" => (ArrOp::GetInternal, 4),
+        "Array.get!Internal" => (ArrOp::GetBang, 4),
+        "Array.size" => (ArrOp::Size, 2),
+        "Array.usize" => (ArrOp::Usize, 2),
+        "Array.uset" => (ArrOp::Uset, 5),
+        "Array.set" => (ArrOp::Set, 5),
+        "Array.set!" => (ArrOp::SetBang, 4),
+        "Array.push" => (ArrOp::Push, 3),
+        _ => return None,
+    };
+    (n == nargs).then_some((op, borrowed))
 }
 
 /// 目錄是否在工具鏈的 lib/lean 之下。
@@ -1630,6 +1674,179 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.fb.block_params(done)[0]
     }
 
+    /// 純量 extern 的內聯（v1.26）：UInt8/16/32/64、USize 的算術、位元運算、比較，以及 Float 的
+    /// 四則運算、負號、比較，直接產生一條指令（原生 Lean 是 lean.h 的 inline 函式；ruolean 原本每次呼叫
+    /// Rust 函式）。只在 extern 宣告的參數型別都符合時套用。除法與餘數（除以 0 的語意）照舊呼叫。
+    fn scalar_fast(&mut self, c: &Name, vals: &[Value]) -> Option<Value> {
+        if !arr_inline_enabled() {
+            return None;
+        }
+        let s = c.to_string();
+        let (prefix, op) = s.split_once('.')?;
+        let d = self.sh.prog.get(c)?;
+        if !matches!(d.kind, DeclKind::Extern) {
+            return None;
+        }
+        let want = match prefix {
+            "UInt8" => IrType::UInt8,
+            "UInt16" => IrType::UInt16,
+            "UInt32" => IrType::UInt32,
+            "UInt64" => IrType::UInt64,
+            "USize" => IrType::USize,
+            "Float" => IrType::Float,
+            _ => return None,
+        };
+        let unary = op == "neg";
+        let n = if unary { 1 } else { 2 };
+        if vals.len() != n || d.params.len() != n || d.params.iter().any(|p| p.ty != want) {
+            return None;
+        }
+        let cmp = matches!(op, "decEq" | "decLt" | "decLe" | "beq");
+        if cmp && d.result != IrType::UInt8 || !cmp && d.result != want {
+            return None;
+        }
+        let ins = self.fb.ins();
+        let (a, b) = (vals[0], vals[n - 1]);
+        Some(if want == IrType::Float {
+            match op {
+                "add" => ins.fadd(a, b),
+                "sub" => ins.fsub(a, b),
+                "mul" => ins.fmul(a, b),
+                "div" => ins.fdiv(a, b),
+                "neg" => ins.fneg(a),
+                "decLt" => ins.fcmp(FloatCC::LessThan, a, b),
+                "decLe" => ins.fcmp(FloatCC::LessThanOrEqual, a, b),
+                "beq" => ins.fcmp(FloatCC::Equal, a, b),
+                _ => return None,
+            }
+        } else {
+            match op {
+                "add" => ins.iadd(a, b),
+                "sub" => ins.isub(a, b),
+                "mul" => ins.imul(a, b),
+                "land" => ins.band(a, b),
+                "lor" => ins.bor(a, b),
+                "xor" => ins.bxor(a, b),
+                // Lean：位移量取模位元數；Cranelift 的 ishl/ushr 也是
+                "shiftLeft" => ins.ishl(a, b),
+                "shiftRight" => ins.ushr(a, b),
+                "decEq" => ins.icmp(IntCC::Equal, a, b),
+                "decLt" => ins.icmp(IntCC::UnsignedLessThan, a, b),
+                "decLe" => ins.icmp(IntCC::UnsignedLessThanOrEqual, a, b),
+                _ => return None,
+            }
+        })
+    }
+
+    /// 元素 `i`（未裝箱的索引）的位址減 24：`a + 8i`，配合 `load_at(.., 24)`。
+    fn arr_slot(&mut self, a: Value, i: Value) -> Value {
+        let off = self.fb.ins().ishl_imm_s(i, 3);
+        self.fb.ins().iadd(a, off)
+    }
+
+    /// Array 運算的內聯快速路徑（見 [`ArrOp`]）；不符合條件時呼叫原本的 extern。
+    /// 讀取：載入元素並 inc（結果是擁有的；`…Borrowed` 版本不 inc）。寫入：陣列獨佔（rc == 1，同 `lean_is_exclusive`）且
+    /// 索引在範圍內時原地寫入並 dec 舊元素；push 另外要有剩餘容量。
+    fn arr_fast(&mut self, op: ArrOp, borrowed: bool, vals: &[Value], id: FuncId) -> Value {
+        let i64t = types::I64;
+        match op {
+            ArrOp::Size => {
+                let n = self.load_at(i64t, vals[1], 8);
+                let sh = self.fb.ins().ishl_imm_s(n, 1);
+                return self.fb.ins().bor_imm_s(sh, 1);
+            }
+            ArrOp::Usize => return self.load_at(i64t, vals[1], 8),
+            ArrOp::Uget | ArrOp::GetInternal => {
+                let i = if op == ArrOp::Uget { vals[2] } else { self.fb.ins().ushr_imm_s(vals[2], 1) };
+                let p = self.arr_slot(vals[1], i);
+                let v = self.load_at(i64t, p, 24);
+                if !borrowed {
+                    self.emit_inc(v, 1);
+                }
+                return v;
+            }
+            _ => {}
+        }
+        let fast = self.fb.create_block();
+        let slow = self.fb.create_block();
+        let done = self.fb.create_block();
+        self.fb.append_block_param(done, i64t);
+        // 條件：(索引是純量且在範圍內) 且 (寫入時陣列獨佔)
+        let (a, idx) = match op {
+            ArrOp::GetBang => (vals[2], Some(vals[3])),
+            ArrOp::Uset => (vals[1], None),
+            ArrOp::Set => (vals[1], None),
+            ArrOp::SetBang => (vals[1], Some(vals[2])),
+            ArrOp::Push => (vals[1], None),
+            _ => unreachable!(),
+        };
+        let mut ok = None;
+        if let Some(ix) = idx {
+            let sc = self.fb.ins().band_imm_s(ix, 1);
+            let u = self.fb.ins().ushr_imm_s(ix, 1);
+            let size = self.load_at(i64t, a, 8);
+            let inb = self.fb.ins().icmp(IntCC::UnsignedLessThan, u, size);
+            let inb = self.fb.ins().uextend(i64t, inb);
+            ok = Some(self.fb.ins().band(sc, inb));
+        }
+        if op != ArrOp::GetBang {
+            let rc = self.load_at(types::I32, a, 0);
+            let ex = self.fb.ins().icmp_imm_s(IntCC::Equal, rc, 1);
+            let mut ex = self.fb.ins().uextend(i64t, ex);
+            if op == ArrOp::Push {
+                let size = self.load_at(i64t, a, 8);
+                let cap = self.load_at(i64t, a, 16);
+                let room = self.fb.ins().icmp(IntCC::UnsignedLessThan, size, cap);
+                let room = self.fb.ins().uextend(i64t, room);
+                ex = self.fb.ins().band(ex, room);
+            }
+            ok = Some(match ok {
+                Some(o) => self.fb.ins().band(o, ex),
+                None => ex,
+            });
+        }
+        let ok = ok.expect("條件");
+        self.fb.ins().brif(ok, fast, &[], slow, &[]);
+
+        self.fb.switch_to_block(fast);
+        let r = match op {
+            ArrOp::GetBang => {
+                let u = self.fb.ins().ushr_imm_s(vals[3], 1);
+                let p = self.arr_slot(a, u);
+                let v = self.load_at(i64t, p, 24);
+                if !borrowed {
+                    self.emit_inc(v, 1);
+                }
+                v
+            }
+            ArrOp::Uset | ArrOp::Set | ArrOp::SetBang => {
+                let u = if op == ArrOp::Uset { vals[2] } else { self.fb.ins().ushr_imm_s(vals[2], 1) };
+                let v = vals[3];
+                let p = self.arr_slot(a, u);
+                let old = self.load_at(i64t, p, 24);
+                self.store_at(v, p, 24);
+                self.emit_dec(old);
+                a
+            }
+            ArrOp::Push => {
+                let size = self.load_at(i64t, a, 8);
+                let p = self.arr_slot(a, size);
+                self.store_at(vals[2], p, 24);
+                let n1 = self.fb.ins().iadd_imm_s(size, 1);
+                self.store_at(n1, a, 8);
+                a
+            }
+            _ => unreachable!(),
+        };
+        self.fb.ins().jump(done, &[r.into()]);
+
+        self.fb.switch_to_block(slow);
+        let v = self.call_id(id, vals).expect("Array 運算有回傳值");
+        self.fb.ins().jump(done, &[v.into()]);
+        self.fb.switch_to_block(done);
+        self.fb.block_params(done)[0]
+    }
+
     fn use_var(&mut self, x: VarId) -> Value {
         let v = self.vmap[&x];
         self.fb.use_var(v)
@@ -1918,6 +2135,14 @@ impl<'a, 'b> Lower<'a, 'b> {
                         }
                     }
                 }
+                if let Some(v) = self.scalar_fast(c, &vals) {
+                    return Ok(v);
+                }
+                if let Some((op, borrowed)) = arr_fast_op(c, vals.len()) {
+                    if self.sh.prog.get(c).is_some_and(|d| matches!(d.kind, DeclKind::Extern)) && arr_inline_enabled() {
+                        return Ok(self.arr_fast(op, borrowed, &vals, id));
+                    }
+                }
                 // 常數（無參數）呼叫的是取值函式，參數為空，正好符合
                 self.call_id(id, &vals).ok_or_else(|| format!("{c}: 沒有回傳值"))?
             }
@@ -1985,9 +2210,10 @@ impl<'a, 'b> Lower<'a, 'b> {
                         let sh = self.fb.ins().ushr_imm_s(v, 1);
                         self.fb.ins().ireduce(cl(ty)?, sh)
                     }
-                    IrType::UInt64 | IrType::USize => self.rt_val("unbox_u64", &[v]),
-                    IrType::Float => self.rt("unbox_f64", &[v]).ok_or("unbox_f64")?,
-                    IrType::Float32 => self.rt("unbox_f32", &[v]).ok_or("unbox_f32")?,
+                    // 裝箱的 UInt64/USize/Float/Float32：建構子（0 個物件欄位）的純量區 @8（同 lean.h）
+                    IrType::UInt64 | IrType::USize => self.load_at(types::I64, v, 8),
+                    IrType::Float => self.load_at(types::F64, v, 8),
+                    IrType::Float32 => self.load_at(types::F32, v, 8),
                     _ => v,
                 }
             }
@@ -2346,11 +2572,15 @@ fn collect_reach(
                 // `@[export lean_run_init_attrs]` 定義）：JIT 工具鏈時一定要呼叫 JIT 的版本，
                 // libleanshared 的原生版本讀寫的是原生那一份全域狀態
                 if crate::leanmode::jit_toolchain() {
-                    // 參數（個數、型別、借用標記）要一致；例如有 `◾` 型別參數的 extern 與其 export 定義不同
+                    // 參數（個數、型別、借用標記）要一致；例如有 `◾` 型別參數的 extern 與其 export 定義不同。
+                    // `obj` 與 `tobj` 在 C 裡都是 `lean_object*`，視為相同（例如以 opaque 型別宣告的
+                    // `@[extern "lean_shell_main"]`，參數是 `tobj`，`Lean.Shell` 的定義是 `obj`）
+                    let obj_like = |t: &IrType| matches!(t, IrType::Object | IrType::TObject);
+                    let same_ty = |a: &IrType, b: &IrType| a == b || (obj_like(a) && obj_like(b));
                     let same = |t: &Name| {
                         prog.get(t).is_some_and(|td| {
                             td.params.len() == decl.params.len()
-                                && td.params.iter().zip(&decl.params).all(|(a, b)| a.ty == b.ty && a.borrow == b.borrow)
+                                && td.params.iter().zip(&decl.params).all(|(a, b)| same_ty(&a.ty, &b.ty) && a.borrow == b.borrow)
                         })
                     };
                     if let Some(t) = prog.export_target(&prog.extern_symbol(&n)).filter(|t| same(t)) {

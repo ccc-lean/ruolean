@@ -610,6 +610,23 @@ pub fn finish() -> Option<(usize, usize)> {
     Some(r)
 }
 
+/// 行程以 `exit` 結束（例如 Lean 的 `IO.Process.exit`）時也寫回快取：登記一個 `atexit` 處理函式。
+/// 取不到鎖（另一個執行緒正在編譯）時放棄這次寫回，不會卡住結束。
+pub fn finish_at_exit() {
+    extern "C" fn hook() {
+        if STATE.try_lock().is_ok() {
+            let _ = finish();
+        }
+    }
+    extern "C" {
+        fn atexit(f: extern "C" fn()) -> i32;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        atexit(hook);
+    });
+}
+
 /// 驗證模式下與快取不同的函式（測試用）。
 pub fn differences() -> Vec<String> {
     STATE.lock().unwrap().as_ref().map(|s| s.differ.clone()).unwrap_or_default()

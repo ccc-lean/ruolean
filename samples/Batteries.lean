@@ -511,3 +511,46 @@ def bigClosureBattery (_ : String) : IO String := do
   let io ← IO.asTask (pure (g ()))
   let r ← IO.ofExcept io.get
   return s!"spawn={t.get} asTask={r} direct={g ()}"
+
+/-! v1.26：JIT 內聯的 Array 運算（`uget`/`uset`/`set`/`set!`/`get!`/`push`/`size`）與純量運算
+（UInt8–64、USize、Float）。陣列有獨佔（原地寫入）與共享（複製）兩種情況；push 有／沒有剩餘容量；
+`get!`/`set!` 越界；UInt 溢位、位移量超過位元數；Float 的 NaN 與 -0。 -/
+
+@[noinline] def keepAlias (a : Array Nat) : Array Nat := a
+
+def inlineBattery (s : String) : String := Id.run do
+  let k := s.length
+  -- 獨佔：原地寫入；共享（b 仍持有舊陣列）：寫入時複製
+  let mut a : Array Nat := Array.mkEmpty 2
+  for i in [0:k + 5] do
+    a := a.push (i * i)
+  let b := keepAlias a
+  a := a.set! 1 100
+  a := a.set! (k + 50) 7      -- 越界：不變
+  let c := a.modify 2 (· + 1)
+  let mut r := s!"a:{a} b:{b} c:{c} sz:{a.size} g:{a[3]!},{a.getD (k + 99) 42},{(a[k + 99]? ).getD 0}"
+  -- 物件元素：字串陣列的 uset 舊值要釋放
+  let mut ws : Array String := #["x", "y", "z"]
+  for i in [0:ws.size] do
+    ws := ws.set! i (ws[i]! ++ s)
+  r := r ++ s!" ws:{ws}"
+  -- Float 陣列（元素裝箱）
+  let mut fs : Array Float := #[]
+  for i in [0:k + 3] do
+    fs := fs.push (i.toFloat * 1.5)
+  for i in [0:fs.size] do
+    fs := fs.set! i (fs[i]! * fs[i]! - 0.25)
+  r := r ++ s!" fs:{fs}"
+  -- UInt：溢位與位移
+  let u8 : UInt8 := (250 : UInt8) + k.toUInt8
+  let u16 : UInt16 := (3 : UInt16) - (k.toUInt16 + 5)
+  let u32 : UInt32 := (0x10000 : UInt32) * (0x10000 + k.toUInt32)
+  let u64 : UInt64 := (k.toUInt64 + 1) <<< 70
+  let us : USize := (k.toUSize + 0xF0) >>> (k.toUSize + 64)
+  r := r ++ s!" u:{u8},{u16},{u32},{u64},{us},{decide (u8 < 3)},{decide (u16 ≤ 65530)},{u32 == 0},{(k.toUInt8 ^^^ 0xFF) &&& 0x3C ||| 1}"
+  -- Float：NaN、-0、比較
+  let z := (k - k).toFloat
+  let nan := z / z
+  let nz := -z
+  r := r ++ s!" f:{decide (nan < 1.0)},{decide (nan ≤ nan)},{nan == nan},{nz == z},{1.0 / nz},{(k.toFloat + 0.5) * 2.0 - 1.0},{-(k.toFloat)}"
+  return r
