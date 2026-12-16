@@ -273,14 +273,37 @@ unsafe fn free_obj(o: u64) {
     LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     if total <= SMALL_MAX {
         // 放回本執行緒的空閒串列（在其他執行緒釋放也沒關係：區塊大小由前綴決定）
-        let cls = total / 8;
-        FREE.with(|f| {
-            ((base as usize + PREFIX) as *mut usize).write(f[cls].get());
-            f[cls].set(base as usize);
-        });
+        FREE.with(|f| push_free(f, base, total));
         return;
     }
     dealloc(base, Layout::from_size_align(total, 8).expect("layout"));
+}
+
+type FreeLists = [std::cell::Cell<usize>; SMALL_MAX / 8 + 1];
+
+#[inline(always)]
+unsafe fn push_free(f: &FreeLists, base: *mut u8, total: usize) {
+    let cls = total / 8;
+    ((base as usize + PREFIX) as *mut usize).write(f[cls].get());
+    f[cls].set(base as usize);
+}
+
+/// `free_obj`，但空閒串列由呼叫端先取得（macOS 每次存取 thread-local 都是一次函式呼叫，
+/// release 一次釋放大量物件時只取一次）。
+#[inline(always)]
+unsafe fn free_obj_in(f: &FreeLists, o: u64) {
+    if crate::leanmode::enabled() {
+        return free_obj(o);
+    }
+    let base = (o - PREFIX as u64) as *mut u8;
+    let total = (base as *const usize).read();
+    #[cfg(any(debug_assertions, feature = "rc-debug"))]
+    LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    if total <= SMALL_MAX {
+        push_free(f, base, total);
+    } else {
+        dealloc(base, Layout::from_size_align(total, 8).expect("layout"));
+    }
 }
 
 fn round8(n: usize) -> usize {
@@ -378,11 +401,16 @@ impl ReleaseStack {
     }
 }
 
-/// 放掉子值的一個引用；降到 0 時加入堆疊。
+/// 放掉子值的一個引用；降到 0 時：葉節點（沒有物件欄位的建構子，例如裝箱的 Float）直接釋放，
+/// 其他加入堆疊。
 #[inline(always)]
-unsafe fn release_kid(stack: &mut ReleaseStack, c: u64) {
+unsafe fn release_kid(stack: &mut ReleaseStack, f: &FreeLists, c: u64) {
     if c != 0 && !is_scalar(c) && drop_ref(c) {
-        stack.push(c);
+        if tag_of(c) <= MAX_CTOR_TAG && other_of(c) == 0 {
+            free_obj_in(f, c);
+        } else {
+            stack.push(c);
+        }
     }
 }
 
@@ -393,21 +421,25 @@ unsafe fn release(root: u64) {
         free_obj(root);
         return;
     }
+    FREE.with(|f| release_from(f, root));
+}
+
+unsafe fn release_from(f: &FreeLists, root: u64) {
     let mut stack = ReleaseStack { buf: [std::mem::MaybeUninit::uninit(); 64], n: 0, spill: Vec::new() };
     stack.push(root);
     while let Some(o) = stack.pop() {
         let tag = tag_of(o);
         if tag <= MAX_CTOR_TAG {
             for i in 0..other_of(o) as u64 {
-                release_kid(&mut stack, rd(o, 8 + 8 * i));
+                release_kid(&mut stack, f, rd(o, 8 + 8 * i));
             }
         } else if tag == TAG_CLOSURE {
             for i in 0..closure_fixed(o) as u64 {
-                release_kid(&mut stack, rd(o, 24 + 8 * i));
+                release_kid(&mut stack, f, rd(o, 24 + 8 * i));
             }
         } else if tag == TAG_ARRAY {
             for i in 0..rd(o, 8) {
-                release_kid(&mut stack, rd(o, 24 + 8 * i));
+                release_kid(&mut stack, f, rd(o, 24 + 8 * i));
             }
         } else if tag == crate::io::TAG_EXTERNAL {
             // 外部物件：執行類別的 finalize（例如關閉檔案）
@@ -415,16 +447,16 @@ unsafe fn release(root: u64) {
         } else if tag == TAG_THUNK {
             // lean.h 的 Thunk：值 @8、閉包 @16（未計算/已計算時其中一個為 0）
             for off in [8, 16] {
-                release_kid(&mut stack, rd(o, off));
+                release_kid(&mut stack, f, rd(o, off));
             }
         } else if tag == TAG_TASK {
             // 最後一個引用：工作執行緒已結束（它持有一個引用），取出結果值
             let st = Box::from_raw(rd(o, 8) as *mut TaskState);
             if let Some(v) = st.value.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                release_kid(&mut stack, v);
+                release_kid(&mut stack, f, v);
             }
         }
-        free_obj(o);
+        free_obj_in(f, o);
     }
 }
 

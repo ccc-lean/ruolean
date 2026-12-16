@@ -127,8 +127,8 @@ if [[ " $steps " == *" ffi "* ]]; then
   # human 模式的網頁伺服器：首頁要相同
   for spec in "frozenlake examples/FrozenLakeMain 18797" "cartpole examples/CartPoleMain 18798"; do
     read -r e root port <<<"$spec"
-    (cd "$N" && ./.lake/build/bin/$e --mode human --port $((port + 100)) >/dev/null 2>&1) & a=$!
-    (cd "$N" && "$R" run --native "$D1" $O/$root.olean main --mode human --port "$port" >/dev/null 2>&1) & b=$!
+    (cd "$N" && exec ./.lake/build/bin/$e --mode human --port $((port + 100)) >/dev/null 2>&1) & a=$!
+    (cd "$N" && exec "$R" run --native "$D1" $O/$root.olean main --mode human --port "$port" >/dev/null 2>&1) & b=$!
     for _ in $(seq 1 60); do curl -sf "http://127.0.0.1:$port/" >/dev/null && curl -sf "http://127.0.0.1:$((port + 100))/" >/dev/null && break; sleep 1; done
     x=$(curl -sf "http://127.0.0.1:$((port + 100))/" | md5); y=$(curl -sf "http://127.0.0.1:$port/" | md5)
     if [ -n "$x" ] && [ "$x" = "$y" ] && [ "$x" != d41d8cd98f00b204e9800998ecf8427e ]; then pass "$e（human 模式首頁）"; else fail "$e（human 模式首頁）"; fi

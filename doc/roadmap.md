@@ -1,6 +1,6 @@
 # ruolean 版本計劃（Roadmap）
 
-> 更新日期：2026-12-16。基於 v1.27（Lean 4.37.0 與 4.36.0，macOS arm64 與 Linux 全綠，Cranelift 0.138，
+> 更新日期：2026-12-16。基於 v1.28（Lean 4.37.0 與 4.36.0，macOS arm64 與 Linux 全綠，Cranelift 0.138，
 > 已能以 JIT 執行 leangui 的 GUI 應用）。細節與背景見 `README.md` 的「版本紀錄」與「未完成的項目」。
 
 ## 現況摘要
@@ -37,6 +37,21 @@
 - [x] 「開啟模組與 import」1.6 s → 約 0.7 s（讀 67 MB 快取、建 41 萬個名稱索引）、
   「索引宣告」1.4–1.7 s → 約 0；暖啟動再省約 2.3 s（同條件下約 9.1 s → 6.8–7 s）。
   冷啟動的 `@[export]` 掃描改成平行，略快或持平。
+
+### v1.28 — Cranelift 最佳化等級 ✅（2026-12-16 完成）
+
+- [x] **`opt_level` 預設 `speed`**：之前從未設定，用的是 Cranelift 的預設 `none`（沒有 GVN、常數折疊、
+  冗餘載入消除；milpdemo 的一個 10 行 IR 迴圈產生 4.5 KB 機器碼）。同條件（關閉快取）比較：
+  bench 的 countPrimes 106–131 → 78–80 ms（原生 62–76 ms），milpdemo 16.9 → 14.7 s。
+  JIT 工具鏈（`ruolean lean` 全部 JIT）預設仍是 `none`：冷啟動編譯 Samples.lean 25 s → 35 s，不划算
+  （暖啟動走快取，兩者相同）。`RUOLEAN_OPT=none|speed|speed_and_size` 可覆寫。
+- [x] 機器碼快取的鍵加入最佳化等級與暫存器配置演算法（之前改 `RUOLEAN_REGALLOC` 會讀到另一種設定的快取）。
+- [x] `rt::release`：一次釋放只取一次 thread-local 的空閒串列（macOS 每次存取 thread-local 都是一次
+  `_tlv_get_addr` 呼叫），沒有物件欄位的子物件（裝箱的 Float 等）直接釋放、不進工作堆疊。約 5%。
+- [x] 實驗後放棄：單執行緒時以一般讀改寫取代原子的引用計數（建立 Task／載入原生函式庫後才改用原子）。
+  Apple Silicon 上無競爭的 `ldadd` 很便宜，bench 與 milpdemo 都量不出差異，不值得增加的風險。
+- [x] 驗證：全部 `cargo test`、diff 測試 5 種模式（含 `RUOLEAN_OPT=none`）、前端測試（olean 與原生相同）、
+  clippy；全部 JIT 編譯 Samples.lean 在兩種等級下的 olean 與訊息都相同。
 
 ### v1.27 — leanai 需要 FFI 的執行檔 ✅（2026-12-16 完成）
 

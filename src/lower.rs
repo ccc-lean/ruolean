@@ -2659,12 +2659,11 @@ fn compile_with(
     flags.set("is_pic", "false").map_err(|e| e.to_string())?;
     // 暫存器配置：`RUOLEAN_REGALLOC` 可指定；`ruolean lean`（JIT 工具鏈）預設用 single_pass
     // （Cranelift 單趟配置，冷啟動編譯快約 20%；生成碼仍經全部測試驗證）。
-    let regalloc = std::env::var("RUOLEAN_REGALLOC").ok().or_else(|| {
-        crate::leanmode::jit_toolchain().then(|| "single_pass".to_string())
-    });
+    let regalloc = regalloc_algorithm();
     if let Some(a) = &regalloc {
         flags.set("regalloc_algorithm", a).map_err(|e| e.to_string())?;
     }
+    flags.set("opt_level", &opt_level()).map_err(|e| e.to_string())?;
     if std::env::var("RUOLEAN_VERIFY").as_deref() != Ok("1") {
         flags.set("enable_verifier", "false").map_err(|e| e.to_string())?;
     }
@@ -2991,6 +2990,21 @@ struct LazyState {
     /// 位址槽索引 → (宣告, 要定義的 FuncId, 是否為常數的本體)
     jobs: Vec<(Name, FuncId, bool)>,
     gen: usize,
+}
+
+/// Cranelift 的最佳化等級（v1.28）：`RUOLEAN_OPT` 可指定（`none`/`speed`/`speed_and_size`）。
+/// 預設 `speed`（egraph：GVN、常數折疊、冗餘載入消除，數值程式快 13–25%）；
+/// JIT 工具鏈（`ruolean lean` 全部 JIT）預設 `none`，冷啟動編譯 6 萬個函式時 `speed` 慢約 40%。
+pub fn opt_level() -> String {
+    std::env::var("RUOLEAN_OPT")
+        .unwrap_or_else(|_| if crate::leanmode::jit_toolchain() { "none" } else { "speed" }.to_string())
+}
+
+/// 暫存器配置演算法（`RUOLEAN_REGALLOC`；JIT 工具鏈預設 `single_pass`，其他用 Cranelift 的預設）。
+pub fn regalloc_algorithm() -> Option<String> {
+    std::env::var("RUOLEAN_REGALLOC")
+        .ok()
+        .or_else(|| crate::leanmode::jit_toolchain().then(|| "single_pass".to_string()))
 }
 
 /// 是否啟用惰性編譯（`RUOLEAN_LAZY=0` 關閉；`RUOLEAN_PERFMAP` 需要全部的位址，也關閉）。

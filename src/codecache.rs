@@ -473,6 +473,9 @@ pub fn begin(module: &JITModule, key: u64, lazy_jobs: usize) {
         hash_file(&mut h, &exe);
     }
     env!("CARGO_PKG_VERSION").hash(&mut h);
+    // 產生機器碼的設定不同，快取也要分開
+    crate::lower::opt_level().hash(&mut h);
+    crate::lower::regalloc_algorithm().hash(&mut h);
     let path = dir.join(format!("{:016x}.bin", h.finish()));
     clean_stale(&dir);
     let verify = std::env::var("RUOLEAN_CODE_CACHE_VERIFY").as_deref() == Ok("1");
