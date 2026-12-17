@@ -147,6 +147,7 @@ Lean 4.37.0-rc2）：
   `ruolean exe` 的機器碼快取預設開啟。v1.40 起 leanai 的 42 個執行檔中 37 個、`tests/` 的 29 個測試都與原生比對
   （其餘 5 個需要另外建置的 GUI shim 或下載的資料）；Int 的小數值運算不再經過大數（irnnconnect4 訓練快約 2 倍）。
   v1.41 起小物件的配置器按頁管理（同 mimalloc，釋放時放回所屬的頁），長時間執行後仍保有區域性：irnnconnect4 訓練再快約 1.85 倍（約 2.8 倍原生）。
+  v1.42 起整數寬度轉換、Nat 與 UInt 的互轉、Float32 轉換、`ByteArray.push` 在 JIT 中展開：irnnconnect4 訓練約 2.46 倍原生、gpt 訓練約 2.25 倍。
   需要 FFI 的執行檔（TLS 網頁、資料庫、ffmpeg、Metal 張量）以 `leanffi` 包成 dylib 後 `ruolean run --native`
   執行，結果與原生相同（v1.27）。`scripts/leanai-check.sh` 重做全部比對。
 - ruolean 的目標不是比原生 `lean` 快，而是**不依賴原生 Lean 編譯器／執行期**。

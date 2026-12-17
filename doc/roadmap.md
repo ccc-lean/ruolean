@@ -1,6 +1,6 @@
 # ruolean 版本計劃（Roadmap）
 
-> 更新日期：2026-12-17。基於 v1.41（Lean 4.37.0 與 4.36.0，macOS arm64 與 Linux 全綠，Cranelift 0.138，
+> 更新日期：2026-12-17。基於 v1.42（Lean 4.37.0 與 4.36.0，macOS arm64 與 Linux 全綠，Cranelift 0.138，
 > 已能以 JIT 執行 leangui 的 GUI 應用）。細節與背景見 `README.md` 的「版本紀錄」與「未完成的項目」。
 
 ## 現況摘要
@@ -29,8 +29,8 @@
 | v1.38 ✅（gpt 約 2.7 倍，未達 2.5 倍） | 函式內嵌 | 用 Cranelift 0.138 的 `Context::inline`（`cranelift_codegen::inline::Inline`）把小函式內嵌到呼叫端：`_boxed` 轉接函式、`_redArg`、`_lam_n`，以及 IR 指令數少於門檻的函式。小函式的 CLIF 在降階時保留一份；機器碼快取的鍵加上被內嵌函式的雜湊；惰性編譯時被呼叫端還沒降階就先降階 | gpt 訓練 ≤ 2.5 倍原生（v1.35 的目標）；冷啟動峰值不超過 v1.35 的 2.25 GB 加 10% |
 | v1.39 ✅（共用實體記憶體做不到） | 多個 ruolean 行程同時執行 | Lake 平行建置或 `lake exe --jit` 會同時啟動多個 ruolean：機器碼快取與 FFI 快取的寫入加上檔案鎖（現在只靠原子 rename，兩個行程會重複編譯、後寫的覆蓋先寫的）；暖啟動的機器碼快取改成唯讀 mmap，讓多個行程共用同一份實體記憶體。lake-plus 排入 `lake exe --jit` 後，再做端對端驗收 | 4 個行程同時冷啟動不會損壞快取、只編譯一次；兩個行程同時暖啟動時，合計 RSS 比兩倍單一行程少 30% 以上 |
 | ~~v1.41~~ | ~~物件不帶大小前綴~~（取消） | 先做的反向實驗：前綴加大到 16 位元組，gpt 的 cycles 不變（59.2G 對 59.0G），拿掉 8 位元組也賺不到 | — |
-| v1.41 | 按頁的空閒串列 | irnnconnect4 換成 Lean 的配置器（`RUOLEAN_LEAN_RUNTIME=1`）cycles 從 608G 降到 293G、指令數不變：慢在記憶體區域性。ruolean 每個大小類別只有一條全域 LIFO 空閒串列，執行久了連續配置的物件散落各處。改成 mimalloc 式的頁：64 KB 對齊的頁只放一個大小類別，釋放時放回所屬的頁，配置時先用完目前的頁；JIT 內嵌配置的形狀不變 | irnnconnect4 訓練 ≤ 3 倍原生；gpt、milpdemo 不變差；跨執行緒的壓力測試與前端都相同 |
-| v1.42 | 熱迴圈的程式碼品質 | 對照 gpt 與 irnnconnect4 的熱點函式（`Tensor.NDArray.broadcastIndex`、`strides`、`Array.zip`、`Array.ofFn`）的 CLIF 與 clang 的機器碼，找出 JIT 多做的事：重複的純量標記檢查、已知是小 Nat 的運算仍走溢位檢查、陣列讀取的邊界檢查與 inc、裝箱後馬上拆箱。在降階時依變數的型別與已做過的檢查去掉多餘的部分。Rust 實作的 extern 呼叫閉包（`apply_vec`，約 3.5%）改走與 v1.37 相同的快速路徑。irnnconnect4 訓練（v1.40 量測約 5.2 倍原生 cycles，指令數只多 2.1 倍）先查出每個指令慢的原因：熱點是 `toF32leBytes`／`ofF32leBytes`（逐位元組 push 的 ByteArray）、`transposeT`、`gatherOp` | gpt 訓練 ≤ 2.5 倍原生（v1.35 起的目標）；irnnconnect4 訓練 ≤ 2.5 倍；bench 的結果不變差 |
+| v1.41 ✅ | 按頁的空閒串列 | irnnconnect4 換成 Lean 的配置器（`RUOLEAN_LEAN_RUNTIME=1`）cycles 從 608G 降到 293G、指令數不變：慢在記憶體區域性。ruolean 每個大小類別只有一條全域 LIFO 空閒串列，執行久了連續配置的物件散落各處。改成 mimalloc 式的頁：64 KB 對齊的頁只放一個大小類別，釋放時放回所屬的頁，配置時先用完目前的頁；JIT 內嵌配置的形狀不變 | irnnconnect4 訓練 ≤ 3 倍原生；gpt、milpdemo 不變差；跨執行緒的壓力測試與前端都相同 |
+| v1.42 ✅ | 熱迴圈的程式碼品質 | 見下方 v1.42 的紀錄：gpt 2.25 倍、irnnconnect4 2.46 倍 | gpt、irnnconnect4 訓練 ≤ 2.5 倍原生 |
 | v1.43 | 冷啟動的記憶體回到 2.5 GB 以下 | 全部 JIT 的前端在所有快取都是空的時峰值約 2.6 GB（v1.39 量測）。以 `RUOLEAN_TIMING` 的記憶體欄位拆出各階段（模組索引、可達性走訪、編譯、機器碼快取寫入）的貢獻，削減最大的一項 | 所有快取都空時峰值 < 2.5 GB；只有機器碼快取空時 < 2.3 GB；暖啟動不超過 1.1 GB |
 | 等 lake-plus | `lake exe --jit` 端對端 | lake-plus 排入 ruolean 整合後：`lake exe --jit <名稱>` 呼叫 `ruolean exe`，ruolean 這邊補上需要的命令列選項與文件 | leanai 的執行檔都能以 `lake exe --jit` 執行，輸出與原生相同 |
 | 隨時插隊 | 跟進新版 Lean | 新的 Lean 版本（4.38…）一發佈就升級預設工具鏈，舊版只保留到 4.36；`leanai-check.sh` 與全部測試在新版通過 | 新版發佈後一週內完成 |
@@ -71,6 +71,25 @@ ruolean 一律使用原子操作，這是影響最廣的一項，所以先做（
 v1.36 的經驗：先用小實驗確認假設（例如「原子操作很貴」其實不成立），再全面改。
 
 ## 里程碑
+
+### v1.42 — 轉換與 ByteArray.push 的內聯 ✅（2026-12-17 完成）
+
+- 重新量測：v1.41 的配置器之後，gpt 訓練 1500 步 cycles 145.0G 對原生 64.3G（約 2.25 倍，v1.38 時 172G），v1.35 起的
+  ≤ 2.5 倍目標已達成；長時間執行的程式受益於區域性（600 步看不出差別）。
+- 取樣比較要用「整次執行」：只取一段時，兩邊所處的階段不同（irnnconnect4 的自我對弈與訓練用到的函式不同），
+  比例會失真；self time 也會因內嵌方式不同而轉移，要看包含子呼叫的時間。irnnconnect4 裡 `toF32leBytes` 包含子呼叫
+  約原生 2.75 倍，與整體相同，差距分散在每個元素的小操作上。
+- 試過但沒效果、已撤回：常數取值函式的命中路徑把一般載入加 `fence` 改成 acquire 載入（irnnconnect4 不變）。
+- [x] 新增 `conv_fast`（`src/lower.rs`），原本每次呼叫 Rust 函式的小操作改在 JIT 中展開（原生是 lean.h 的 inline 函式）：
+  `UIntN.toUIntM`（截斷／零擴展，只限 `UInt*`/`USize`）、`UIntN.ofNat`（純量時取低位元）、`UIntN.toNat`（裝箱）、
+  `Float.toFloat32`、`Float32.toFloat`、`Float(32).toBits`／`ofBits`、`ByteArray.push`（獨佔且容量足夠時原地寫入）。
+  大數、不獨佔、容量不足時呼叫原本的 extern。`toBits` 同 Lean 把所有 NaN 換成標準 NaN：第一版只做位元轉型，
+  差分測試的 `batFloat` 抓到 arm64 上超出定義域的 `asin` 產生負的 NaN（`0xFFF8…`），已修正。
+- [x] 機器碼快取的鍵加上 `RUOLEAN_ARRAY_INLINE`（v1.26 起就漏了：同一個執行檔換這個開關會載入另一種設定的機器碼）。
+- 結果（暖啟動）：irnnconnect4 訓練 cycles 329G → 288G（原生 117G，約 2.46 倍）；gpt、milpdemo 不變。
+- 驗證：轉換的邊界值（大數的 `ofNat`、UInt64 最大值的 `toNat`、各寬度截斷、Float32 的 NaN／無窮大／次正規數、共享的
+  ByteArray push）在 JIT、Lean 執行期模式、`lean --run` 都與原生相同；`cargo test` 全過、clippy 乾淨；各模式
+  （含 `RUOLEAN_ARRAY_INLINE=0`）的差分測試、多 Task 壓力程式、前端產物都相同；`leanai-check.sh` 83 項通過。
 
 ### v1.41 — 按頁的空閒串列 ✅（2026-12-17 完成；原定的「物件不帶大小前綴」取消）
 

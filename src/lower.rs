@@ -893,7 +893,13 @@ const AP_FAST_FIXED: usize = 3;
 
 /// 影響產生的機器碼的開關（機器碼快取的鍵要包含它們）。
 pub fn codegen_switches() -> String {
-    format!("ap_fast={} inline={} inline_max={}", ap_fast_enabled(), inline_enabled(), inline_max_nodes())
+    format!(
+        "ap_fast={} inline={} inline_max={} arr_inline={}",
+        ap_fast_enabled(),
+        inline_enabled(),
+        inline_max_nodes(),
+        arr_inline_enabled()
+    )
 }
 
 /// 內嵌的函式本體最多幾個 IR 節點（v1.38）；`RUOLEAN_INLINE_MAX` 可調整。
@@ -2091,6 +2097,156 @@ impl<'a, 'b> Lower<'a, 'b> {
         })
     }
 
+    /// 轉換與 ByteArray.push 的內聯（v1.42）：原生 Lean 是 lean.h 的 inline 函式，ruolean 原本每次呼叫 Rust 函式。
+    /// - `UIntN.toUIntM`：截斷或零擴展（只限 `UInt*`/`USize`：`IntN` 在 IR 中也是 UIntN 型別，但要符號延伸）
+    /// - `UIntN.ofNat`／`USize.ofNat`（借用的 Nat）：純量時取低位元，大數時呼叫原本的 extern
+    /// - `UIntN.toNat`：裝箱（UInt64/USize 超過裝箱純量的範圍時呼叫原本的 extern）
+    /// - `Float.toFloat32`、`Float32.toFloat`、`Float(32).toBits`（NaN 換成標準 NaN）／`ofBits`
+    /// - `ByteArray.push`：獨佔且容量足夠時原地寫入
+    fn conv_fast(&mut self, c: &Name, vals: &[Value], id: FuncId) -> Option<Value> {
+        if !arr_inline_enabled() {
+            return None;
+        }
+        let s = c.to_string();
+        let (prefix, op) = s.split_once('.')?;
+        if !matches!(prefix, "UInt8" | "UInt16" | "UInt32" | "UInt64" | "USize" | "Float" | "Float32" | "ByteArray") {
+            return None;
+        }
+        let d = self.sh.prog.get(c)?;
+        if !matches!(d.kind, DeclKind::Extern) || d.params.len() != vals.len() {
+            return None;
+        }
+        let pty = d.params.first()?.ty.clone();
+        let rty = d.result.clone();
+        let bits = |t: &IrType| match t {
+            IrType::UInt8 => Some(8),
+            IrType::UInt16 => Some(16),
+            IrType::UInt32 => Some(32),
+            IrType::UInt64 | IrType::USize => Some(64),
+            _ => None,
+        };
+        let i64t = types::I64;
+        if prefix == "ByteArray" {
+            if op != "push" || vals.len() != 2 || d.params[1].ty != IrType::UInt8 {
+                return None;
+            }
+            return Some(self.byte_array_push_fast(vals[0], vals[1], id));
+        }
+        if vals.len() != 1 {
+            return None;
+        }
+        let v = vals[0];
+        match (bits(&pty), bits(&rty)) {
+            // UIntN → UIntM
+            (Some(a), Some(b)) if op.starts_with("toUInt") || op == "toUSize" => {
+                if prefix == "Float" || prefix == "Float32" {
+                    return None;
+                }
+                let tb = cl(&rty).ok()?;
+                return Some(match a.cmp(&b) {
+                    std::cmp::Ordering::Greater => self.fb.ins().ireduce(tb, v),
+                    std::cmp::Ordering::Less => self.fb.ins().uextend(tb, v),
+                    std::cmp::Ordering::Equal => v,
+                });
+            }
+            // Nat → UIntN
+            (None, Some(b)) if op == "ofNat" && matches!(pty, IrType::Object | IrType::TObject) && d.params[0].borrow => {
+                let tb = cl(&rty).ok()?;
+                let fast = self.fb.create_block();
+                let slow = self.fb.create_block();
+                let done = self.fb.create_block();
+                self.fb.append_block_param(done, tb);
+                let sc = self.fb.ins().band_imm_s(v, 1);
+                self.fb.ins().brif(sc, fast, &[], slow, &[]);
+                self.fb.switch_to_block(fast);
+                let u = self.fb.ins().ushr_imm_s(v, 1);
+                let r = if b == 64 { u } else { self.fb.ins().ireduce(tb, u) };
+                self.fb.ins().jump(done, &[r.into()]);
+                self.fb.switch_to_block(slow);
+                let r2 = self.call_id(id, &[v])?;
+                self.fb.ins().jump(done, &[r2.into()]);
+                self.fb.switch_to_block(done);
+                return Some(self.fb.block_params(done)[0]);
+            }
+            // UIntN → Nat
+            (Some(a), None) if op == "toNat" && matches!(rty, IrType::Object | IrType::TObject) => {
+                let w = if a == 64 { v } else { self.fb.ins().uextend(i64t, v) };
+                if a < 64 {
+                    let sh = self.fb.ins().ishl_imm_s(w, 1);
+                    return Some(self.fb.ins().bor_imm_s(sh, 1));
+                }
+                // 裝箱純量最多 63 位元
+                let fast = self.fb.create_block();
+                let slow = self.fb.create_block();
+                let done = self.fb.create_block();
+                self.fb.append_block_param(done, i64t);
+                let big = self.fb.ins().ushr_imm_s(w, 63);
+                self.fb.ins().brif(big, slow, &[], fast, &[]);
+                self.fb.switch_to_block(fast);
+                let sh = self.fb.ins().ishl_imm_s(w, 1);
+                let r = self.fb.ins().bor_imm_s(sh, 1);
+                self.fb.ins().jump(done, &[r.into()]);
+                self.fb.switch_to_block(slow);
+                let r2 = self.call_id(id, &[v])?;
+                self.fb.ins().jump(done, &[r2.into()]);
+                self.fb.switch_to_block(done);
+                return Some(self.fb.block_params(done)[0]);
+            }
+            _ => {}
+        }
+        // 浮點轉換。`toBits` 同 Lean（`lean_float_to_bits`）把所有 NaN 換成標準 NaN：
+        // 不同運算產生的 NaN 符號與酬載不同（例如 arm64 上超出定義域的 asin 是負的 NaN）
+        let (ity, canon) = match (prefix, op, &pty, &rty) {
+            ("Float", "toBits", IrType::Float, IrType::UInt64) => (types::I64, 0x7FF8_0000_0000_0000i64),
+            ("Float32", "toBits", IrType::Float32, IrType::UInt32) => (types::I32, 0x7FC0_0000i64),
+            _ => (types::INVALID, 0),
+        };
+        if ity != types::INVALID {
+            let bits = self.fb.ins().bitcast(ity, MemFlagsData::new(), v);
+            let nan = self.fb.ins().fcmp(FloatCC::Unordered, v, v);
+            let c = self.fb.ins().iconst(ity, canon);
+            return Some(self.fb.ins().select(nan, c, bits));
+        }
+        let ins = self.fb.ins();
+        Some(match (prefix, op, &pty, &rty) {
+            ("Float", "toFloat32", IrType::Float, IrType::Float32) => ins.fdemote(types::F32, v),
+            ("Float32", "toFloat", IrType::Float32, IrType::Float) => ins.fpromote(types::F64, v),
+            ("Float32", "ofBits", IrType::UInt32, IrType::Float32) => ins.bitcast(types::F32, MemFlagsData::new(), v),
+            ("Float", "ofBits", IrType::UInt64, IrType::Float) => ins.bitcast(types::F64, MemFlagsData::new(), v),
+            _ => return None,
+        })
+    }
+
+    /// `ByteArray.push a b`（擁有 a）：a 獨佔（rc == 1）且大小 < 容量時原地寫入（`lean_sarray_object`：
+    /// 大小 @8、容量 @16、資料 @24）；否則呼叫原本的 extern。
+    fn byte_array_push_fast(&mut self, a: Value, b: Value, id: FuncId) -> Value {
+        let i64t = types::I64;
+        let fast = self.fb.create_block();
+        let check = self.fb.create_block();
+        let slow = self.fb.create_block();
+        let done = self.fb.create_block();
+        self.fb.append_block_param(done, i64t);
+        let rc = self.load_at(types::I32, a, 0);
+        let uniq = self.fb.ins().icmp_imm_s(IntCC::Equal, rc, 1);
+        self.fb.ins().brif(uniq, check, &[], slow, &[]);
+        self.fb.switch_to_block(check);
+        let n = self.load_at(i64t, a, 8);
+        let cap = self.load_at(i64t, a, 16);
+        let room = self.fb.ins().icmp(IntCC::UnsignedLessThan, n, cap);
+        self.fb.ins().brif(room, fast, &[], slow, &[]);
+        self.fb.switch_to_block(fast);
+        let p = self.fb.ins().iadd(a, n);
+        self.fb.ins().store(MemFlagsData::trusted(), b, p, 24);
+        let n1 = self.fb.ins().iadd_imm_s(n, 1);
+        self.fb.ins().store(MemFlagsData::trusted(), n1, a, 8);
+        self.fb.ins().jump(done, &[a.into()]);
+        self.fb.switch_to_block(slow);
+        let r = self.call_id(id, &[a, b]).expect("ByteArray.push 有回傳值");
+        self.fb.ins().jump(done, &[r.into()]);
+        self.fb.switch_to_block(done);
+        self.fb.block_params(done)[0]
+    }
+
     /// 元素 `i`（未裝箱的索引）的位址減 24：`a + 8i`，配合 `load_at(.., 24)`。
     fn arr_slot(&mut self, a: Value, i: Value) -> Value {
         let off = self.fb.ins().ishl_imm_s(i, 3);
@@ -2489,6 +2645,9 @@ impl<'a, 'b> Lower<'a, 'b> {
                     }
                 }
                 if let Some(v) = self.scalar_fast(c, &vals) {
+                    return Ok(v);
+                }
+                if let Some(v) = self.conv_fast(c, &vals, id) {
                     return Ok(v);
                 }
                 if let Some((op, borrowed)) = arr_fast_op(c, vals.len()) {
