@@ -4,6 +4,8 @@
 > Lean 4.37.0-rc2、`cargo build --release`。每次量測前確認沒有其他大量佔用記憶體的程式；
 > 8 GB 的機器在記憶體吃緊時誤差很大，請以同一台機器、同一執行檔連跑數次的中位數為準。
 
+> 原生編譯、Lean 直譯器（`lean --run`）與 ruolean 三者的比較（v1.45）見 [compile-interp-jit.md](compile-interp-jit.md)。
+
 ## 先講結論
 
 - **當 Lean 編譯器用**：原生 `lean` 快得多（同一個小檔案 0.1–0.3 s）。ruolean 的價值不是比
