@@ -11,6 +11,7 @@ pub mod hash;
 pub mod io;
 pub mod ir;
 pub mod jit;
+pub mod jitmem;
 pub mod leanmode;
 pub mod leanrt;
 pub mod leanrt_fns;

@@ -403,8 +403,10 @@ struct State {
     loaded: HashMap<u32, EntryInfo>,
     /// 名稱索引 → 這個模組中的重定位目標（載入時解析一次）
     targets: Vec<Option<ModuleRelocTarget>>,
-    /// 這次新編譯的（已編碼、壓縮，見 `encode_entry`）
-    fresh: HashMap<u32, Vec<u8>>,
+    /// 這次新編譯的（已編碼、壓縮，見 `encode_entry`）：在 `spill` 中的位置與長度
+    fresh: HashMap<u32, (u64, u32)>,
+    /// 新編譯的函式寫到暫存檔，不留在記憶體到行程結束（v1.43：冷啟動的前端約 160 MB）
+    spill: Spill,
     /// 解壓縮用的常駐解壓器與緩衝（避免每個函式配置）
     decompressor: zstd::bulk::Decompressor<'static>,
     scratch: Vec<u8>,
@@ -522,6 +524,7 @@ pub fn begin(module: &JITModule, key: u64, lazy_jobs: usize) {
         loaded,
         targets,
         fresh: HashMap::new(),
+        spill: Spill::default(),
         decompressor: zstd::bulk::Decompressor::new().expect("zstd 解壓器"),
         scratch: Vec::new(),
         hits: 0,
@@ -584,7 +587,82 @@ pub fn record(decls: &ModuleDeclarations, codes: &[Code]) {
                 }
             }
         }
-        st.fresh.insert(name, encode_entry(&s));
+        let e = encode_entry(&s);
+        let at = st.spill.push(&st.path, &e);
+        st.fresh.insert(name, (at, e.len() as u32));
+    }
+}
+
+/// 新編譯函式的暫存檔（開啟後立即刪除檔名，行程結束時系統回收）。開不了檔時退回記憶體。
+#[derive(Default)]
+struct Spill {
+    file: Option<std::io::BufWriter<std::fs::File>>,
+    mem: Vec<u8>,
+    len: u64,
+    tried: bool,
+}
+
+impl Spill {
+    /// 附加一筆，回傳它的位置。
+    fn push(&mut self, cache: &std::path::Path, e: &[u8]) -> u64 {
+        if !self.tried {
+            self.tried = true;
+            self.file = Self::open(cache).map(|f| std::io::BufWriter::with_capacity(1 << 20, f));
+        }
+        let at = self.len;
+        self.len += e.len() as u64;
+        if let Some(f) = self.file.as_mut() {
+            if f.write_all(e).is_ok() {
+                return at;
+            }
+            // 寫入失敗（例如磁碟滿）：之後的都放記憶體；已寫的位置不再可靠，整個放棄
+            self.file = None;
+            self.len = u64::MAX;
+        }
+        if self.len != u64::MAX {
+            self.mem.extend_from_slice(e);
+        }
+        at
+    }
+
+    fn open(cache: &std::path::Path) -> Option<std::fs::File> {
+        std::fs::create_dir_all(cache.parent()?).ok()?;
+        let p = cache.with_extension(format!("spill{}", std::process::id()));
+        let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&p).ok()?;
+        let _ = std::fs::remove_file(&p);
+        Some(f)
+    }
+
+    /// 寫完的內容（mmap 暫存檔，或記憶體中的位元組）；寫入失敗過時回傳 `None`。
+    fn finish(&mut self) -> Option<SpillData<'_>> {
+        if self.len == u64::MAX {
+            return None;
+        }
+        match self.file.take() {
+            Some(w) => {
+                let f = w.into_inner().ok()?;
+                if self.len == 0 {
+                    return Some(SpillData::Mem(&self.mem));
+                }
+                let m = unsafe { memmap2::Mmap::map(&f) }.ok()?;
+                Some(SpillData::Map(m))
+            }
+            None => Some(SpillData::Mem(&self.mem)),
+        }
+    }
+}
+
+enum SpillData<'a> {
+    Map(memmap2::Mmap),
+    Mem(&'a [u8]),
+}
+
+impl SpillData<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            SpillData::Map(m) => m,
+            SpillData::Mem(b) => b,
+        }
     }
 }
 
@@ -604,6 +682,11 @@ pub fn finish() -> Option<(usize, usize)> {
     if st.fresh.is_empty() {
         return Some(r);
     }
+    let timing = std::env::var_os("RUOLEAN_TIMING").is_some();
+    if timing {
+        eprintln!("[codecache] 寫回之前{}", crate::lower::footprint_note());
+
+    }
     // 載入的項目原樣複製檔案中的位元組（不解壓縮再壓縮），新編譯的覆蓋同名的
     let mut funcs: HashMap<u32, &[u8]> = HashMap::with_capacity(st.loaded.len() + st.fresh.len());
     if let Some(data) = st.data.as_ref() {
@@ -611,10 +694,18 @@ pub fn finish() -> Option<(usize, usize)> {
             funcs.insert(k, &data[info.whole.clone()]);
         }
     }
-    for (k, v) in &st.fresh {
-        funcs.insert(*k, v);
+    let Some(spilled) = st.spill.finish() else {
+        eprintln!("[codecache] 新編譯的函式暫存失敗，不寫回 {}", st.path.display());
+        st.fresh = HashMap::new();
+        st.spill = Spill::default();
+        return Some(r);
+    };
+    let sb = spilled.bytes();
+    for (k, &(at, n)) in &st.fresh {
+        funcs.insert(*k, &sb[at as usize..at as usize + n as usize]);
     }
-    let pool = POOL_STATE.lock().unwrap().as_ref().map(|p| p.entries.clone()).unwrap_or_default();
+    let pool_g = POOL_STATE.lock().unwrap();
+    let pool: &[PoolEntry] = pool_g.as_ref().map(|p| &p.entries[..]).unwrap_or_default();
     let write = || -> std::io::Result<Option<u64>> {
         std::fs::create_dir_all(st.path.parent().expect("快取目錄"))?;
         // 多個行程同時執行同一個程式（v1.39）：寫入時持有鎖；另一個行程在我們載入之後已寫入
@@ -627,7 +718,7 @@ pub fn finish() -> Option<(usize, usize)> {
         }
         let tmp = st.path.with_extension(format!("tmp{}", std::process::id()));
         let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
-        let n = encode(&mut f, st.lazy_jobs, &st.names, &pool, &funcs)?;
+        let n = encode(&mut f, st.lazy_jobs, &st.names, pool, &funcs)?;
         f.flush()?;
         drop(f);
         std::fs::rename(&tmp, &st.path)?;
@@ -636,17 +727,20 @@ pub fn finish() -> Option<(usize, usize)> {
     match write() {
         Err(e) => eprintln!("[codecache] 無法寫入 {}: {e}", st.path.display()),
         Ok(n) => {
-            if std::env::var_os("RUOLEAN_TIMING").is_some() {
+            if timing {
                 match n {
-                    Some(n) => eprintln!("[codecache] 寫入 {}（{n} 位元組）", st.path.display()),
+                    Some(n) => eprintln!("[codecache] 寫入 {}（{n} 位元組）{}", st.path.display(), crate::lower::footprint_note()),
                     None => eprintln!("[codecache] 保留另一個行程寫入的 {}（函式不比這次少）", st.path.display()),
                 }
             }
         }
     }
     drop(funcs);
-    // 已寫出：清掉，同一個行程再呼叫一次（例如 atexit）時不重寫
+    drop(pool_g);
+    drop(spilled);
+    // 已寫出：清掉，同一個行程再呼叫一次（例如 atexit）時不重寫；之後再新編譯的從新的暫存檔開始
     st.fresh = HashMap::new();
+    st.spill = Spill::default();
     Some(r)
 }
 

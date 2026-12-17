@@ -3131,9 +3131,30 @@ pub fn phys_footprint() -> Option<u64> {
     None
 }
 
-/// `RUOLEAN_TIMING` 的記憶體註記（「［記憶體 123 MB］」）。
+/// 行程到目前為止的最大 phys_footprint（`rusage_info_v4` 的 lifetime_max_phys_footprint，與
+/// `/usr/bin/time -l` 的 peak memory footprint 相同）；其他平台回傳 `None`。
+pub fn peak_footprint() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+        }
+        let mut buf = [0u64; 64];
+        let r = unsafe { proc_pid_rusage(std::process::id() as i32, 4, buf.as_mut_ptr()) };
+        if r == 0 {
+            return Some(buf[30]);
+        }
+    }
+    None
+}
+
+/// `RUOLEAN_TIMING` 的記憶體註記（「［記憶體 123 MB，峰值 456 MB］」）。
 pub fn footprint_note() -> String {
-    phys_footprint().map(|b| format!("［記憶體 {} MB］", b >> 20)).unwrap_or_default()
+    match (phys_footprint(), peak_footprint()) {
+        (Some(b), Some(p)) => format!("［記憶體 {} MB，峰值 {} MB］", b >> 20, p >> 20),
+        (Some(b), None) => format!("［記憶體 {} MB］", b >> 20),
+        _ => String::new(),
+    }
 }
 
 /// `RUOLEAN_TIMING`：函式本體在 Cranelift 程式碼產生（`define_function`）花的時間。
@@ -3288,6 +3309,21 @@ fn compile_with(
     native: &HashMap<String, usize>,
     lazy: bool,
 ) -> Result<Compiled, String> {
+    let r = compile_with_inner(prog, roots, lenient, native, lazy);
+    if r.is_err() {
+        // 中途出錯時沒有走到 finalize：讓這條執行緒回到可執行（見 `jitmem`）
+        crate::jitmem::exec_mode();
+    }
+    r
+}
+
+fn compile_with_inner(
+    prog: &Program,
+    roots: &[Name],
+    lenient: bool,
+    native: &HashMap<String, usize>,
+    lazy: bool,
+) -> Result<Compiled, String> {
     let gen = COMPILE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut tph = std::time::Instant::now();
     // 1. 收集可達宣告（暖啟動時直接重放 `reachcache` 的結果，不解碼 IR）
@@ -3328,6 +3364,9 @@ fn compile_with(
         .map_err(|e| e.to_string())?;
     let isa_keep = isa.clone();
     let mut jb = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+    if let Some(p) = crate::jitmem::provider() {
+        jb.memory_provider(p);
+    }
     let helpers = rt_helpers();
     for h in &helpers {
         jb.symbol(format!("rt:{}", h.name), h.ptr as *const u8);
@@ -3813,7 +3852,10 @@ pub fn check_lowering(prog: &Program, names: &[Name]) -> Vec<(Name, String)> {
         flags.set("is_pic", "false").expect("flag");
         cranelift_native::builder().expect("isa").finish(settings::Flags::new(flags)).expect("isa")
     };
-    let jb = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+    let mut jb = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+    if let Some(p) = crate::jitmem::provider() {
+        jb.memory_provider(p);
+    }
     let mut module = JITModule::new(jb);
     RtData::declare(&mut module).expect("資料符號");
     let helpers = rt_helpers();

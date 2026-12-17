@@ -1,6 +1,6 @@
 # ruolean 版本計劃（Roadmap）
 
-> 更新日期：2026-12-17。基於 v1.42（Lean 4.37.0 與 4.36.0，macOS arm64 與 Linux 全綠，Cranelift 0.138，
+> 更新日期：2026-12-17。基於 v1.43（Lean 4.37.0 與 4.36.0，macOS arm64 與 Linux 全綠，Cranelift 0.138，
 > 已能以 JIT 執行 leangui 的 GUI 應用）。細節與背景見 `README.md` 的「版本紀錄」與「未完成的項目」。
 
 ## 現況摘要
@@ -31,7 +31,7 @@
 | ~~v1.41~~ | ~~物件不帶大小前綴~~（取消） | 先做的反向實驗：前綴加大到 16 位元組，gpt 的 cycles 不變（59.2G 對 59.0G），拿掉 8 位元組也賺不到 | — |
 | v1.41 ✅ | 按頁的空閒串列 | irnnconnect4 換成 Lean 的配置器（`RUOLEAN_LEAN_RUNTIME=1`）cycles 從 608G 降到 293G、指令數不變：慢在記憶體區域性。ruolean 每個大小類別只有一條全域 LIFO 空閒串列，執行久了連續配置的物件散落各處。改成 mimalloc 式的頁：64 KB 對齊的頁只放一個大小類別，釋放時放回所屬的頁，配置時先用完目前的頁；JIT 內嵌配置的形狀不變 | irnnconnect4 訓練 ≤ 3 倍原生；gpt、milpdemo 不變差；跨執行緒的壓力測試與前端都相同 |
 | v1.42 ✅ | 熱迴圈的程式碼品質 | 見下方 v1.42 的紀錄：gpt 2.25 倍、irnnconnect4 2.46 倍 | gpt、irnnconnect4 訓練 ≤ 2.5 倍原生 |
-| v1.43 | 冷啟動的記憶體回到 2.5 GB 以下 | 全部 JIT 的前端在所有快取都是空的時峰值約 2.6 GB（v1.39 量測）。以 `RUOLEAN_TIMING` 的記憶體欄位拆出各階段（模組索引、可達性走訪、編譯、機器碼快取寫入）的貢獻，削減最大的一項 | 所有快取都空時峰值 < 2.5 GB；只有機器碼快取空時 < 2.3 GB；暖啟動不超過 1.1 GB |
+| v1.43 ✅ | 冷啟動的記憶體回到 2.5 GB 以下 | 見下方 v1.43 的紀錄：JIT 機器碼緊密排列，所有快取都空時 1.34 GB | 所有快取都空時峰值 < 2.5 GB；只有機器碼快取空時 < 2.3 GB；暖啟動不超過 1.1 GB |
 | 等 lake-plus | `lake exe --jit` 端對端 | lake-plus 排入 ruolean 整合後：`lake exe --jit <名稱>` 呼叫 `ruolean exe`，ruolean 這邊補上需要的命令列選項與文件 | leanai 的執行檔都能以 `lake exe --jit` 執行，輸出與原生相同 |
 | 隨時插隊 | 跟進新版 Lean | 新的 Lean 版本（4.38…）一發佈就升級預設工具鏈，舊版只保留到 4.36；`leanai-check.sh` 與全部測試在新版通過 | 新版發佈後一週內完成 |
 | 之後 | Mathlib、Linux | Mathlib 的建置與比對（v1.14 已能解碼）；Linux 由其他工作階段處理 | — |
@@ -71,6 +71,24 @@ ruolean 一律使用原子操作，這是影響最廣的一項，所以先做（
 v1.36 的經驗：先用小實驗確認假設（例如「原子操作很貴」其實不成立），再全面改。
 
 ## 里程碑
+
+### v1.43 — JIT 機器碼緊密排列 ✅（2026-12-17 完成）
+
+- `RUOLEAN_TIMING` 的記憶體欄位加上峰值（`rusage_info_v4` 的 lifetime_max_phys_footprint，同 `/usr/bin/time -l`）；
+  機器碼快取寫回前後也印出記憶體。各階段的數字在多執行緒下會互相滲透（背景執行緒同時配置），只看峰值與結尾。
+- 用 `vmmap -summary` 比較冷、暖啟動的結尾：malloc 只差約 340 MB，`VM_ALLOCATE` 冷啟動 968 MB（57948 個區塊）、
+  暖啟動 141 MB（1320 個）。原因是 cranelift-jit 的 `SystemMemoryProvider`：每次 `finalize_definitions` 都結束
+  目前的區塊（已設成可執行的頁不能再寫），下一個函式從新的一頁（16 KB）開始；惰性編譯每次只放入一兩個函式
+  就 finalize，4.1 萬次惰性編譯各用掉至少一頁（程式碼與資料各一）。暖啟動時快取中的函式一次全部放入，沒有這個問題。
+- [x] `src/jitmem.rs`：macOS arm64 上自己的 `JITMemoryProvider`。機器碼從 64 MB 的 `MAP_JIT` 區段遞增配置，
+  寫入的執行緒在配置時以 `pthread_jit_write_protect_np(0)` 切到可寫，finalize 時清除寫過範圍的指令快取並切回
+  可執行；其他執行緒同時執行同一頁的舊函式不受影響。資料從一般的讀寫區段配置。編譯中途出錯時
+  （`compile_with` 回傳錯誤）切回可執行。`RUOLEAN_JIT_MEM=system` 改回 cranelift-jit 的預設。
+- [x] 機器碼快取：新編譯的函式（已壓縮）寫到開啟後即刪除檔名的暫存檔，不留在記憶體到行程結束；寫回時 mmap
+  暫存檔。寫回時不再複製常數池。
+- 結果（`ruolean lean samples/Samples.lean`，峰值 phys_footprint）：所有快取都空 2.50 → 1.34 GB；只有機器碼快取空
+  2.33 → 1.39 GB；暖啟動 1.05 → 1.03 GB；不用機器碼快取 2.11 → 1.27 GB。產物與原生 `lean` 相同。
+  全部 JIT 的 Lake 建置每個行程從約 1.7 GB 降到約 1.0～1.4 GB。
 
 ### v1.42 — 轉換與 ByteArray.push 的內聯 ✅（2026-12-17 完成）
 

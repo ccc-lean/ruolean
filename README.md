@@ -147,6 +147,7 @@ Lean 4.37.0-rc2）：
   `ruolean exe` 的機器碼快取預設開啟。v1.40 起 leanai 的 42 個執行檔中 37 個、`tests/` 的 29 個測試都與原生比對
   （其餘 5 個需要另外建置的 GUI shim 或下載的資料）；Int 的小數值運算不再經過大數（irnnconnect4 訓練快約 2 倍）。
   v1.41 起小物件的配置器按頁管理（同 mimalloc，釋放時放回所屬的頁），長時間執行後仍保有區域性：irnnconnect4 訓練再快約 1.85 倍（約 2.8 倍原生）。
+  v1.43 起 JIT 機器碼緊密排列：全部 JIT 的前端冷啟動峰值約 1.35 GB（原本 2.5 GB），暖啟動約 1.0 GB。
   v1.42 起整數寬度轉換、Nat 與 UInt 的互轉、Float32 轉換、`ByteArray.push` 在 JIT 中展開：irnnconnect4 訓練約 2.46 倍原生、gpt 訓練約 2.25 倍。
   需要 FFI 的執行檔（TLS 網頁、資料庫、ffmpeg、Metal 張量）以 `leanffi` 包成 dylib 後 `ruolean run --native`
   執行，結果與原生相同（v1.27）。`scripts/leanai-check.sh` 重做全部比對。
@@ -172,7 +173,9 @@ cargo build && ./target/debug/ruolean ir-check "$LEAN_LIB/Init" 2>&1 | tail -3
 ## 已知的 Apple arm64 注意事項
 
 - Apple arm64 的 ABI 要求小於 32 位元的整數參數做擴充；生成的簽名已標註 `uext`（v0.7），實機差分測試全綠。
-- JIT 記憶體的寫入/執行切換（`MAP_JIT`）在 Apple Silicon 上運作正常（cranelift-jit 0.104）。
+- JIT 記憶體（v1.43）：macOS arm64 上機器碼放在 `MAP_JIT` 的區段，寫入的執行緒以 `pthread_jit_write_protect_np`
+  切換可寫／可執行，惰性編譯的函式緊密排列（`src/jitmem.rs`）；cranelift-jit 預設每次 finalize 都從新的一頁開始，
+  冷啟動的前端因此多用約 900 MB。`RUOLEAN_JIT_MEM=system` 改回預設。
 
 ## 除錯經驗
 
