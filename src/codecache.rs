@@ -172,7 +172,9 @@ fn to_stored(names: &mut Names, decls: &ModuleDeclarations, code: &Code) -> Opti
 
 // ───────────────────── 檔案格式 ─────────────────────
 
-const MAGIC: &[u8; 8] = b"RUOLCC03";
+// v1.46 的格式：檔頭是整個程式的 fingerprint 與惰性編譯位址槽的順序（每槽一個連結名稱，空字串是空槽），
+// 每個函式另存一個 tag（它所在模組的 trace 加上整個程式的共同設定）。程式改了以後，tag 沒變的函式照樣沿用。
+const MAGIC: &[u8; 8] = b"RUOLCC04";
 
 struct W(Vec<u8>);
 impl W {
@@ -235,9 +237,13 @@ impl<'a> R<'a> {
 
 /// 寫出快取檔：檔頭、名稱表、常數池先組好（不大），各函式的項目直接串流寫入（v1.33，
 /// 原本整個檔案約 160 MB 先在記憶體裡組好，正好在行程記憶體最高的時候）。
-fn encode(out: &mut impl Write, lazy_jobs: u64, names: &Names, pool: &[PoolEntry], funcs: &HashMap<u32, &[u8]>) -> std::io::Result<u64> {
+fn encode(out: &mut impl Write, prog_fp: u64, slots: &[String], names: &Names, pool: &[PoolEntry], funcs: &HashMap<u32, (u64, &[u8])>) -> std::io::Result<u64> {
     let mut w = W(MAGIC.to_vec());
-    w.u64(lazy_jobs);
+    w.u64(prog_fp);
+    w.u32(slots.len() as u32);
+    for n in slots {
+        w.bytes(n.as_bytes());
+    }
     w.u32(names.list.len() as u32);
     for n in &names.list {
         w.bytes(n.as_bytes());
@@ -261,9 +267,11 @@ fn encode(out: &mut impl Write, lazy_jobs: u64, names: &Names, pool: &[PoolEntry
     out.write_all(&w.0)?;
     let mut total = w.0.len() as u64;
     for k in ks {
+        let (tag, e) = funcs[k];
         out.write_all(&k.to_le_bytes())?;
-        out.write_all(funcs[k])?;
-        total += 4 + funcs[k].len() as u64;
+        out.write_all(&tag.to_le_bytes())?;
+        out.write_all(e)?;
+        total += 12 + e.len() as u64;
     }
     Ok(total)
 }
@@ -303,12 +311,15 @@ struct EntryInfo {
     bytes: std::ops::Range<usize>,
     relocs: std::ops::Range<usize>,
     nrelocs: u32,
-    /// 整個項目（名稱索引之後）在檔案中的範圍：寫回時原樣複製
+    /// 整個項目（名稱索引與 tag 之後）在檔案中的範圍：寫回時原樣複製
     whole: std::ops::Range<usize>,
+    /// 產生時的 tag（見 [`begin`]）
+    tag: u64,
 }
 
 struct File {
-    lazy_jobs: u64,
+    prog_fp: u64,
+    slots: Vec<String>,
     names: Names,
     pool: Vec<PoolEntry>,
     funcs: HashMap<u32, EntryInfo>,
@@ -319,7 +330,11 @@ fn decode(data: &[u8]) -> Option<File> {
     if r.take(8)? != MAGIC {
         return None;
     }
-    let lazy_jobs = r.u64()?;
+    let prog_fp = r.u64()?;
+    let mut slots = Vec::new();
+    for _ in 0..r.u32()? {
+        slots.push(r.string()?);
+    }
     let mut names = Names::default();
     for _ in 0..r.u32()? {
         let n = r.string()?;
@@ -338,6 +353,7 @@ fn decode(data: &[u8]) -> Option<File> {
     let mut funcs = HashMap::with_capacity(n);
     for _ in 0..n {
         let name = r.u32()?;
+        let tag = r.u64()?;
         let wstart = r.pos();
         let align = r.u64()?;
         let compressed = r.u8()? != 0;
@@ -356,9 +372,9 @@ fn decode(data: &[u8]) -> Option<File> {
             names.list.get((target & !LIBCALL) as usize)?;
             let _addend = r.u64()?;
         }
-        funcs.insert(name, EntryInfo { align, orig_len, compressed, bytes: bstart..b, relocs: rstart..r.pos(), nrelocs: k as u32, whole: wstart..r.pos() });
+        funcs.insert(name, EntryInfo { align, orig_len, compressed, bytes: bstart..b, relocs: rstart..r.pos(), nrelocs: k as u32, whole: wstart..r.pos(), tag });
     }
-    Some(File { lazy_jobs, names, pool, funcs })
+    Some(File { prog_fp, slots, names, pool, funcs })
 }
 
 /// 從 mmap 的一塊位元組解析重定位（`define_cached` 用）。
@@ -392,10 +408,17 @@ fn entry_stored(data: &[u8], info: &EntryInfo, names: &Names) -> Option<Stored> 
 
 // ───────────────────── 一次執行的快取狀態 ─────────────────────
 
+/// 函式的連結名稱 → 這次執行的 tag（見 [`begin`]）。
+pub type Tagger = Box<dyn Fn(&str) -> Option<u64> + Send>;
+
 struct State {
     path: PathBuf,
     verify: bool,
-    lazy_jobs: u64,
+    prog_fp: u64,
+    slots: Vec<String>,
+    tagger: Tagger,
+    /// 載入時檔案中的函式數（寫回時判斷另一個行程是否已寫入）
+    orig_count: usize,
     names: Names,
     /// 快取檔（mmap）：函式的位元組直接從這裡切片，不另外配置。
     data: Option<memmap2::Mmap>,
@@ -403,8 +426,8 @@ struct State {
     loaded: HashMap<u32, EntryInfo>,
     /// 名稱索引 → 這個模組中的重定位目標（載入時解析一次）
     targets: Vec<Option<ModuleRelocTarget>>,
-    /// 這次新編譯的（已編碼、壓縮，見 `encode_entry`）：在 `spill` 中的位置與長度
-    fresh: HashMap<u32, (u64, u32)>,
+    /// 這次新編譯的（已編碼、壓縮，見 `encode_entry`）：在 `spill` 中的位置、長度與 tag
+    fresh: HashMap<u32, (u64, u32, u64)>,
     /// 新編譯的函式寫到暫存檔，不留在記憶體到行程結束（v1.43：冷啟動的前端約 160 MB）
     spill: Spill,
     /// 解壓縮用的常駐解壓器與緩衝（避免每個函式配置）
@@ -478,10 +501,21 @@ fn clean_stale(dir: &Path) {
     }
 }
 
-pub fn begin(module: &JITModule, key: u64, lazy_jobs: usize) {
-    let Some(dir) = cache_dir() else { return };
+/// `open` 讀好、`begin` 才使用的快取檔。
+struct Opened {
+    path: PathBuf,
+    file: Option<(memmap2::Mmap, File)>,
+}
+
+static OPENED: Mutex<Option<Opened>> = Mutex::new(None);
+
+/// 打開這個程式（`key`：入口與影響降階的設定，不含模組內容）的快取檔，回傳上次的惰性編譯位址槽順序
+///（呼叫端讓同名的函式用同一個槽，沿用的機器碼裡的槽號才對得上）。常數池已有內容時不使用快取。
+pub fn open(key: u64) -> Vec<String> {
+    *OPENED.lock().unwrap() = None;
+    let Some(dir) = cache_dir() else { return Vec::new() };
     if !pool_is_empty() {
-        return;
+        return Vec::new();
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     use std::hash::{Hash, Hasher};
@@ -496,12 +530,32 @@ pub fn begin(module: &JITModule, key: u64, lazy_jobs: usize) {
     crate::lower::codegen_switches().hash(&mut h);
     let path = dir.join(format!("{:016x}.bin", h.finish()));
     clean_stale(&dir);
+    let mapped = std::fs::File::open(&path).ok().and_then(|fh| unsafe { memmap2::Mmap::map(&fh) }.ok());
+    let mut file = mapped.and_then(|m| decode(&m).map(|f| (m, f)));
+    let slots = file.as_mut().map(|(_, f)| std::mem::take(&mut f.slots)).unwrap_or_default();
+    *OPENED.lock().unwrap() = Some(Opened { path, file });
+    slots
+}
+
+/// 開始一次編譯（函式都已宣告）：使用 `open` 讀到的快取檔並放回常數池。
+/// `prog_fp` 與檔案中的相同（程式沒改）時全部沿用；不同時只沿用 tag 與 `tagger` 算出的相同的函式。
+/// `slots` 是這次的位址槽順序（寫回用）；`reset` 表示槽號與上次對不上，全部重新編譯。
+pub fn begin(module: &JITModule, slots: Vec<String>, reset: bool, prog_fp: u64, tagger: Tagger) {
+    let Some(Opened { path, file }) = OPENED.lock().unwrap().take() else { return };
     let verify = std::env::var("RUOLEAN_CODE_CACHE_VERIFY").as_deref() == Ok("1");
     let t = std::time::Instant::now();
-    let mapped = std::fs::File::open(&path).ok().and_then(|fh| unsafe { memmap2::Mmap::map(&fh) }.ok());
-    let file = mapped.and_then(|m| decode(&m).map(|f| (m, f))).filter(|(_, f)| f.lazy_jobs == lazy_jobs as u64);
+    let orig_count = file.as_ref().map_or(0, |(_, f)| f.funcs.len());
+    let file = file.map(|(m, mut f)| {
+        if reset {
+            f.funcs.clear();
+        } else if f.prog_fp != prog_fp {
+            let names = &f.names;
+            f.funcs.retain(|k, info| tagger(&names.list[*k as usize]) == Some(info.tag));
+        }
+        (m, f)
+    });
     let (data, names, loaded) = match file {
-        Some((m, f)) => {
+        Some((m, f)) if !f.funcs.is_empty() => {
             let mut g = POOL_STATE.lock().unwrap();
             let st = g.get_or_insert_with(Default::default);
             for e in f.pool {
@@ -509,16 +563,19 @@ pub fn begin(module: &JITModule, key: u64, lazy_jobs: usize) {
             }
             (Some(m), f.names, f.funcs)
         }
-        None => (None, Names::default(), HashMap::new()),
+        _ => (None, Names::default(), HashMap::new()),
     };
     let targets = resolve(module, &names);
     if std::env::var_os("RUOLEAN_TIMING").is_some() {
-        eprintln!("[codecache] {}：{} 個函式，讀取 {:?}", path.display(), loaded.len(), t.elapsed());
+        eprintln!("[codecache] {}：沿用 {} 個函式（檔案中 {} 個），讀取 {:?}", path.display(), loaded.len(), orig_count, t.elapsed());
     }
     *STATE.lock().unwrap() = Some(State {
         path,
         verify,
-        lazy_jobs: lazy_jobs as u64,
+        prog_fp,
+        slots,
+        tagger,
+        orig_count,
         names,
         data,
         loaded,
@@ -589,7 +646,8 @@ pub fn record(decls: &ModuleDeclarations, codes: &[Code]) {
         }
         let e = encode_entry(&s);
         let at = st.spill.push(&st.path, &e);
-        st.fresh.insert(name, (at, e.len() as u32));
+        let tag = (st.tagger)(&st.names.list[name as usize]).unwrap_or(0);
+        st.fresh.insert(name, (at, e.len() as u32, tag));
     }
 }
 
@@ -688,10 +746,10 @@ pub fn finish() -> Option<(usize, usize)> {
 
     }
     // 載入的項目原樣複製檔案中的位元組（不解壓縮再壓縮），新編譯的覆蓋同名的
-    let mut funcs: HashMap<u32, &[u8]> = HashMap::with_capacity(st.loaded.len() + st.fresh.len());
+    let mut funcs: HashMap<u32, (u64, &[u8])> = HashMap::with_capacity(st.loaded.len() + st.fresh.len());
     if let Some(data) = st.data.as_ref() {
         for (&k, info) in &st.loaded {
-            funcs.insert(k, &data[info.whole.clone()]);
+            funcs.insert(k, (info.tag, &data[info.whole.clone()]));
         }
     }
     let Some(spilled) = st.spill.finish() else {
@@ -701,8 +759,8 @@ pub fn finish() -> Option<(usize, usize)> {
         return Some(r);
     };
     let sb = spilled.bytes();
-    for (k, &(at, n)) in &st.fresh {
-        funcs.insert(*k, &sb[at as usize..at as usize + n as usize]);
+    for (k, &(at, n, tag)) in &st.fresh {
+        funcs.insert(*k, (tag, &sb[at as usize..at as usize + n as usize]));
     }
     let pool_g = POOL_STATE.lock().unwrap();
     let pool: &[PoolEntry] = pool_g.as_ref().map(|p| &p.entries[..]).unwrap_or_default();
@@ -712,13 +770,13 @@ pub fn finish() -> Option<(usize, usize)> {
         // 至少一樣多的函式時保留它的（各自的常數池編號不同，不能逐項合併）
         let _lock = crate::ffi::lock_file(&st.path.with_extension("lock")).map_err(std::io::Error::other)?;
         if let Some(n) = on_disk_count(&st.path) {
-            if n >= funcs.len() && n != st.loaded.len() {
+            if n >= funcs.len() && n != st.orig_count {
                 return Ok(None);
             }
         }
         let tmp = st.path.with_extension(format!("tmp{}", std::process::id()));
         let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
-        let n = encode(&mut f, st.lazy_jobs, &st.names, pool, &funcs)?;
+        let n = encode(&mut f, st.prog_fp, &st.slots, &st.names, pool, &funcs)?;
         f.flush()?;
         drop(f);
         std::fs::rename(&tmp, &st.path)?;

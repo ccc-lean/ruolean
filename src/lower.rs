@@ -45,6 +45,10 @@ pub struct Program {
     /// 專案模組（非工具鏈）的 `initialize` 項目：(宣告, 初始化函式)，依載入（import）順序
     project_inits: Vec<(Name, Name)>,
     toolchain_inits: std::sync::OnceLock<HashMap<Name, Name>>,
+    /// 宣告索引建立前：模組索引快取中全部模組的初始化項目（v1.46）
+    head_inits: std::sync::OnceLock<HashMap<Name, Name>>,
+    /// 各模組（IR 檔路徑）的 trace：自己與 import 的模組的檔案身分（v1.46，機器碼快取以模組為單位沿用）
+    traces: HashMap<std::path::PathBuf, u64>,
     /// 索引建立前個別查到的宣告（見 [`Program::try_get`]；程式活到行程結束，數量很少）
     early: std::sync::Mutex<HashMap<Name, &'static Decl>>,
     /// 索引建立前做過的線性搜尋次數
@@ -115,6 +119,60 @@ struct Index {
 /// 這個模組的 `initialize` 項目是否由 ruolean 在啟動時執行（專案模組；JIT 工具鏈時也包括 Init/Std/Lean）。
 fn runs_inits(src: &Path) -> bool {
     crate::leanmode::jit_toolchain() || !is_toolchain_path(src)
+}
+
+/// 模組索引快取過時、但只有少數模組改了且它們的 import 沒變時：只重新掃描這些模組，
+/// 沒改的模組的快取內容原樣沿用（v1.46）。條件不符時回傳 `None`，由呼叫端完整重建。
+fn refresh_progcache(key: u64, root: &Path, search: &[std::path::PathBuf]) -> Option<crate::progcache::Mapped> {
+    let stale = crate::progcache::load_stale(key)?;
+    let n = stale.heads.len();
+    if stale.heads.last()?.path != root {
+        return None;
+    }
+    let bad: Vec<usize> = (0..n).filter(|&i| !stale.valid(i)).collect();
+    if bad.is_empty() || bad.len() * 4 > n {
+        return None;
+    }
+    let mut patch: Vec<Option<crate::progcache::FileScan>> = (0..n).map(|_| None).collect();
+    for &i in &bad {
+        let h = &stale.heads[i];
+        let src = ir_source(&h.path);
+        let olean = Olean::open(&src).ok()?;
+        let (imports, _) = crate::module::imports_and_ir_entries(&olean).ok()?;
+        // import 的模組要與快取記錄的相同（同一組檔案），模組清單與順序才不變
+        let mut now: Vec<std::path::PathBuf> = Vec::with_capacity(imports.len());
+        for imp in &imports {
+            let rel = module_rel_path(imp);
+            now.push(search.iter().map(|r| r.join(&rel)).find(|c| c.exists())?);
+        }
+        let mut before: Vec<&Path> = h.imports.iter().map(|&j| stale.heads[j as usize].path.as_path()).collect();
+        let mut now_ref: Vec<&Path> = now.iter().map(|p| p.as_path()).collect();
+        before.sort();
+        before.dedup();
+        now_ref.sort();
+        now_ref.dedup();
+        if before != now_ref {
+            return None;
+        }
+        let scan = scan_module(&olean, &src, true).ok()?;
+        let has_ir = scan.is_some();
+        let (decls, inits, exports) = match scan {
+            Some(s) => (s.decls, s.inits, s.exports),
+            None => (Vec::new(), Vec::new(), Vec::new()),
+        };
+        patch[i] = Some(crate::progcache::FileScan {
+            path: h.path.clone(),
+            src: src.clone(),
+            lean_version: olean.header.lean_version.clone(),
+            has_ir,
+            decls,
+            inits,
+            exports,
+            fingerprints: crate::progcache::make_fingerprints(&h.path, &src),
+            imports: h.imports.clone(),
+        });
+    }
+    crate::progcache::store_patched(key, &stale, &patch)
 }
 
 /// 每個程式都會載入 Init.Prelude：以它的版本決定版本相依的行為（例如 Expr 的雜湊公式）。
@@ -246,6 +304,15 @@ fn scan_module(olean: &Olean, src: &Path, want_exports: bool) -> Result<Option<S
         if let Ok(o) = Olean::open(src.with_extension("olean")) {
             inits = crate::module::init_entries(&o).unwrap_or_default();
         }
+    } else if from_ir && inits.is_empty() && is_toolchain_path(src) {
+        // 編進 libleanshared 的工具鏈模組：項目不由 ruolean 執行，但可達性要知道 `initialize` 的值由哪個函式產生。
+        // v1.46 起掃描時就讀出來存進模組索引快取（原本第一次需要時開啟全部約 2,000 個工具鏈 `.olean`，約 0.8 s）
+        let p = src.with_extension("olean");
+        for part in [p.clone(), p.with_extension("olean.private")] {
+            if let Ok(o) = Olean::open(&part) {
+                inits.extend(crate::module::init_entries(&o).unwrap_or_default());
+            }
+        }
     }
     // `@[export]` 屬性只在 `.olean`（`.ir` 沒有），所以從 `.ir` 掃描時另外開同名的 `.olean`；
     // 平行執行，暖啟動直接從快取取得。
@@ -363,9 +430,22 @@ impl Program {
                 for h in &mapped.heads {
                     self.note_module(&h.path, &h.src, &h.lean_version, h.has_ir, &h.inits);
                 }
+                self.traces = mapped.traces_by_src();
                 *self.pending.lock().unwrap() = Some(mapped);
                 phase("開啟模組與 import", &mut tph);
                 phase("索引宣告（快取）", &mut tph);
+                return Ok(n);
+            }
+            // v1.46：只有少數模組改了、import 關係沒變：只重新掃描改了的模組，其餘沿用（不開啟其他檔案）
+            if let Some(mapped) = refresh_progcache(cache_key, path, search) {
+                let n = mapped.heads.len();
+                for h in &mapped.heads {
+                    self.note_module(&h.path, &h.src, &h.lean_version, h.has_ir, &h.inits);
+                }
+                self.traces = mapped.traces_by_src();
+                *self.pending.lock().unwrap() = Some(mapped);
+                phase("開啟模組與 import", &mut tph);
+                phase("索引宣告（只更新改了的模組）", &mut tph);
                 return Ok(n);
             }
         }
@@ -374,6 +454,8 @@ impl Program {
         let mut opened: HashMap<std::path::PathBuf, Olean> = HashMap::new();
         let mut seen: HashSet<std::path::PathBuf> = HashSet::new();
         let mut stack: Vec<(std::path::PathBuf, bool)> = vec![(path.to_path_buf(), false)];
+        // 各模組直接 import 的模組（正規化路徑）
+        let mut import_keys: HashMap<std::path::PathBuf, Vec<std::path::PathBuf>> = HashMap::new();
         while let Some((p, expanded)) = stack.pop() {
             let key = p.canonicalize().unwrap_or_else(|_| p.clone());
             if expanded {
@@ -388,33 +470,59 @@ impl Program {
             let olean = Olean::open(&src).map_err(|e| format!("{}: {e}", src.display()))?;
             let (imports, _) =
                 crate::module::imports_and_ir_entries(&olean).map_err(|e| format!("{}: {e}", src.display()))?;
-            opened.insert(key, olean);
+            opened.insert(key.clone(), olean);
+            let mut deps = Vec::with_capacity(imports.len());
             for imp in imports.iter().rev() {
                 let rel = module_rel_path(imp);
                 let found = search.iter().map(|r| r.join(&rel)).find(|c| c.exists());
                 match found {
-                    Some(c) => stack.push((c, false)),
+                    Some(c) => {
+                        deps.push(c.canonicalize().unwrap_or_else(|_| c.clone()));
+                        stack.push((c, false))
+                    }
                     None => return Err(format!("{}: 找不到依賴模組 {imp}（搜尋路徑：{search:?}）", p.display())),
                 }
             }
+            import_keys.insert(key, deps);
         }
         phase("開啟模組與 import", &mut tph);
         let loaded = &mut self.ix_mut().loaded;
         let order: Vec<_> = order.into_iter().filter(|(key, _)| loaded.insert(key.clone())).collect();
         let files: Vec<(Olean, std::path::PathBuf)> =
             order.iter().map(|(key, p)| (opened.remove(key).expect("已開啟"), ir_source(p))).collect();
+        let pos: HashMap<&std::path::PathBuf, u32> = order.iter().enumerate().map(|(i, (k, _))| (k, i as u32)).collect();
+        let imports_of: Vec<Vec<u32>> = order
+            .iter()
+            .map(|(k, _)| import_keys.get(k).map(|d| d.iter().filter_map(|x| pos.get(x).copied()).collect()).unwrap_or_default())
+            .collect();
+        // v1.46：快取過時（有模組改了）時，沒改的模組沿用快取的掃描結果，只重新掃描改了的
+        let stale = if self.olean_paths.is_empty() { crate::progcache::load_stale(cache_key) } else { None };
+        let mut reuse: Vec<Option<crate::progcache::FileScan>> = match &stale {
+            Some(m) => {
+                let by_path: HashMap<&std::path::Path, usize> =
+                    m.heads.iter().enumerate().map(|(i, h)| (h.path.as_path(), i)).collect();
+                order.iter().map(|(_, p)| by_path.get(p.as_path()).filter(|&&i| m.valid(i)).and_then(|&i| m.scan_of(i))).collect()
+            }
+            None => (0..order.len()).map(|_| None).collect(),
+        };
+        drop(stale);
+        let reused = reuse.iter().filter(|r| r.is_some()).count();
         // 各檔案的掃描互相獨立：平行執行，再依載入順序合併
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
         let next = std::sync::atomic::AtomicUsize::new(0);
+        let reuse_flags: Vec<bool> = reuse.iter().map(|r| r.is_some()).collect();
         let mut scans: Vec<(usize, Result<Option<Scan>, String>)> = std::thread::scope(|sc| {
             let hs: Vec<_> = (0..threads)
                 .map(|_| {
-                    let (files, next) = (&files, &next);
+                    let (files, next, reuse_ref) = (&files, &next, &reuse_flags);
                     sc.spawn(move || {
                         let mut out = Vec::new();
                         loop {
                             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let Some((o, src)) = files.get(i) else { break };
+                            if reuse_ref[i] {
+                                continue;
+                            }
                             out.push((i, scan_module(o, src, true)));
                         }
                         out
@@ -424,9 +532,22 @@ impl Program {
             hs.into_iter().flat_map(|h| h.join().expect("掃描執行緒")).collect()
         });
         scans.sort_unstable_by_key(|(i, _)| *i);
+        let mut scans = scans.into_iter().peekable();
         let mut file_scans = Vec::with_capacity(order.len());
         let mut ready: HashMap<std::path::PathBuf, Olean> = HashMap::new();
-        for (((_, p), (olean, src)), (_, scan)) in order.into_iter().zip(files).zip(scans) {
+        for (i, ((_, p), (olean, src))) in order.into_iter().zip(files).enumerate() {
+            if let Some(mut f) = reuse[i].take() {
+                f.imports = imports_of[i].clone();
+                if f.has_ir {
+                    ready.insert(src.clone(), olean);
+                }
+                file_scans.push(f);
+                continue;
+            }
+            let scan = match scans.next() {
+                Some((j, scan)) if j == i => scan,
+                _ => return Err(format!("{}: 掃描結果遺失", src.display())),
+            };
             let scan = scan?;
             let lean_version = olean.header.lean_version.clone();
             let fingerprints = crate::progcache::make_fingerprints(&p, &src);
@@ -447,11 +568,30 @@ impl Program {
                 inits,
                 exports,
                 fingerprints,
+                imports: imports_of[i].clone(),
             });
         }
         // 寫入快取（下次只核對 fingerprint），再把宣告加入索引
         crate::progcache::store(cache_key, &file_scans);
         let count = file_scans.len();
+        if std::env::var_os("RUOLEAN_TIMING").is_some() {
+            eprintln!("[progcache] 沿用 {reused} 個模組的掃描結果，重新掃描 {} 個", count - reused);
+        }
+        // 剛寫好的快取直接以 mmap 使用（與暖啟動相同：宣告索引第一次查詢時才建立，不必現在合併 41 萬個名稱）
+        if self.olean_paths.is_empty() && self.ix.get().is_some_and(|ix| ix.files.is_empty()) {
+            if let Some(mapped) = crate::progcache::load(cache_key) {
+                if mapped.heads.len() == count {
+                    self.ix = std::sync::OnceLock::new();
+                    for h in &mapped.heads {
+                        self.note_module(&h.path, &h.src, &h.lean_version, h.has_ir, &h.inits);
+                    }
+                    self.traces = mapped.traces_by_src();
+                *self.pending.lock().unwrap() = Some(mapped);
+                    phase("索引宣告", &mut tph);
+                    return Ok(count);
+                }
+            }
+        }
         for f in &file_scans {
             self.note_module(&f.path, &f.src, &f.lean_version, f.has_ir, &f.inits);
         }
@@ -485,6 +625,16 @@ impl Program {
 
     /// 宣告的初始化函式（`initialize x : T ← act` 的 act）。
     pub fn init_fn(&self, n: &Name) -> Option<&Name> {
+        // 索引還沒建立（暖啟動或模組索引快取剛更新）：查快取的模組表頭，不為此建立 41 萬個名稱的索引
+        if self.ix.get().is_none() {
+            let m = self.head_inits.get_or_init(|| {
+                let g = self.pending.lock().unwrap();
+                g.as_ref().map(|m| m.heads.iter().flat_map(|h| h.inits.iter().cloned()).collect()).unwrap_or_default()
+            });
+            if self.ix.get().is_none() && !m.is_empty() {
+                return m.get(n);
+            }
+        }
         if let Some(f) = self.ix().init_fns.get(n) {
             return Some(f);
         }
@@ -698,6 +848,33 @@ impl Program {
             }
         }
         self.len()
+    }
+
+    /// 宣告所在模組的 trace（見 [`crate::progcache::Mapped::traces`]）；不知道時 `None`。
+    pub fn module_trace(&self, n: &Name) -> Option<u64> {
+        if self.traces.is_empty() {
+            return None;
+        }
+        let src = match self.ix.get() {
+            Some(ix) => ix.decls.get(n).map(|e| ix.files[e.file].src.clone()),
+            None => {
+                let hit = self.pending.lock().unwrap().as_ref().map(|m| m.find(n));
+                match hit {
+                    Some(h) => h.map(|h| h.0),
+                    // 另一條執行緒剛把模組清單拿去建立索引
+                    None => {
+                        let ix = self.ix();
+                        ix.decls.get(n).map(|e| ix.files[e.file].src.clone())
+                    }
+                }
+            }
+        }?;
+        self.traces.get(&src).copied()
+    }
+
+    /// 入口模組（最後載入的）。
+    pub fn root_path(&self) -> Option<&Path> {
+        self.olean_paths.last().map(|p| p.as_path())
     }
 
     /// 載入的模組檔案的身分（路徑、大小、修改時間），機器碼快取的鍵用。
@@ -3556,10 +3733,35 @@ fn compile_with_inner(
     // 惰性編譯：一般函式與常數的本體先不編譯，第一次呼叫時才編譯（`rt_lazy_compile`）。
     // 被非降階的程式碼直接呼叫的（參數陣列轉接的目標、`initialize` 的函式）照常編譯。
     let lazy = lazy && LAZY_SLOTS.get().is_none();
-    let mut lazy_jobs: Vec<(Name, FuncId, bool)> = Vec::new();
+    // 機器碼快取（v1.19；v1.46 起以模組為單位沿用）：檔案的鍵是入口與影響降階的設定，不含模組內容
+    let prog_fp = {
+        use std::hash::Hasher;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        prog.fingerprint(&mut h);
+        h.finish()
+    };
+    let prev_slots = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        prog.root_path().hash(&mut h);
+        roots.hash(&mut h);
+        (lenient, lazy, crate::leanmode::enabled(), crate::leanmode::jit_toolchain()).hash(&mut h);
+        for v in ["RUOLEAN_EXT_FIRST", "RUOLEAN_REGALLOC", "RUOLEAN_LEAN_RUNTIME"] {
+            std::env::var(v).ok().hash(&mut h);
+        }
+        let mut nk: Vec<&String> = native.keys().collect();
+        nk.sort();
+        nk.hash(&mut h);
+        crate::codecache::open(h.finish())
+    };
+    // 惰性編譯的位址槽（槽號寫在呼叫端的機器碼裡）：上次就有的函式用同一個槽，新的接在後面，不見的留下空槽
+    let mut lazy_jobs: Vec<Option<(Name, FuncId, bool)>> = Vec::new();
+    let mut slot_names: Vec<String> = Vec::new();
+    let mut slots_reset = false;
+    let link = |module: &JITModule, id: FuncId| module.declarations().get_function_decl(id).name.clone().unwrap_or_default();
     let lazy_ids: Option<HashMap<FuncId, usize>> = if lazy {
         let eager: HashSet<&Name> = arrs.keys().chain(init_decls.values()).collect();
-        let mut lmap = HashMap::new();
+        let mut cands: Vec<(Name, FuncId, bool)> = Vec::new();
         for n in &order {
             if stubs.contains(n) || cimports.contains_key(n) || lean_natives.contains_key(n) || init_decls.contains_key(n) || eager.contains(n) {
                 continue;
@@ -3569,29 +3771,76 @@ fn compile_with_inner(
                 continue;
             }
             let (id, is_const) = if m.params.is_empty() { (bodies[n], true) } else { (fns[n], false) };
-            lmap.insert(id, lazy_jobs.len());
-            lazy_jobs.push((n.clone(), id, is_const));
+            cands.push((n.clone(), id, is_const));
         }
+        let decls = module.declarations();
+        let mut by_link: HashMap<&str, usize> =
+            cands.iter().enumerate().filter_map(|(i, c)| Some((decls.get_function_decl(c.1).name.as_deref()?, i))).collect();
+        let mut taken = vec![false; cands.len()];
+        let holes = prev_slots.iter().filter(|s| !by_link.contains_key(s.as_str())).count();
+        // 空槽太多（例如換了程式）：重新排，快取的機器碼全部不用
+        if holes * 2 > prev_slots.len().max(1) {
+            slots_reset = !prev_slots.is_empty();
+        } else {
+            for s in prev_slots {
+                match by_link.remove(s.as_str()) {
+                    Some(i) => {
+                        taken[i] = true;
+                        lazy_jobs.push(Some(cands[i].clone()));
+                        slot_names.push(s);
+                    }
+                    None => {
+                        lazy_jobs.push(None);
+                        slot_names.push(String::new());
+                    }
+                }
+            }
+        }
+        for (i, c) in cands.into_iter().enumerate() {
+            if !taken[i] {
+                slot_names.push(link(&module, c.1));
+                lazy_jobs.push(Some(c));
+            }
+        }
+        let lmap: HashMap<FuncId, usize> =
+            lazy_jobs.iter().enumerate().filter_map(|(k, j)| j.as_ref().map(|j| (j.1, k))).collect();
         let slots: Box<[std::sync::atomic::AtomicU64]> = (0..lazy_jobs.len()).map(|_| Default::default()).collect();
         let _ = LAZY_SLOTS.set(slots);
         Some(lmap)
     } else {
         None
     };
-    // 機器碼快取（v1.19）：鍵是程式（載入的檔案）、入口與影響降階的設定
     {
+        // 整個程式共同的設定：哪些函式是惰性的、別名、初始化、原生與 C 的實作。它們變了，所有函式都重新編譯
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        prog.fingerprint(&mut h);
-        roots.hash(&mut h);
-        (lenient, lazy, crate::leanmode::enabled(), crate::leanmode::jit_toolchain()).hash(&mut h);
-        for v in ["RUOLEAN_EXT_FIRST", "RUOLEAN_REGALLOC", "RUOLEAN_LEAN_RUNTIME"] {
-            std::env::var(v).ok().hash(&mut h);
-        }
-        let mut nk: Vec<&String> = native.keys().collect();
-        nk.sort();
-        nk.hash(&mut h);
-        crate::codecache::begin(&module, h.finish(), lazy_jobs.len());
+        let sorted = |v: Vec<String>| {
+            let mut v = v;
+            v.sort();
+            v
+        };
+        sorted(aliases.iter().map(|(a, b)| format!("{a}>{b}:{:?}", prog.module_trace(b))).collect()).hash(&mut h);
+        sorted(init_decls.iter().map(|(a, b)| format!("{a}>{b}")).collect()).hash(&mut h);
+        sorted(lean_natives.keys().map(|n| n.to_string()).collect()).hash(&mut h);
+        sorted(stubs.iter().map(|n| n.to_string()).collect()).hash(&mut h);
+        sorted(cimports.keys().map(|n| n.to_string()).collect()).hash(&mut h);
+        sorted(arrs.keys().map(|n| n.to_string()).collect()).hash(&mut h);
+        let global = h.finish();
+        // 連結名稱是「種類:宣告名稱」：tag 是宣告所在模組的 trace 加上共同設定
+        let static_prog: &'static Program = unsafe { &*(prog as *const Program) };
+        // 名稱從連結名稱解析回來（不另存一份全部的名稱）；解析後印不回同一個字串的不給 tag（程式改了就重新編譯）
+        let tagger: crate::codecache::Tagger = Box::new(move |link: &str| {
+            let (_, decl) = link.split_once(':')?;
+            let n = crate::name::parse_name(decl);
+            if n.to_string() != decl {
+                return None;
+            }
+            let t = static_prog.module_trace(&n)?;
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (global, t).hash(&mut h);
+            Some(h.finish())
+        });
+        crate::codecache::begin(&module, slot_names, slots_reset, prog_fp, tagger);
     }
     // 4. 定義函式本體
     let shared = Shared {
@@ -3653,7 +3902,8 @@ fn compile_with_inner(
     }
     // 快取中有的惰性函式直接放入，finalize 後填位址槽
     let mut lazy_cached = Vec::new();
-    for (k, (_, id, _)) in lazy_jobs.iter().enumerate() {
+    for (k, job) in lazy_jobs.iter().enumerate() {
+        let Some((_, id, _)) = job else { continue };
         if crate::codecache::define_cached(&mut module, *id)? {
             lazy_cached.push((k, *id));
         }
@@ -3727,7 +3977,7 @@ struct LazyState {
     arrs: &'static HashMap<Name, FuncId>,
     ids: &'static HashMap<FuncId, usize>,
     /// 位址槽索引 → (宣告, 要定義的 FuncId, 是否為常數的本體)
-    jobs: Vec<(Name, FuncId, bool)>,
+    jobs: Vec<Option<(Name, FuncId, bool)>>,
     gen: usize,
 }
 
@@ -3785,7 +4035,10 @@ impl Lazy {
 
     /// 降階並產生 `k` 的機器碼（不持模組的鎖）。
     fn build(&self, ctx: &mut Context, fbctx: &mut FunctionBuilderContext, cp: &mut cranelift_codegen::control::ControlPlane, k: usize) -> Code {
-        let (n, id, is_const) = &self.st.jobs[k];
+        let Some((n, id, is_const)) = &self.st.jobs[k] else {
+            eprintln!("惰性編譯失敗：位址槽 {k} 是空槽");
+            std::process::exit(1)
+        };
         let d = self.st.prog.decl_for_lowering(n).ok().flatten().expect("已檢查");
         let DeclKind::Fn(body) = &d.kind else { unreachable!() };
         ctx.clear();
@@ -3819,7 +4072,8 @@ impl Lazy {
             std::process::exit(1);
         }
         for &k in ks {
-            slots[k].store(module.get_finalized_function(self.st.jobs[k].1) as u64, Ordering::Release);
+            let id = self.st.jobs[k].as_ref().expect("不是空槽").1;
+            slots[k].store(module.get_finalized_function(id) as u64, Ordering::Release);
         }
         LAZY_COMPILED.fetch_add(ks.len(), Ordering::Relaxed);
         LAZY_NS[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);

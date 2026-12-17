@@ -11,7 +11,7 @@ use crate::name::{Component, Name};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 8] = b"RUOLPG05";
+const MAGIC: &[u8; 8] = b"RUOLPG07";
 
 /// 一個模組檔案的掃描結果（`scan_module` 的輸出加上檔案身分）。
 pub struct FileScan {
@@ -26,6 +26,8 @@ pub struct FileScan {
     pub exports: Vec<(Name, String)>,
     /// 需要核對的檔案（路徑、大小、mtime 奈秒）
     pub fingerprints: Vec<(PathBuf, u64, u128)>,
+    /// 直接 import 的模組在清單中的索引（都在這個模組之前；v1.46，算模組的 trace 用）
+    pub imports: Vec<u32>,
 }
 
 fn fingerprint(p: &Path) -> Option<(u64, u128)> {
@@ -198,26 +200,59 @@ fn encode(files: &[FileScan]) -> Vec<u8> {
         encode_body(&mut bodies, f, i as u32, &mut table);
         ranges.push((start as u64, (bodies.0.len() - start) as u64));
     }
+    let heads: Vec<HeadRef> = files
+        .iter()
+        .map(|f| HeadRef {
+            path: &f.path,
+            src: &f.src,
+            lean_version: &f.lean_version,
+            has_ir: f.has_ir,
+            fingerprints: &f.fingerprints,
+            inits: &f.inits,
+            imports: &f.imports,
+            ndecls: f.decls.len(),
+        })
+        .collect();
+    finish_file(&heads, &ranges, bodies, table)
+}
+
+/// 寫表頭用的一個模組的欄位（新掃描的或快取中的）。
+struct HeadRef<'a> {
+    path: &'a Path,
+    src: &'a Path,
+    lean_version: &'a str,
+    has_ir: bool,
+    fingerprints: &'a [(PathBuf, u64, u128)],
+    inits: &'a [(Name, Name)],
+    imports: &'a [u32],
+    ndecls: usize,
+}
+
+fn finish_file(heads: &[HeadRef], ranges: &[(u64, u64)], bodies: W, mut table: Vec<(u64, u32, u32)>) -> Vec<u8> {
     table.sort_unstable();
     let mut w = W(MAGIC.to_vec());
-    w.u32(files.len() as u32);
-    for (f, (off, len)) in files.iter().zip(&ranges) {
-        w.path(&f.path);
-        w.path(&f.src);
-        w.str(&f.lean_version);
+    w.u32(heads.len() as u32);
+    for (f, (off, len)) in heads.iter().zip(ranges) {
+        w.path(f.path);
+        w.path(f.src);
+        w.str(f.lean_version);
         w.u8(f.has_ir as u8);
         w.u32(f.fingerprints.len() as u32);
-        for (p, size, mtime) in &f.fingerprints {
+        for (p, size, mtime) in f.fingerprints {
             w.path(p);
             w.u64(*size);
             w.u128(*mtime);
         }
         w.u32(f.inits.len() as u32);
-        for (a, b) in &f.inits {
+        for (a, b) in f.inits {
             w.name(a);
             w.name(b);
         }
-        w.u32(f.decls.len() as u32);
+        w.u32(f.imports.len() as u32);
+        for &i in f.imports {
+            w.u32(i);
+        }
+        w.u32(f.ndecls as u32);
         w.u64(*off);
         w.u64(*len);
     }
@@ -235,6 +270,78 @@ fn encode(files: &[FileScan]) -> Vec<u8> {
     w.0
 }
 
+/// 沿用舊快取、只換掉改了的模組（`patch[i]` 有值的），寫出新的快取檔內容（v1.46）：
+/// 沒改的模組的本體原樣複製，雜湊表的項目從本體的位元組重算，不解碼名稱。
+fn encode_patched(old: &Mapped, patch: &[Option<FileScan>]) -> Option<Vec<u8>> {
+    let mut bodies = W(Vec::new());
+    let mut ranges = Vec::with_capacity(old.heads.len());
+    let mut table = Vec::new();
+    for (i, h) in old.heads.iter().enumerate() {
+        let start = bodies.0.len();
+        match &patch[i] {
+            Some(f) => encode_body(&mut bodies, f, i as u32, &mut table),
+            None => {
+                let body = old.map.get(h.body.clone())?;
+                if h.has_ir {
+                    let mut r = R::new(body);
+                    for _ in 0..r.u32()? {
+                        let off = r.pos as u32;
+                        let len = r.u32()? as usize;
+                        table.push((fnv(r.take(len)?), i as u32, off));
+                        r.take(8 + 2)?;
+                        if r.u8()? == 1 {
+                            r.string()?;
+                        }
+                    }
+                }
+                bodies.0.extend_from_slice(body);
+            }
+        }
+        ranges.push((start as u64, (bodies.0.len() - start) as u64));
+    }
+    let heads: Vec<HeadRef> = old
+        .heads
+        .iter()
+        .zip(patch)
+        .map(|(h, p)| match p {
+            Some(f) => HeadRef {
+                path: &f.path,
+                src: &f.src,
+                lean_version: &f.lean_version,
+                has_ir: f.has_ir,
+                fingerprints: &f.fingerprints,
+                inits: &f.inits,
+                imports: &f.imports,
+                ndecls: f.decls.len(),
+            },
+            None => HeadRef {
+                path: &h.path,
+                src: &h.src,
+                lean_version: &h.lean_version,
+                has_ir: h.has_ir,
+                fingerprints: &h.fingerprints,
+                inits: &h.inits,
+                imports: &h.imports,
+                ndecls: h.ndecls,
+            },
+        })
+        .collect();
+    Some(finish_file(&heads, &ranges, bodies, table))
+}
+
+/// 只換掉改了的模組，更新快取檔（見 [`encode_patched`]）；成功時回傳新的映射。
+pub fn store_patched(key: u64, old: &Mapped, patch: &[Option<FileScan>]) -> Option<Mapped> {
+    let path = path(key)?;
+    let data = encode_patched(old, patch)?;
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    std::fs::File::create(&tmp).and_then(|mut f| f.write_all(&data)).ok()?;
+    std::fs::rename(&tmp, &path).ok()?;
+    if std::env::var_os("RUOLEAN_TIMING").is_some() {
+        eprintln!("[progcache] 更新 {}（{} 個模組重新掃描）", path.display(), patch.iter().filter(|p| p.is_some()).count());
+    }
+    load(key)
+}
+
 /// 一個模組在快取中的表頭（暖啟動只解碼這部分）。
 pub struct Head {
     pub path: PathBuf,
@@ -242,7 +349,8 @@ pub struct Head {
     pub lean_version: String,
     pub has_ir: bool,
     pub inits: Vec<(Name, Name)>,
-    fingerprints: Vec<(PathBuf, u64, u128)>,
+    pub fingerprints: Vec<(PathBuf, u64, u128)>,
+    pub imports: Vec<u32>,
     ndecls: usize,
     /// 本體在檔案中的位置
     body: std::ops::Range<usize>,
@@ -282,9 +390,17 @@ fn decode_heads(data: &[u8]) -> Option<(Vec<Head>, std::ops::Range<usize>)> {
         for _ in 0..r.u32()? {
             inits.push((r.name()?, r.name()?));
         }
+        let mut imports = Vec::new();
+        for _ in 0..r.u32()? {
+            let i = r.u32()?;
+            if i as usize >= heads.len() {
+                return None;
+            }
+            imports.push(i);
+        }
         let ndecls = r.u32()? as usize;
         ranges.push((r.u64()? as usize, r.u64()? as usize));
-        heads.push(Head { path, src, lean_version, has_ir, inits, fingerprints, ndecls, body: 0..0 });
+        heads.push(Head { path, src, lean_version, has_ir, inits, fingerprints, imports, ndecls, body: 0..0 });
     }
     let table_base = r.u64()? as usize;
     let table_len = (r.u64()? as usize).checked_mul(TABLE_ENTRY)?;
@@ -432,8 +548,55 @@ impl Mapped {
                 inits: h.inits,
                 exports,
                 fingerprints: h.fingerprints,
+                imports: h.imports,
             })
             .collect()
+    }
+
+    /// 第 `i` 個模組的檔案是否與快取時相同（大小與修改時間）。
+    pub fn valid(&self, i: usize) -> bool {
+        self.heads[i].fingerprints.iter().all(|(p, size, mtime)| fingerprint(p) == Some((*size, *mtime)))
+    }
+
+    /// 解碼一個模組（模組改了以後，沒改的模組直接沿用快取的掃描結果，v1.46）。
+    pub fn scan_of(&self, i: usize) -> Option<FileScan> {
+        let h = &self.heads[i];
+        let (decls, exports) = decode_body(&self.map[h.body.clone()])?;
+        Some(FileScan {
+            path: h.path.clone(),
+            src: h.src.clone(),
+            lean_version: h.lean_version.clone(),
+            has_ir: h.has_ir,
+            decls,
+            inits: h.inits.clone(),
+            exports,
+            fingerprints: h.fingerprints.clone(),
+            imports: h.imports.clone(),
+        })
+    }
+
+    /// 各模組的 trace，以 IR 檔的路徑為鍵（見 [`Mapped::traces`]）。
+    pub fn traces_by_src(&self) -> std::collections::HashMap<PathBuf, u64> {
+        self.heads.iter().zip(self.traces()).map(|(h, t)| (h.src.clone(), t)).collect()
+    }
+
+    /// 每個模組的 trace：自己的檔案身分加上 import 的模組的 trace（與 Lake 的做法相同）。
+    /// 一個模組的機器碼只依賴它自己與它 import 的模組，trace 沒變就可以沿用（v1.46）。
+    pub fn traces(&self) -> Vec<u64> {
+        let mut t: Vec<u64> = Vec::with_capacity(self.heads.len());
+        for h in &self.heads {
+            let mut w = W(Vec::new());
+            for (p, size, mtime) in &h.fingerprints {
+                w.path(p);
+                w.u64(*size);
+                w.u128(*mtime);
+            }
+            for &i in &h.imports {
+                w.u64(t[i as usize]);
+            }
+            t.push(fnv(&w.0));
+        }
+        t
     }
 }
 
@@ -454,24 +617,26 @@ fn path(key: u64) -> Option<PathBuf> {
     Some(crate::codecache::cache_dir()?.join(format!("prog-{key:016x}.bin")))
 }
 
-/// 載入快取（mmap，只解碼表頭並核對 fingerprint）。
-pub fn load(key: u64) -> Option<Mapped> {
+/// 載入快取但不核對 fingerprint（模組改了以後沿用沒改的部分，見 [`Mapped::valid`]）。
+pub fn load_stale(key: u64) -> Option<Mapped> {
     let path = path(key)?;
     let fh = std::fs::File::open(&path).ok()?;
     let map = unsafe { memmap2::Mmap::map(&fh) }.ok()?;
     let (heads, table) = decode_heads(&map)?;
-    for h in &heads {
-        for (p, size, mtime) in &h.fingerprints {
-            match fingerprint(p) {
-                Some((s, t)) if s == *size && t == *mtime => {}
-                _ => return None,
-            }
-        }
+    Some(Mapped { map, heads, table })
+}
+
+/// 載入快取（mmap，只解碼表頭並核對 fingerprint）。
+pub fn load(key: u64) -> Option<Mapped> {
+    let m = load_stale(key)?;
+    if !(0..m.heads.len()).all(|i| m.valid(i)) {
+        return None;
     }
+    let (path, heads) = (path(key)?, &m.heads);
     if std::env::var_os("RUOLEAN_TIMING").is_some() {
         eprintln!("[progcache] {}：{} 個模組，讀取完成", path.display(), heads.len());
     }
-    Some(Mapped { map, heads, table })
+    Some(m)
 }
 
 pub fn store(key: u64, files: &[FileScan]) {
@@ -501,6 +666,7 @@ mod tests {
             inits: vec![(parse_name("x"), parse_name("x.init"))],
             exports: Vec::new(),
             fingerprints: Vec::new(),
+            imports: Vec::new(),
         }
     }
 
@@ -532,6 +698,45 @@ mod tests {
         assert_eq!(back.len(), 3);
         assert_eq!(back[0].decls, files[0].decls);
         assert_eq!(back[1].decls, files[1].decls);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 只換掉一個模組（v1.46）的結果要與整個重寫的相同：查詢、表頭與本體都一樣。
+    #[test]
+    fn patched_equals_full_encode() {
+        let mut files = vec![
+            scan("A", true, &[("f", 1, None), ("g", 2, Some("lean_g"))]),
+            scan("B", true, &[("h", 3, None), ("x.y", 4, None)]),
+            scan("C", false, &[]),
+            scan("D", true, &[("f", 5, None)]),
+        ];
+        files[3].imports = vec![0, 1];
+        let dir = std::env::temp_dir().join(format!("ruolean-progcache-p-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let map_of = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            let map = unsafe { memmap2::Mmap::map(&std::fs::File::open(&p).unwrap()) }.unwrap();
+            let (heads, table) = decode_heads(&map).unwrap();
+            Mapped { map, heads, table }
+        };
+        let old = map_of("old.bin", &encode(&files));
+        let mut changed = scan("B", true, &[("h", 30, None), ("z", 31, Some("lean_z"))]);
+        changed.imports = vec![0];
+        let mut patch: Vec<Option<FileScan>> = (0..files.len()).map(|_| None).collect();
+        patch[1] = Some(scan("B", true, &[("h", 30, None), ("z", 31, Some("lean_z"))]));
+        patch[1].as_mut().unwrap().imports = vec![0];
+        files[1] = changed;
+        let full = encode(&files);
+        let patched = encode_patched(&old, &patch).unwrap();
+        assert_eq!(patched, full);
+        let m = map_of("new.bin", &patched);
+        assert_eq!(m.find(&parse_name("z")).map(|h| h.1), Some(31));
+        assert_eq!(m.find(&parse_name("x.y")), None);
+        assert_eq!(m.find(&parse_name("f")).map(|h| h.1), Some(5));
+        assert_eq!(m.heads[3].imports, vec![0, 1]);
+        let t = m.traces();
+        assert_eq!(t.len(), 4);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
