@@ -1608,8 +1608,18 @@ type Code = (FuncId, u64, Vec<u8>, Vec<cranelift_module::ModuleReloc>);
 
 /// 為 `ctx.func`（已降階）產生機器碼。
 fn codegen(env: Env, ctx: &mut Context, cp: &mut cranelift_codegen::control::ControlPlane, name: &Name, id: FuncId) -> Result<Code, String> {
-    let res = ctx.compile(env.isa, cp).map_err(|e| format!("{name}: 編譯失敗: {:?}", e.inner))?;
-    let align = res.buffer.min_alignment as u64;
+    // `RUOLEAN_DISASM=<名稱>`：印出這個函式的 CLIF 與機器碼（除錯用；機器碼快取命中的函式不會重新編譯）
+    let disasm = std::env::var("RUOLEAN_DISASM").ok().is_some_and(|d| name.to_string() == d);
+    if disasm {
+        ctx.set_disasm(true);
+        eprintln!("==== CLIF {name}\n{}", ctx.func.display());
+    }
+    let align = ctx.compile(env.isa, cp).map_err(|e| format!("{name}: 編譯失敗: {:?}", e.inner))?.buffer.min_alignment as u64;
+    if disasm {
+        let cc = ctx.compiled_code().expect("剛編譯");
+        eprintln!("==== 機器碼 {name}\n{}", cc.vcode.as_deref().unwrap_or(""));
+        ctx.set_disasm(false);
+    }
     let cc = ctx.compiled_code().expect("剛編譯");
     let code = cc.code_buffer().to_vec();
     let relocs = cc.buffer.relocs().iter().map(|r| cranelift_module::ModuleReloc::from_mach_reloc(r, &ctx.func, id)).collect();
@@ -1645,6 +1655,8 @@ struct Lower<'a, 'b> {
     ret: IrType,
     params: Vec<Param>,
     header: Block,
+    /// 錯誤旗標計數（`rt:pending_any`）的位址：函式開頭算一次，每個呼叫後的檢查共用（v1.44）
+    pending_addr: Option<Value>,
     refs: HashMap<FuncId, FuncRef>,
     jps: HashMap<u64, (Block, Vec<Type>)>,
     case_blocks: HashMap<usize, Block>,
@@ -1832,6 +1844,26 @@ impl<'a, 'b> Lower<'a, 'b> {
         zero_of(&mut self.fb, ty)
     }
 
+    /// 這個呼叫不會設定錯誤旗標（v1.44）：ruolean 內建實作的數值與陣列 extern（`ext:` 宣告；未實作的 stub、
+    /// C ABI 轉接都不算），扣除會 `raise` 的 `pow`、`shiftLeft`（數值過大）。原本每個呼叫之後都檢查旗標，
+    /// 連內聯成一條指令的 `Nat.sub`、`UInt64.add` 也要多一次載入與分支。
+    fn cannot_raise(&self, c: &Name) -> bool {
+        let s = c.to_string();
+        let Some((prefix, op)) = s.split_once('.') else { return false };
+        if !matches!(
+            prefix,
+            "Nat" | "Int" | "UInt8" | "UInt16" | "UInt32" | "UInt64" | "USize" | "Float" | "Float32" | "Bool" | "Array" | "ByteArray" | "FloatArray"
+        ) || op.contains("pow")
+            || op.contains("shiftLeft")
+            || op.contains('.')
+        {
+            return false;
+        }
+        let Some(id) = self.sh.fns.get(c) else { return false };
+        let decl = self.module.decls.get_function_decl(*id);
+        decl.name.as_deref().is_some_and(|n| n.starts_with("ext:"))
+    }
+
     /// 呼叫之後檢查錯誤旗標。
     /// 有錯誤時：若從這裡到下一個 `case[EStateM.Result]` 的路徑只有直線程式碼，就跳到那個 case，
     /// 並以具體化的 IO 錯誤作為 scrutinee（讓 try/catch 能攔截）；否則立即回傳預設值（向上傳播）。
@@ -1844,7 +1876,10 @@ impl<'a, 'b> Lower<'a, 'b> {
         let maybe = self.fb.create_block();
         self.fb.append_block_param(join, ty);
         // 快速路徑：全域計數為 0 表示沒有任何執行緒有待處理錯誤（一次讀取，不呼叫執行期）
-        let ga = data_addr(&mut self.fb, self.module.data.pending, 0);
+        let ga = match self.pending_addr {
+            Some(a) => a,
+            None => data_addr(&mut self.fb, self.module.data.pending, 0),
+        };
         let any = self.fb.ins().load(types::I64, MemFlagsData::trusted(), ga, 0);
         self.fb.ins().brif(any, maybe, &[], okb, &[]);
         self.fb.switch_to_block(maybe);
@@ -2404,6 +2439,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         for t in &ptys {
             self.fb.append_block_param(self.header, *t);
         }
+        self.pending_addr = Some(data_addr(&mut self.fb, self.module.data.pending, 0));
         let ba: Vec<BlockArg> = arg_vals.iter().map(|v| BlockArg::Value(*v)).collect();
         self.fb.ins().jump(self.header, &ba);
         self.fb.switch_to_block(self.header);
@@ -2431,7 +2467,12 @@ impl<'a, 'b> Lower<'a, 'b> {
                     }
                 }
                 let mut v = self.lower_expr(e, ty)?;
-                if matches!(e, Expr::Fap(..) | Expr::Ap(..)) {
+                let checked = match e {
+                    Expr::Fap(c, _) => !self.cannot_raise(c),
+                    Expr::Ap(..) => true,
+                    _ => false,
+                };
+                if checked {
                     v = self.check_call(v, b);
                 }
                 self.fb.def_var(self.vmap[x], v);
@@ -2860,6 +2901,7 @@ fn lower_body(
         ret: result.clone(),
         params: params.to_vec(),
         header: Block::from_u32(0),
+        pending_addr: None,
         refs: HashMap::new(),
         jps: HashMap::new(),
         case_blocks: HashMap::new(),
