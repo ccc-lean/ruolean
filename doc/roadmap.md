@@ -32,13 +32,16 @@
 | v1.41 ✅ | 按頁的空閒串列 | irnnconnect4 換成 Lean 的配置器（`RUOLEAN_LEAN_RUNTIME=1`）cycles 從 608G 降到 293G、指令數不變：慢在記憶體區域性。ruolean 每個大小類別只有一條全域 LIFO 空閒串列，執行久了連續配置的物件散落各處。改成 mimalloc 式的頁：64 KB 對齊的頁只放一個大小類別，釋放時放回所屬的頁，配置時先用完目前的頁；JIT 內嵌配置的形狀不變 | irnnconnect4 訓練 ≤ 3 倍原生；gpt、milpdemo 不變差；跨執行緒的壓力測試與前端都相同 |
 | v1.42 ✅ | 熱迴圈的程式碼品質 | 見下方 v1.42 的紀錄：gpt 2.25 倍、irnnconnect4 2.46 倍 | gpt、irnnconnect4 訓練 ≤ 2.5 倍原生 |
 | v1.43 ✅ | 冷啟動的記憶體回到 2.5 GB 以下 | 見下方 v1.43 的紀錄：JIT 機器碼緊密排列，所有快取都空時 1.34 GB | 所有快取都空時峰值 < 2.5 GB；只有機器碼快取空時 < 2.3 GB；暖啟動不超過 1.1 GB |
+| v1.44 | 全部 JIT 的 Lake 建置 | v1.43 之後每個行程峰值約 1.0～1.4 GB，8 GB 的機器可以同時跑 3～4 個：`ruolean-sysroot.sh` 的全部 JIT 模式以 `lake build -j 3`（或 Lake 的對應設定）建置 leanai，記錄牆鐘時間與峰值，產物與原生比對 | leanai 從頭建置成功、產物與混合模式的結果一致、全程系統記憶體不超過 7 GB |
+| v1.45 | 冷啟動其餘的 malloc | 冷、暖啟動的 malloc 還差約 340 MB：cranelift-jit 的 `compiled_functions` 在 finalize 之後仍保留每個函式的重定位，宣告表與名稱也各存一份。量出各項後削減最大的一項（例如 finalize 後清掉重定位需要的範圍） | 所有快取都空時峰值 < 1.2 GB |
+| v1.46 | 熱迴圈再縮小差距 | irnnconnect4 約 2.46 倍、gpt 約 2.25 倍原生：以整次執行的取樣找下一個差距（引用計數的 inc／dec、`ap` 的慢路徑、浮點陣列存取） | 兩者 ≤ 2.2 倍原生 |
 | 等 lake-plus | `lake exe --jit` 端對端 | lake-plus 排入 ruolean 整合後：`lake exe --jit <名稱>` 呼叫 `ruolean exe`，ruolean 這邊補上需要的命令列選項與文件 | leanai 的執行檔都能以 `lake exe --jit` 執行，輸出與原生相同 |
 | 隨時插隊 | 跟進新版 Lean | 新的 Lean 版本（4.38…）一發佈就升級預設工具鏈，舊版只保留到 4.36；`leanai-check.sh` 與全部測試在新版通過 | 新版發佈後一週內完成 |
 | 之後 | Mathlib、Linux | Mathlib 的建置與比對（v1.14 已能解碼）；Linux 由其他工作階段處理 | — |
 
 與 lake-plus（`ccc-lean/lean4` 的 `lake-plus` 分支）的關係：
 - lake-plus 的 v0.5（CI 與發佈）、v0.6（rupm 索引與 semver 依賴）與 ruolean 無關，可以並行。
-- 每個 ruolean 行程仍需約 1–1.5 GB（全部 JIT），Lake 平行執行時要限制同時執行的數量；混合模式約 0.6 GB。
+- 每個 ruolean 行程峰值約 1.0–1.4 GB（全部 JIT，v1.43），Lake 平行執行時要限制同時執行的數量；混合模式約 0.6 GB。
 - ruolean 這邊的介面（v1.34 的 `ruolean exe`）已完成。lake-plus 的路線圖（`doc/ccc-claude/roadmap.md`）把
   ruolean 整合列為「選做，暫不排入」，原本的 v0.7 改成 `lake publish`／`lake remove`；`lake exe --jit` 等 lake-plus 排入後再做端對端驗收。
 
