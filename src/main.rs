@@ -21,6 +21,7 @@ fn usage() -> ExitCode {
 
 fn main() -> ExitCode {
     ruolean::install_terminate_handler();
+    ruolean::prof::start();
     let args: Vec<String> = std::env::args().collect();
     let argv = args.clone();
     if argv.iter().any(|a| a == "--native") {

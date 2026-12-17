@@ -147,6 +147,8 @@ Lean 4.37.0-rc2）：
   `ruolean exe` 的機器碼快取預設開啟。v1.40 起 leanai 的 42 個執行檔中 37 個、`tests/` 的 29 個測試都與原生比對
   （其餘 5 個需要另外建置的 GUI shim 或下載的資料）；Int 的小數值運算不再經過大數（irnnconnect4 訓練快約 2 倍）。
   v1.41 起小物件的配置器按頁管理（同 mimalloc，釋放時放回所屬的頁），長時間執行後仍保有區域性：irnnconnect4 訓練再快約 1.85 倍（約 2.8 倍原生）。
+  v1.45：gpt 訓練約 1.78 倍原生、irnnconnect4 約 1.9 倍、milpdemo 約 1.3 倍；剩下的差距分散，見 `doc/roadmap.md` 的 v1.45 結論。
+  找熱點：`RUOLEAN_PROF=1`（指令層級取樣，`scripts/prof.py`）、`RUOLEAN_DISASM=<函式>`（`scripts/jitdis.sh`）。
   v1.44 起不會出錯的內建運算之後不再檢查錯誤旗標：gpt 訓練約 1.85 倍原生、irnnconnect4 約 1.96 倍、milpdemo 約 1.4 倍。
   v1.43 起 JIT 機器碼緊密排列：全部 JIT 的前端冷啟動峰值約 1.35 GB（原本 2.5 GB），暖啟動約 1.0 GB。
   v1.42 起整數寬度轉換、Nat 與 UInt 的互轉、Float32 轉換、`ByteArray.push` 在 JIT 中展開：irnnconnect4 訓練約 2.46 倍原生、gpt 訓練約 2.25 倍。

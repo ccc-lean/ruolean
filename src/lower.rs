@@ -1618,6 +1618,8 @@ fn codegen(env: Env, ctx: &mut Context, cp: &mut cranelift_codegen::control::Con
     if disasm {
         let cc = ctx.compiled_code().expect("剛編譯");
         eprintln!("==== 機器碼 {name}\n{}", cc.vcode.as_deref().unwrap_or(""));
+        // 原始位元組（`scripts/jitdis.sh` 組成目的檔後以 objdump 反組譯，位移與 `RUOLEAN_PROF` 的相同）
+        let _ = std::fs::write(format!("/tmp/ruolean-disasm-{}.bin", std::process::id()), cc.code_buffer());
         ctx.set_disasm(false);
     }
     let cc = ctx.compiled_code().expect("剛編譯");

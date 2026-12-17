@@ -646,9 +646,38 @@ unsafe fn release(root: u64) {
         free_obj(root);
         return;
     }
-    with_free(|f| release_from(f, root));
+    with_free(|f| release_shallow(f, root));
 }
 
+/// 釋放一個建構子、閉包或陣列（v1.45）：子值直接處理，只有需要遞迴釋放的子值才交給 [`release_from`] 的工作堆疊。
+/// gpt 每 100 步釋放 4500 萬次，大多是元素為純量的小陣列與欄位共用的建構子；原本每次都要建立 64 格的工作堆疊
+/// （592 位元組的框架、保存 12 個暫存器）。
+#[inline(always)]
+unsafe fn release_shallow(f: &FreeLists, o: u64) {
+    let tag = tag_of(o);
+    let (first, n) = if tag <= MAX_CTOR_TAG {
+        (o + 8, other_of(o) as u64)
+    } else if tag == TAG_ARRAY {
+        (o + 24, rd(o, 8))
+    } else if tag == TAG_CLOSURE {
+        (o + 24, closure_fixed(o) as u64)
+    } else {
+        return release_from(f, o);
+    };
+    for i in 0..n {
+        let c = ((first + 8 * i) as *const u64).read();
+        if c != 0 && !is_scalar(c) && drop_ref(c) {
+            if tag_of(c) <= MAX_CTOR_TAG && other_of(c) == 0 {
+                free_obj_in(f, c);
+            } else {
+                release_from(f, c);
+            }
+        }
+    }
+    free_obj_in(f, o);
+}
+
+#[inline(never)]
 unsafe fn release_from(f: &FreeLists, root: u64) {
     let mut stack = ReleaseStack { buf: [std::mem::MaybeUninit::uninit(); 64], n: 0, spill: Vec::new() };
     stack.push(root);
