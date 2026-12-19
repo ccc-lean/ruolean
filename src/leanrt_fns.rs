@@ -117,7 +117,9 @@ unsafe fn sarray_reserve(a: Obj, need: usize) -> Obj {
     if rc_of(a) == 1 && cap >= need {
         return a;
     }
-    crate::leanrt::lean_copy_sarray_nonlinear(a, need.max(2 * cap))
+    // 共用時只是複製：容量夠就沿用原容量，不夠才加倍。過去共用時每次都加倍，
+    // 對共用的陣列反覆 push 會讓容量呈指數成長（幾十次就要數十 GB）
+    crate::leanrt::lean_copy_sarray_nonlinear(a, if cap >= need { cap } else { need.max(2 * cap) })
 }
 unsafe extern "C" fn byte_array_push(a: Obj, b: u8) -> Obj {
     let n = rd(a, 8) as usize;
@@ -141,7 +143,7 @@ unsafe extern "C" fn byte_array_copy_slice(src: Obj, so: Obj, dest: Obj, dof: Ob
     let d = if rc_of(dest) == 1 && cap >= nsz {
         dest
     } else {
-        crate::leanrt::lean_copy_sarray_nonlinear(dest, if exact != 0 { nsz } else { nsz.max(2 * cap) })
+        crate::leanrt::lean_copy_sarray_nonlinear(dest, if cap >= nsz { cap } else if exact != 0 { nsz } else { nsz.max(2 * cap) })
     };
     std::ptr::copy((src + 24 + s_off as u64) as *const u8, (d + 24 + d_off as u64) as *mut u8, len);
     wr(d, 8, nsz as u64);
@@ -748,5 +750,32 @@ pub fn lookup(sym: &str) -> Option<usize> {
         "lean_system_platform_linux" => platform_linux,
         "lean_system_platform_osx" => platform_osx,
         "lean_string_of_usize" => string_of_usize,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 共用的 ByteArray 每次 push 都要複製；複製時容量夠就沿用，不能每次加倍
+    /// （以前反覆 push 一個共用的陣列，容量呈指數成長，幾十次就要數十 GB）。
+    #[test]
+    fn push_to_shared_byte_array_keeps_capacity_bounded() {
+        unsafe {
+            let mut a = alloc_byte_array(&[]);
+            for i in 0..200u32 {
+                // 另一個參照讓 a 不再獨占
+                rt_inc(a, 1);
+                let keep = a;
+                a = byte_array_push(a, i as u8);
+                rt_dec(keep);
+                let size = rd(a, 8) as usize;
+                let cap = rd(a, 16) as usize;
+                assert_eq!(size, i as usize + 1);
+                assert!(cap <= 4 * size + 8, "第 {i} 次 push 後容量 {cap} 遠大於大小 {size}");
+            }
+            assert_eq!(bytes_of_sarray(a)[199], 199);
+            rt_dec(a);
+        }
     }
 }
